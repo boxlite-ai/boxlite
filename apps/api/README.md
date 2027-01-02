@@ -362,8 +362,8 @@ The routes exist while `AGENTS_CONSOLE_ENABLED=true`.
 | Route under `/v1/{organizationId}` | Result |
 | --- | --- |
 | `GET /agent-accounts` | Available accounts and models by agent. Dashboard sessions also get named keys, `shared` and `can_manage` |
-| `POST /agent-accounts/chatgpt/connect` | `{url}`, where the person signs in |
-| `POST /agent-accounts/chatgpt/complete` | Takes `code`, `state` and `client_id` from the caller's own browser |
+| `POST /agent-accounts/chatgpt/connect` | `{url}`, where the person signs in. With [one-time codes](#chatgpt-with-a-one-time-code), `{url, code}` |
+| `POST /agent-accounts/chatgpt/complete` | Takes `code` and `state`. First registration requires the issued `client_id`. For a known client, send it if returned. A mismatch fails |
 | `POST /agent-accounts/{provider}/connect`                                   | Takes `{key}`, and `fields` where [the provider needs them](#keys-for-other-providers). Tries the key, then saves it. For every provider but `chatgpt` |
 | `POST /agent-accounts/{provider}/test`, `DELETE /agent-accounts/{provider}` | Test, and remove. `{revoked: false}` means OpenAI did not confirm the end of the session |
 
@@ -373,14 +373,44 @@ No response or log contains a credential. For example, Ana's list shows `"status
 | Setting | Use |
 | --- | --- |
 | `AGENT_ACCOUNT_ENCRYPTION_KEYS` | Comma-separated keys, each the base64 of 32 random bytes. The first encrypts, and all of them decrypt. Without one no account is available |
-| `OPENAI_SIGN_IN_REDIRECT_URI` | This API's `/api/agent-accounts/chatgpt/callback`. Without it only API keys are available |
+| `OPENAI_DEVICE_SIGN_IN` | `true` connects ChatGPT with a [one-time code](#chatgpt-with-a-one-time-code) instead of the browser flow. Off by default |
+| `OPENAI_SIGN_IN_REDIRECT_URI` | This API's `/api/agent-accounts/chatgpt/callback`, for the browser flow |
 | `OPENAI_SIGN_IN_CLIENT_ID` | The client ID OpenAI approved. Needed unless the redirect address is `http://127.0.0.1` with a port, such as `:3000` |
-| `AGENT_ACCOUNT_TYPES` | Comma-separated types to offer besides `chatgpt` and `openai`, such as `openrouter,grok`. The rest show "Not available yet" |
+| `AGENT_ACCOUNT_TYPES` | Comma-separated types to offer besides `chatgpt` and `openai`, such as `openrouter,grok`. Disabled types show "Not available yet" except `codex-cli`, which stays hidden |
 | `AGENT_ACCOUNT_PAIRS` | Extra [agent and provider combinations](#agent-rollout), disabled by default |
 | `OPENAI_API_URL` | Where OpenAI keys are used, by default `https://api.openai.com/v1`. A ChatGPT token always goes to OpenAI |
 
 - **ChatGPT plan:** it works only while the person is the organization's only member. Members share Boxes, and [OpenAI's terms](https://openai.com/policies/sign-in-with-chatgpt-terms/), section 3.1, forbid answering one person's requests with another's plan.
+- [OpenAI requires approval for commercial plan usage](https://developers.openai.com/siwc/quickstart). Under the public terms, persistent sign-in storage must be local and under the user's control. Enable this connection only where the account store and runtime meet the applicable terms.
 - **When someone joins:** the next use of the plan gets `409`, and the list shows `unavailable` with a `message`. The account stays, can be removed, and works again once the others have left. API keys are not affected.
+
+### ChatGPT with a one-time code
+
+`OPENAI_DEVICE_SIGN_IN=true` lets a person connect their ChatGPT plan without a client ID of your own. It follows
+[Codex's device sign-in](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/login/src/device_code_auth.rs) and uses Codex's public client ID.
+
+> OpenAI says this authentication ["has never been permitted for commercial or hosted services"](https://learn.chatgpt.com/docs/app-server#auth-endpoints). Decide whether to accept that before turning it on.
+
+```text
+Dashboard                 API                       OpenAI
+connect ----------------> ask for a code ---------> code
+person enters the code ---------------------------> approved
+GET /agent-accounts ----> ask if approved --------> tokens, sealed in the API
+```
+
+- **Finishing:** the Dashboard's `GET /agent-accounts` completes the sign-in and writes the audit record. Requests with an API key never do.
+- **Polling:** all API instances together ask OpenAI once per interval. A code works for 15 minutes, and a new one replaces it.
+- **Failures:** the list carries `sign_in_error` until the person gets a new code.
+- **Removal:** removing the account also cancels a pending code. If a sign-in is being finished at that moment, the API does not save it and ends its session.
+- **Agents:** only Codex can use these accounts. The relay sends its requests to `chatgpt.com/backend-api/codex` and sets `ChatGPT-Account-ID` itself.
+- **Renewal:** only a `401` or an ended session expires the account. Another refusal, such as Cloudflare's `403`, leaves it connected.
+- **Codex updates:** change `CODEX_VERSION` in [`openai.client.ts`](src/agent-accounts/openai.client.ts) together with the [Runner's pinned program](../infra/mdeploy/runner-codex/codex.json). A test compares them.
+
+To roll out, update every API instance first, then set the switch and redeploy. Before offering it to people, connect a
+real plan, run Codex in two Boxes, let the token renew and remove the account.
+
+To stop, unset the switch and redeploy. The relay then answers `403` for these accounts, and they stay listed with **Remove**.
+An earlier API cannot decrypt them, so after a rollback the person has to connect again, and no token is sent anywhere.
 
 ### Keys for other providers
 
@@ -467,7 +497,8 @@ sign-ins in single-member organizations. OpenCode Go keys work in teams only as 
 | `POST /agent-keys` | Send `label`, `scope` (`personal` or `organization`), `provider`, `key`, optional `fields`, `is_default` and `allowed_models` (provider IDs). Returns `id`. Include the ID to reconnect the same account |
 | `POST /agent-keys/{id}/test` | Refresh the provider's model list |
 | `DELETE /agent-keys/{id}` | End every Box grant containing this key. To change the endpoint or model policy, remove the key and create a new one |
-| `GET /agent-keys/boxes/{boxId}` | Read the current payer, switch status and reported request limits for a Box you started |
+| `GET /agent-keys/boxes/{boxId}` | Read the payer, status, reported limits and any eligible next payer for a Box you started |
+| `POST /agent-keys/boxes/{boxId}/switch` | Confirm the next payer for the whole Box with `{"revision":"…"}`. Only the winning confirmation returns 204 |
 
 Pass the named key's `credential_id` to [agent starts](#agent-starts). Switching is off unless you
 include `fallback_ids`, an ordered list of up to four additional API key IDs.
@@ -484,8 +515,16 @@ may finish and incur a charge.
 
 A complete JSON `402` or `429` refusal with `error.code` equal to
 `insufficient_quota`, `quota_exhausted` or `credits_exhausted` can advance one step.
+For OpenAI, a `429` with [`credit_balance_exhausted`](https://developers.openai.com/api/docs/guides/error-codes/)
+also qualifies. With switching off, the original refusal reaches the agent and the payer shows `quota`.
 Simultaneous refusals on A each retry their own inference on B after rechecking access.
-Throttles, network errors and partial streams never trigger a switch.
+Throttles, spending caps, network errors and streams never trigger an automatic switch.
+
+An OpenAI Responses stream can start with HTTP 200 and end in a failed turn.
+The relay checks complete, uncompressed events up to 64 KiB for the four quota codes above.
+It reads `code` or `error.code` on an `error` event and `response.error.code` on `response.failed`.
+Even if both events arrive, the relay records quota once and forwards the original bytes without replay.
+A new request with a successful `response.completed` can clear the warning. Headers alone cannot.
 
 ```text
 Request 1   A refuses → advance A to B → authorize B → retry request 1
@@ -494,8 +533,40 @@ Late reply  A accepts earlier request → keep the newer refusal and its reset
 Revocation  remove B  → grant deleted → deny further requests
 ```
 
-After a partial reply, check the files and continue in the same conversation. If the last key runs out,
-wait for the reported reset when available, then send a follow-up. A rejected key needs reconnection.
+#### Switch after a quota report
+
+The signed-in launcher can wait for reset or choose **Switch and continue**.
+Switching changes the payer for the whole Box without making a model request.
+Check any partial edits before sending a new message in the same conversation.
+
+For a started Box with a recorded quota refusal and an eligible next key, the read includes
+`next.label`, `next.scope` and an opaque `next.revision`. Send only that revision to confirm.
+
+After a lost reply or a 409, read the current payer again. A later refusal, a changed connection
+or another switch invalidates the previous choice. A rejected key needs reconnection.
+
+Switching, reconnection and removal lock keys before updating grants.
+Launch, confirmation and default changes lock multiple keys in ID order, even when the launcher's payer order differs.
+The relay still follows the launcher's order.
+
+The conditional update checks the refusal version so two confirmations
+cannot skip a key. The relay checks access again before spending.
+
+```text
+Time   Tab 1                       Tab 2                       Box
+  1    Reads A → B                 Reads A → B                 A at quota
+  2    Confirms B                  Confirms B                  A at quota
+  3    Update wins, receives 204   Waits for the grant         B active
+  4                                Stale update, receives 409  B active
+  5    Sends a new message         Reads current payer B       Relay checks B
+```
+
+When B is the default and the launcher reconnects A as the new default, both operations need A and B.
+
+| First lock holder | While the other operation waits | After commit |
+| --- | --- | --- |
+| Reconnection | Replaces A and changes the default | Confirmation sees the new generation and returns 409 |
+| Confirmation | Advances the payer to B | Reconnecting A changes the default for future starts. B keeps paying for this Box |
 
 Before rollback, stop new starts, drain Boxes using named keys and verify `agent_key_grant` is empty.
 Keep `agent_key` and the encryption keys for re-upgrade.
@@ -543,7 +614,7 @@ may send its key in `x-api-key` instead.
 | --- | --- |
 | Unknown key, stopped or deleted Box, the person left, or the organization is suspended | `401` |
 | The account needs a new sign-in | `401`, asking to connect it |
-| A ChatGPT plan in an organization with other members | `403` |
+| A ChatGPT plan in an organization with other members, or an account type that is turned off | `403` |
 | More than eight requests at once from one Box, counted across API instances | `429` |
 | A body over 32 MiB, or one that takes over 60 seconds to arrive | `413`, or a closed connection |
 | One API instance holds 256 MiB of requests, or 64 MiB for this organization | `503` with `Retry-After` |
@@ -605,6 +676,17 @@ Who can do what:
 - Managed sessions stop after 30 minutes without activity. A message wakes them. Terminal sessions use the eight-hour idle window below.
 - **Analytics:** the job's calls have `client.source` `dashboard`, not `mcp`.
 
+#### Repeated shell calls in Anthropic-compatible Messages
+
+New OpenCode Boxes using an `anthropic-compatible` account or named key run a shell command at most once per uninterrupted
+assistant reply. A managed plugin compares the exact command, supplied working directory, background mode and effective timeout.
+Each repeated call gets its own tool error, even if the first call is still running or fails.
+
+For example, `printf X >> marker`, `pwd`, then the same append in one reply adds one `X`.
+This applies to reads too. To repeat a command intentionally, use a loop or ask again in a later reply.
+
+The plugin keeps its reservations in memory. If OpenCode restarts during a reply, recovery can repeat an interrupted command.
+
 #### Models of a running agent
 
 The agent page can switch the model between turns. [`BoxModels`](src/agent-model/box-models.service.ts) decides what it may choose:
@@ -643,7 +725,7 @@ Open it to approve edits and check the result of the task.
 ### Agents with their own sign-in
 
 `POST /v1/{org}/agent-starts/terminal` takes `{"agent":"claude","repository":"octocat/Hello-World","task":"Explain the build"}`.
-The repository and task are optional. You can also sign in through `gemini` or `muse`.
+The repository and task are optional. You can also sign in through `gemini`, `muse` or `codex`.
 
 ```text
 Ana opens Claude Code -> Box + tmux + Claude Code -> Ana signs in inside the terminal
@@ -651,7 +733,7 @@ Ana closes the page   -> Claude Code keeps working -> Ana comes back to the same
 the Box stops         -> Claude Code and its sign-in are gone, the files stay
 ```
 
-BoxLite never sees the sign-in. These rules keep it with the one person it belongs to:
+With in-terminal sign-in, the provider's program handles authentication. The following rules protect personal terminals, including [terminals linked to a dashboard account](#codex-cli).
 
 - **Memory only:** the program's settings folder is in `/dev/shm`, so no disk, disk checkpoint or Runner move holds the sign-in. Full checkpoints answer `400`, because they hold memory.
 - **Conversations:** Claude Code's conversations stay on the Box's disk, without the sign-in, because `/dev/shm` is too small for them. Whoever opens a disk checkpoint of the Box can read them.
@@ -659,9 +741,9 @@ BoxLite never sees the sign-in. These rules keep it with the one person it belon
 - **Joining:** accepting an invitation first stops every running marked Box and answers `409` until they have stopped. The invitation stays open. A Box that is being recovered meanwhile is stopped again.
 - **Waking:** `auto_resume` is off, so only the person wakes the Box.
 - **Idle stop:** the Box stops 8 hours after its last terminal closes. An open terminal counts as activity.
-- Before reverting personal Box protection, remove `claude`, `google` and `muse-plan` from `AGENT_ACCOUNT_TYPES` on every replica. Have owners save their work and delete each Box listed by `SELECT box_id FROM agent_terminal`. The migration refuses rollback until they are deleted.
+- Before reverting personal Box protection, remove `claude`, `google`, `muse-plan` and `codex-cli` from `AGENT_ACCOUNT_TYPES` on every replica. Have owners save their work and delete each Box listed by `SELECT box_id FROM agent_terminal`. The migration refuses rollback until they are deleted.
 
-The [terminal installer](src/agent-starts/terminal-programs.ts) pins each program's version, address and checksum. The Box refuses a mismatch.
+The [terminal installer](src/agent-starts/terminal-programs.ts) pins the version, address and checksum of each program it downloads. The Box refuses a mismatch.
 To update Claude Code, verify the extracted executable against the checksums in the release manifest.
 
 Before adding `claude` to `AGENT_ACCOUNT_TYPES`:
@@ -671,6 +753,32 @@ Before adding `claude` to `AGENT_ACCOUNT_TYPES`:
 
 Before enabling Google or Muse sign-in, verify where the pinned version stores credentials.
 Stop and wake the Box. Check that files survive and that the program asks for a fresh sign-in.
+
+#### Codex CLI
+
+The optional `codex-cli` account lets a sole member open the [Runner's pinned program](../infra/mdeploy/runner-codex/codex.json).
+Choose how the terminal gets model access when calling `POST /v1/{org}/agent-starts/terminal`.
+
+| Request | Behavior |
+| --- | --- |
+| `{"agent":"codex","account":"chatgpt","model":"gpt-6"}` | Use a model offered by the connected ChatGPT account. Each Box gets its own relay key |
+| `{"agent":"codex"}` | Sign in inside this Box. The CLI receives no relay key |
+
+The linked launch checks the plan and model before creating a Box and marks the Box private before issuing its key.
+The account belongs to this user and organization.
+
+Removing it invalidates every linked Box key, including those for managed chat.
+Signing in again to renew an existing connection preserves those keys.
+
+The CLI home holds session history, any in-terminal login and the pending first prompt in memory.
+
+- If setup closes before the CLI saves a conversation, reopening the terminal retries the prompt.
+- After a session is saved, reopening resumes it.
+- Stopping the Box clears the CLI home and preserves workspace files. A linked terminal restores its relay settings on wake. A standalone terminal needs a fresh login.
+
+Before adding `codex-cli` to `AGENT_ACCOUNT_TYPES`, confirm provider requirements for your deployment.
+[OpenAI restricts hosted app-server authentication](https://learn.chatgpt.com/docs/app-server#auth-endpoints).
+Verify that only a standalone terminal asks for another login after stop and wake.
 
 ## Box lookup cache and exec admission snapshots
 
@@ -2296,6 +2404,12 @@ It uses `cloud_metrics_schema='1'` and the same occurrence UUID/time in PostHog 
 | Custom image | Successful create/start job with stored `imageIsOrgOwned=true`                                                          | Admission alone, failed jobs, curated images, unknown historical provenance |
 | Checkpoint   | Archive upload committed as ready (`archive_ready`), or an owned import receipt committed as completed (`box_restored`) | Create clicks, queued exports, failed or cancelled imports and replay       |
 
+PostHog gets one tunnel event per organization and UTC hour: the first one that passes the consent check. Other features still send every event.
+
+OTLP logs keep every tunnel event. Use PostHog for which organizations used tunnels and when. Use the logs for request counts and the split between `established_connection` and `successful_request`.
+
+Redis key `analytics:tunnel-use:<organization id>:<UTC hour>` marks the hour for 8 days, because an event may be up to 7 days late. A refused delivery deletes the key, so the next tunnel event tries again. If Redis cannot claim the key, nothing goes to PostHog.
+
 Feature attributes are `feature.name`, `feature.evidence` and `feature.source`.
 `correlation.id` identifies the CI Job for CI events and the Box for other features. Login, key, command, URL, repository and workflow names are omitted.
 Source evidence does not identify customer versus internal/probe traffic; use an authoritative organization cohort.
@@ -2435,6 +2549,8 @@ For usage events, Redis caches organization creators and user preferences for 30
 Saving a choice invalidates that user's cache entry, and linking accounts invalidates the moved organizations' cached creators. An in-flight transfer may finish after withdrawal. A stale cache entry expires within 30 seconds.
 The Console reads membership and effective consent together when loading organization preferences. A saturated consent backlog or unavailable Redis, database or transport can lose optional analytics. Retention follows the PostHog project.
 
+An account or organization missing from PostgreSQL is never cached. A signup checks consent before its transaction commits. A cached "missing" answer would also drop the `user.registration` success event sent after the commit.
+
 An Activity consumer needs the PostHog **API origin** (for example `https://us.posthog.com`, distinct
 from an ingestion origin such as `https://us.i.posthog.com`), project ID and a backend-only personal
 API key scoped to that project with **Query Read** permission. The producer's project capture key
@@ -2500,6 +2616,16 @@ Redis key `analytics:account-facts:<user id>` marks the window. If the database 
 A timeout can hide a delivery that PostHog accepted, so a second event can repeat the facts within the window.
 
 Nothing deletes the PostHog person when an account is deleted. Whoever handles the deletion must also find the user ID under **People** in PostHog and delete the person with their events and recordings.
+
+### Organization names
+
+The first approved `org.active` event per organization every 24 hours also sends `$groupidentify`. PostHog then shows names instead of bare IDs.
+
+The group properties are `name`, `created_at`, `is_default_for_creator` and `environment`. They are read from PostgreSQL at that moment, so renames arrive too.
+
+Redis key `analytics:organization-facts:<organization id>` marks the window. If the database read or the delivery fails, the API deletes the key and later activity tries again. If Redis cannot claim the key, no name is sent.
+
+`org.active` needs a member request, so an organization with only tunnel traffic can stay unnamed. `POST /api/organizations` also identifies the new organization right after creating it.
 
 ### Console onboarding analytics
 
@@ -4035,6 +4161,7 @@ Run Node 24 and use `make build:apps:api`. On GCP Cloud Run, background scheduli
 requires CPU allocation while idle and at least one minimum instance. mdeploy adds
 `cpuIdle: false` for custom domains and defaults to one minimum instance when hosted CI is configured.
 An explicit `deploy.api.minInstances` overrides that default, including zero.
+The shared stage is the exception: mdeploy pins its minimum in code, overriding its declaration.
 This incurs idle instance costs. The database lease handles restarts and overlapping replicas; minimum instances
 do not guarantee that a process never restarts. These settings and formal hosted-App CI
 still require dev deployment acceptance.
@@ -4124,10 +4251,38 @@ transaction validates scope and allocation records without borrowing a leader le
 broken references or provider failures return errors rather than a zero/unlimited guess.
 Owner writes retain the existing PATCH settings endpoint and authority checks.
 
-The list drives from the hosted CI ledger's per-Box records through the namespace
-primary-key range, so one read touches only that organization's CI Boxes. One
-statement returns the page and the exact total together. A page past the end
-counts the same small set once instead.
+The list probes the [partial index](src/migrations/README.md#hosted-ci-runner-inventory)
+separately for the requested BoxLite organization and for untagged markers in the
+hosted namespace. Historical rows skew the table-wide null fraction.
+
+Ordering the null branch by `active_scope_organization` lets PostgreSQL seek that
+group directly. Every null ties, so `WITH TIES` keeps all untagged markers until
+the [Listener fills them](../libs/ci-listener/README.md#conditional-admission-writes).
+
+The read-only list verifies each candidate's original scope
+before reading the worker range through the `(namespace, record_key)` primary key.
+The fixed `active-worker/%` prefix helps PostgreSQL estimate the number of workers.
+The lower and upper bounds select only workers in the verified scope.
+
+The query keeps each worker range tied to its scope and looks up each distinct
+ledger Box ID by primary key. This avoids scanning unrelated Boxes when other
+organizations have many active workers.
+
+```text
+active-scope/<scope> (organization or NULL) → scope/<scope> → check original organization
+  → active-worker/<scope>/<worker> → box-native/<worker> → check scope
+  → Box by original ID → check current organization and state → filter and page
+```
+
+The Box and its ledger entry commit together, so the list can show the Box
+before the worker journal records its ID. A reservation alone has no row.
+
+The page query returns the exact total. A page past the end counts the same
+active candidates again. Historical ledger entries remain available for recovery.
+
+Before rollout, compare visible Box IDs from the full ledger and the active
+memberships in the same snapshot for each organization. Investigate any ID
+missing from either set and repeat the check before deploying.
 
 `PATCH /api/v1/{organization-prefix}/ci/connections/{bindingId}` accepts only
 `{ "allow_private_repositories": boolean }`, with the same owner and Box write/delete
@@ -4203,18 +4358,18 @@ promised. Deployment and dev data reset remain operator actions.
      'AddCiListenerState1793700000000',
      'AddCiWebConnect1793786400000',
      'AddCiAccountSelection1793894400000',
-     'AddCiWebTarget1794000000000'
+     'AddCiWebTarget1794000000000',
+     'AddCiActiveScopeOrganizationIndex1798620000000',
+     'AddCiActiveScopeOrganizationIndex1798621000000'
    );
    COMMIT;
    ```
 
 3. Before starting the new API, run the complete
    [pre-deploy migration set](src/migrations/README.md#migration-scripts) with the same `DB_*` settings.
-   The five entries above restore the connection tables, Listener journal, web OAuth
-   fields, account-selection state and web target, respectively.
-   Other tables and migration records remain intact; retained CI history would
-   incorrectly make these migrations appear already applied.
-   Match exact names, since unrelated migrations can share a timestamp.
+   These entries restore the connection tables, Listener journal, web OAuth
+   fields, account selection, web target and active-scope index.
+   Match exact names, including the dev expression-index migration, to preserve unrelated migrations with the same timestamp.
 4. For standalone state, move the cleaned old `CI_STATE_DIR` aside and start with
    an empty private state directory; PostgreSQL reset steps do not apply to SQLite.
 5. Restart the configured hosts and reconnect the GitHub installations.

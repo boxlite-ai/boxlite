@@ -16,6 +16,7 @@ const state = vi.hoisted(() => ({
   list: vi.fn(),
   save: vi.fn(),
   create: vi.fn(),
+  navigate: vi.fn(),
 }))
 vi.mock('@/hooks/useApi', () => ({
   useApi: () => ({ listOrganizationSecrets: state.list, createOrganizationSecret: state.save }),
@@ -41,7 +42,7 @@ vi.mock('@/hooks/mutations/useCreateBoxMutation', () => ({
 }))
 vi.mock('react-router-dom', async (original) => ({
   ...(await original<typeof import('react-router-dom')>()),
-  useNavigate: () => vi.fn(),
+  useNavigate: () => state.navigate,
 }))
 vi.mock('sonner', () => ({ toast: { success: vi.fn(), error: vi.fn() } }))
 let root: Root, client: QueryClient
@@ -71,6 +72,7 @@ beforeEach(() => {
   state.list.mockReset().mockResolvedValue({ secrets: [first] })
   state.save.mockReset().mockResolvedValue(undefined)
   state.create.mockReset().mockResolvedValue({ id: 'box' })
+  state.navigate.mockClear()
 })
 afterEach(() => {
   act(() => root.unmount())
@@ -78,6 +80,28 @@ afterEach(() => {
   document.body.replaceChildren()
 })
 describe('organization secrets in New Box', () => {
+  it('preserves a nested secret draft when Box creation succeeds', async () => {
+    const created = Promise.withResolvers<{ id: string }>()
+    state.create.mockReturnValueOnce(created.promise)
+    render()
+    await submit()
+    await add()
+    await click(button('Create new secret'))
+    await click(screen.getByRole('button', { name: /Custom secret/ }))
+    const name = screen.getByRole<HTMLInputElement>('textbox', { name: 'Name' })
+    const value = screen.getByLabelText<HTMLInputElement>('Secret value')
+    const replacement = crypto.randomUUID()
+    act(() => {
+      fireEvent.input(name, { target: { value: 'custom-key' } })
+      fireEvent.input(value, { target: { value: replacement } })
+    })
+    await act(async () => created.resolve({ id: 'new-box' }))
+    expect(state.navigate).not.toHaveBeenCalled()
+    expect(screen.getByRole<HTMLInputElement>('textbox', { name: 'Name' }).value).toBe('custom-key')
+    expect(screen.getByLabelText<HTMLInputElement>('Secret value').value).toBe(replacement)
+    expect(state.save).not.toHaveBeenCalled()
+  })
+
   it('omits the field by default without reading metadata', async () => {
     render()
     expect(await submit()).not.toHaveProperty('secrets')
@@ -202,8 +226,7 @@ describe('organization secrets in New Box', () => {
     state.list.mockResolvedValue({ secrets: [] })
     state.save.mockRejectedValueOnce(new Error('unconfirmed'))
     render()
-    const name = document.querySelector<HTMLInputElement>('[aria-describedby="create-box-name-hint"]')
-    if (!name) throw new Error('Missing Box name input')
+    const name = screen.getByRole('textbox', { name: 'Name' })
     act(() => {
       fireEvent.change(name, { target: { value: 'my-agent' } })
     })

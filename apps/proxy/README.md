@@ -91,6 +91,14 @@ The AppGateway checks the hostname binding and applies App access and end-user l
 forwarding to its private Box tunnel. Raw CONNECT on an App hostname is refused; it cannot
 bypass the AppGateway's HTTP access policy.
 
+The API's own request then arrives on the Box tunnel's hostname, which would replace the
+visitor's host on that second hop. The API therefore sends `X-BoxLite-Public-Host:
+<expiry>.<hmac>.<host>`, an HMAC over the host signed with `PROXY_API_KEY`. Only a valid proof
+(at most 60 s old) makes the proxy set `Host`, `X-Forwarded-Host` and `X-Forwarded-Port` to that
+host; an application that checks its origin (WebSocket `Origin`, CSRF) sees the public name. The
+header is removed from every incoming request before routing, so a direct client cannot choose a
+host of its own and always reaches the guest with the tunnel's name.
+
 Domain ownership and bindings survive tunnel revocation. Binding a name does not
 publish its port, and unbinding does not revoke it. Domain lookup itself carries no
 access verdict; the preview controller combines lookup and authorization in this
@@ -276,7 +284,9 @@ Box failure codes, readiness details and recovery steps. The proxy forwards the 
 | Browser session creation or renewal fails, or the server cannot take over a `CONNECT` socket | `500 internal` |
 
 The proxy recognizes the API message `Proxy credentials required` as a service credential
-failure. A visitor cannot fix it by signing in again.
+failure. A visitor cannot fix it by signing in again. The shared Go error middleware
+(`apps/libs/common-go/pkg/errors`) logs `4xx` client refusals at `WARN` and `5xx` server
+or dependency failures at `ERROR`, including `code` and `box_id` attributes.
 
 Browser login returns `400` for invalid arguments and `403` for changed grants.
 Browser-state mismatches, rejected authorization codes and missing or expired handoff
@@ -304,7 +314,11 @@ tunnel-access and Box-domain lookup responses, and forwards it with activity rep
 
 Each proxied request and each CONNECT tunnel reports activity to the API at once and then every
 50 seconds until the connection closes, so an idle policy does not stop a box that is in use. A
-per-box cache drops reports made within the previous 45 seconds.
+per-box cache drops reports made within the previous 45 seconds. When `POST /api/box/{boxId}/last-activity`
+returns a non-2xx response, the proxy reads up to 64 KiB of the API error body before closing:
+confirmed `403 insufficient_balance` refusals (excluding service credential rejections) log at
+`WARN` with `stage=last_activity`, `status`, and `code`, while service credential `403` and
+`5xx` failures remain at `ERROR`.
 
 ## Caches
 

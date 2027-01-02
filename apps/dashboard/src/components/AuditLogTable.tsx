@@ -13,8 +13,8 @@ import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip
 import { cn, getRelativeTimeString } from '@/lib/utils'
 import { AuditLog } from '@boxlite-ai/api-client'
 import { ColumnDef, flexRender, getCoreRowModel, useReactTable } from '@tanstack/react-table'
-import { TextSearch } from '@/components/ui/icon'
-import { type CSSProperties, useEffect, useRef, useState } from 'react'
+import { ChevronRight, TextSearch } from '@/components/ui/icon'
+import { type CSSProperties, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { AuditLogDetailsSheet, getActionLabel, getTargetLabel, ResultLabel } from './AuditLogDetailsSheet'
 
 const columnWidth = 'md:min-w-[var(--audit-width)] md:max-w-[var(--audit-width)]'
@@ -56,7 +56,16 @@ export function AuditLogTable({
   canGoLast,
 }: Props) {
   const [selectedLog, setSelectedLog] = useState<AuditLog | null>(null)
-  const columns = getColumns(showTarget, setSelectedLog, timestampLocale)
+  const opener = useRef<HTMLButtonElement | null>(null)
+  const openDetails = useCallback((log: AuditLog, button: HTMLButtonElement | null) => {
+    opener.current = button
+    setSelectedLog(log)
+  }, [])
+  // TanStack renders cell functions as components. Keep the opener mounted while the sheet is open.
+  const columns = useMemo(
+    () => getColumns(showTarget, openDetails, timestampLocale),
+    [showTarget, openDetails, timestampLocale],
+  )
   useEffect(() => {
     setSelectedLog(null)
   }, [filterScopeKey])
@@ -89,12 +98,20 @@ export function AuditLogTable({
   })
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col">
-      <div ref={frameRef} className="flex min-h-0 flex-1 flex-col rounded-md border [&>div]:min-h-0">
-        <Table className="record-table">
+    <div className={cn('flex min-h-64 flex-1 flex-col', !showTarget && '[container-type:inline-size]')}>
+      <div
+        ref={frameRef}
+        className={cn(
+          'flex min-h-0 flex-col [&>div]:min-h-0',
+          showTarget
+            ? 'flex-1 rounded-md border'
+            : 'overflow-hidden [&>div]:flex-auto [@container(min-width:980px)]:rounded-surface [@container(min-width:980px)]:border',
+        )}
+      >
+        <Table className="record-table" aria-label={showTarget ? 'Organization audit events' : 'Box audit events'}>
           <TableHeader className="sticky top-0 z-10 bg-background">
             {table.getHeaderGroups().map((headerGroup) => (
-              <TableRow key={headerGroup.id}>
+              <TableRow key={headerGroup.id} className={showTarget ? undefined : 'bg-muted hover:bg-muted'}>
                 {headerGroup.headers.map((header) => {
                   return (
                     <TableHead
@@ -122,14 +139,14 @@ export function AuditLogTable({
                 <TableRow
                   key={row.id}
                   className={cn('record-row cursor-pointer', isRefetching && 'opacity-70 transition-opacity')}
-                  onClick={() => setSelectedLog(row.original)}
+                  onClick={(event) => openDetails(row.original, event.currentTarget.querySelector('button'))}
                 >
                   {row.getVisibleCells().map((cell, index) => {
                     const actions = cell.column.id === 'details'
                     return (
                       <TableCell
                         key={cell.id}
-                        className={cn(columnWidth, actions && 'record-actions')}
+                        className={cn(columnWidth, actions && 'record-actions', !showTarget && 'py-2')}
                         data-field={index === 0 || actions ? undefined : cell.column.id}
                         style={{ '--audit-width': `${cell.column.getSize()}px` } as CSSProperties}
                       >
@@ -166,6 +183,11 @@ export function AuditLogTable({
         log={selectedLog}
         timestampLocale={timestampLocale}
         onOpenChange={(open) => !open && setSelectedLog(null)}
+        onCloseAutoFocus={(event) => {
+          if (!opener.current?.isConnected) return
+          event.preventDefault()
+          opener.current.focus()
+        }}
       />
     </div>
   )
@@ -185,7 +207,7 @@ function TargetCell({ log }: { log: AuditLog }) {
 
 const getColumns = (
   showTarget: boolean,
-  onViewDetails: (log: AuditLog) => void,
+  onViewDetails: (log: AuditLog, button: HTMLButtonElement) => void,
   timestampLocale?: string,
 ): ColumnDef<AuditLog>[] => {
   const columns: ColumnDef<AuditLog>[] = [
@@ -198,9 +220,11 @@ const getColumns = (
         const relativeTimeString = getRelativeTimeString(row.original.createdAt).relativeTimeString
 
         return (
-          <div className="space-y-1">
+          <div className={showTarget ? 'space-y-1' : 'space-y-0.5'}>
             <div className="font-medium truncate">{relativeTimeString}</div>
-            <div className="text-body text-muted-foreground truncate">{localeString}</div>
+            <div className={cn('text-muted-foreground truncate', showTarget ? 'text-body' : 'text-meta tabular-nums')}>
+              {localeString}
+            </div>
           </div>
         )
       },
@@ -240,12 +264,17 @@ const getColumns = (
     {
       header: 'Result',
       size: 110,
-      cell: ({ row }) => <ResultLabel log={row.original} className="font-medium" />,
+      cell: ({ row }) => (
+        <ResultLabel
+          log={row.original}
+          className={showTarget ? 'font-medium' : 'resource-status before:size-2 before:rounded-full before:bg-current'}
+        />
+      ),
     },
     {
       id: 'details',
       header: () => <span className="sr-only">Actions</span>,
-      size: 108,
+      size: showTarget ? 108 : 152,
       cell: ({ row }) => (
         <div className="flex justify-end">
           <AsciiButton
@@ -255,10 +284,11 @@ const getColumns = (
             aria-label={`View details for ${getActionLabel(row.original)} at ${new Date(row.original.createdAt).toLocaleString(timestampLocale)}`}
             onClick={(event) => {
               event.stopPropagation()
-              onViewDetails(row.original)
+              onViewDetails(row.original, event.currentTarget)
             }}
           >
             View details
+            {!showTarget && <ChevronRight className="size-3.5" aria-hidden />}
           </AsciiButton>
         </div>
       ),

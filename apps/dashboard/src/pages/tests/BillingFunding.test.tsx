@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 /* Copyright 2026 BoxLite AI · SPDX-License-Identifier: AGPL-3.0 */
 import { keepPreviousData, QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { getAllByRole, getByRole } from '@testing-library/dom'
+import { fireEvent, getAllByRole, getByLabelText, getByRole } from '@testing-library/dom'
 import { act, type ReactNode } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { MemoryRouter } from 'react-router-dom'
@@ -10,33 +10,41 @@ import { CostOverTime } from '@/components/billing/CostOverTime'
 import { PlansSection } from '@/components/billing/PlansSection'
 import { ThisCycleCard } from '@/components/billing/ThisCycleCard'
 import { UsageSection } from '@/components/billing/UsageSection'
+import { UsageCostCard } from '@/components/billing/UsageCostCard'
 import { WalletSection } from '@/components/billing/WalletSection'
+import { WelcomeDialog } from '@/components/first-run/WelcomeDialog'
+import { DateRangePicker } from '@/components/ui/date-range-picker'
 import { queryKeys } from '@/hooks/queries/queryKeys'
 import Billing from '../Billing'
 
 const api = vi.hoisted(() => ({
+  redeemCoupon: vi.fn(),
+  getPlanTrialEligibility: vi.fn(),
+  getOrganization: vi.fn(),
   getOrganizationPlan: vi.fn(),
   getOrganizationWallet: vi.fn(),
   getOrganizationBillingPortalUrl: vi.fn(),
   listInvoices: vi.fn(),
   listWalletTransactions: vi.fn(),
   listAllPaymentMethods: vi.fn(),
+  setDefaultPaymentMethod: vi.fn(),
   getUsageFundingSeries: vi.fn(),
   getUsagePrices: vi.fn(),
+  getOrganizationBoxUsage: vi.fn(),
   listPlans: vi.fn(),
 }))
 const viewer = vi.hoisted(() => ({ id: 'alpha', role: 'owner', status: 'ready' }))
 vi.mock('@/hooks/useApi', () => {
   const pending = () => new Promise(() => {})
-  const usageApi = { getOrganizationBoxUsage: pending, getOrganizationUsageConcurrency: pending }
-  return { useApi: () => ({ billingApi: api, usageApi }) }
+  const usageApi = { getOrganizationBoxUsage: api.getOrganizationBoxUsage, getOrganizationUsageConcurrency: pending }
+  return { useApi: () => ({ billingApi: api, organizationsApi: api, usageApi }) }
 })
 vi.mock('@/hooks/use-mobile', () => ({ useIsMobile: () => true }))
 vi.mock('@/hooks/useConfig', () => ({ useConfig: () => ({ billingApiUrl: '/billing' }) }))
 vi.mock('@/hooks/useSelectedOrganization', () => ({
   useSelectedOrganization: () => ({
     selectedOrganization: { id: viewer.id },
-    authenticatedUserOrganizationMember: { role: viewer.role },
+    authenticatedUserOrganizationMember: { role: viewer.role, userId: 'user' },
     organizationMembersStatus: viewer.status,
   }),
 }))
@@ -92,6 +100,7 @@ describe('Billing funding', () => {
     api.getOrganizationPlan.mockResolvedValue(null)
     api.listPlans.mockResolvedValue([])
     api.getUsagePrices.mockResolvedValue({ prices: [] })
+    api.getOrganizationBoxUsage.mockReturnValue(new Promise(() => {}))
     api.getUsageFundingSeries.mockResolvedValue(buckets)
   })
   afterEach(() => {
@@ -148,6 +157,26 @@ describe('Billing funding', () => {
     expect(document.querySelector('colgroup col:nth-child(2)')?.className).toBe('')
   })
 
+  it('keeps effective Box limits scoped to the organization through refresh failure and switching', async () => {
+    viewer.role = 'member'
+    api.listPlans.mockResolvedValue([{ id: 'free', name: 'Free', selfServe: true, priceMonthlyCents: 0 }])
+    api.getOrganization.mockResolvedValueOnce({ data: { maxCpuPerBox: 32, maxMemoryPerBox: 64, maxDiskPerBox: 120 } })
+    api.getOrganization.mockRejectedValue(new Error('offline'))
+    await render(<PlansSection />)
+    await waitForText('32 vCPU · 64 GiB memory · 120 GiB disk')
+    expect(document.body.textContent).toContain('1C · 2G · 10G')
+    await act(async () => {
+      await client.invalidateQueries({ queryKey: queryKeys.organization.detail('alpha') })
+    })
+    await waitForText('Last known')
+    expect(document.body.textContent).toContain('32 vCPU')
+    viewer.id = 'beta'
+    await render(<PlansSection />)
+    await waitForText('Organization limits unavailable')
+    expect(document.body.textContent).not.toContain('32 vCPU')
+    expect(api.getOrganizationPlan).not.toHaveBeenCalled()
+  })
+
   it('shows Credit cost between Subscription and Usage & Cost while the plan loads', async () => {
     api.getOrganizationPlan.mockReturnValue(new Promise(() => {}))
     await render(<UsageSection isOwner />)
@@ -186,6 +215,46 @@ describe('Billing funding', () => {
     })
     await waitForText('$0.00')
     expect(document.body.textContent).toContain('Credit used')
+  })
+
+  it('keeps a pending redemption exclusive across Wallet and Welcome for the same organization', async () => {
+    const pending = Promise.withResolvers<string>()
+    api.redeemCoupon.mockReturnValue(pending.promise)
+    api.getPlanTrialEligibility.mockResolvedValue([])
+    api.getOrganizationWallet.mockResolvedValue({
+      creditCardConnected: false,
+      ongoingBalanceCents: 0,
+      balanceCents: 0,
+      creditDetails: [],
+    })
+    const openCoupon = async () => {
+      await render(<WalletSection />)
+      await waitForText('Have a coupon code?')
+      act(() => control(button('Have a coupon code?')).click())
+      act(() => {
+        fireEvent.change(getByLabelText(document.body, 'Coupon code'), { target: { value: 'TEAM20' } })
+      })
+      return getByRole<HTMLButtonElement>(document.body, 'button', { name: 'Redeem' })
+    }
+    const submit = await openCoupon()
+    await act(async () => submit.click())
+    expect(api.redeemCoupon).toHaveBeenCalledExactlyOnceWith('alpha', 'TEAM20')
+
+    await render(<WelcomeDialog />)
+    await waitForText('Add payment method')
+    expect.soft(button('Add payment method')?.disabled).toBe(true)
+    expect.soft(button('Redeem code')?.disabled).toBe(true)
+    const retry = await openCoupon()
+    await act(async () => retry.click())
+    expect(api.redeemCoupon).toHaveBeenCalledTimes(1)
+
+    await render(null)
+    viewer.id = 'beta'
+    expect((await openCoupon()).disabled).toBe(false)
+    await act(async () => pending.resolve('Redeemed'))
+    viewer.id = 'alpha'
+    await render(null)
+    expect((await openCoupon()).disabled).toBe(false)
   })
 
   it('names the funding fields and announces changes in selected amount', async () => {
@@ -284,6 +353,71 @@ describe('Billing funding', () => {
     await waitForText('Add funds')
     expect(document.body.textContent).toContain('Credits used$40.00 / $100.00')
     expect(document.body.textContent).toContain('$60.00 remaining')
+  })
+
+  it('billing recovery blocks a conflicting card action until the new default is visible', async () => {
+    const card = { id: 'visa', isDefault: false, details: { brand: 'visa', last4: '4242' } }
+    api.listAllPaymentMethods.mockResolvedValueOnce([card]).mockReturnValue(new Promise(() => {}))
+    api.setDefaultPaymentMethod.mockResolvedValue(undefined)
+    await render(<WalletSection />)
+    await waitForText('4242')
+    const actions = () => getByRole<HTMLButtonElement>(document.body, 'button', { name: /Actions for VISA/ })
+    await act(async () => {
+      actions().dispatchEvent(new MouseEvent('pointerdown', { bubbles: true, button: 0 }))
+    })
+    await act(async () => getByRole(document.body, 'menuitem', { name: 'Set as default' }).click())
+    await vi.waitFor(() => expect(api.listAllPaymentMethods).toHaveBeenCalledTimes(2))
+    expect(actions().disabled).toBe(true)
+  })
+
+  it.each(['getOrganizationBillingPortalUrl', 'listAllPaymentMethods'] as const)(
+    'billing recovery offers scoped retry after %s fails',
+    async (method) => {
+      api[method].mockRejectedValueOnce(new Error('Unavailable'))
+      await render(<WalletSection />)
+      await waitForText('Add funds')
+      expect(button('Retry')).toBeDefined()
+      await act(async () => control(button('Retry')).click())
+      await vi.waitFor(() => expect(api[method]).toHaveBeenCalledTimes(2))
+      expect(api.getOrganizationWallet).toHaveBeenCalledOnce()
+    },
+  )
+
+  it('billing recovery withholds the last invoice page during the next read', async () => {
+    const invoice = { id: 'old', number: 'old', chargedAt: '2026-09-04T00:00:00Z', totalAmountCents: 100 }
+    api.listInvoices.mockResolvedValueOnce({ items: [invoice], totalPages: 2 }).mockReturnValue(new Promise(() => {}))
+    await render(<WalletSection />)
+    await waitForText('2026-09-04')
+    await act(async () => control(button('Next →')).click())
+    expect(api.listInvoices).toHaveBeenCalledTimes(2)
+    expect(document.body.textContent).not.toContain('2026-09-04')
+  })
+
+  it('billing recovery blocks a reversed time range until corrected', async () => {
+    const onChange = vi.fn()
+    const from = new Date(2026, 1, 1, 22)
+    await render(<DateRangePicker value={{ from, to: new Date(2026, 1, 1, 9) }} onChange={onChange} timeSelection />)
+    await act(async () => getByRole(document.body, 'button').click())
+    const apply = () => getByRole<HTMLButtonElement>(document.body, 'button', { name: 'Apply time range' })
+    await act(async () => apply().click())
+    expect(onChange).not.toHaveBeenCalled()
+    expect(apply().disabled).toBe(true)
+    await act(async () => {
+      fireEvent.change(getByLabelText(document.body, 'To'), { target: { value: '23:30' } })
+    })
+    await act(async () => apply().click())
+    expect(onChange).toHaveBeenCalledWith({ from, to: new Date(2026, 1, 1, 23, 30) })
+  })
+
+  it('billing recovery withholds prior usage totals during a period change', async () => {
+    const total = { boxCount: 123, cpuHours: 100, memoryGibHours: 50, diskGibHours: 0 }
+    api.getOrganizationBoxUsage.mockResolvedValueOnce({ data: { total, items: [] } })
+    await render(<UsageCostCard />)
+    await waitForText('123')
+    await act(async () => control(button('Last 30 days')).click())
+    await act(async () => control(button('Last 7 days')).click())
+    expect(api.getOrganizationBoxUsage).toHaveBeenCalledTimes(2)
+    expect(document.body.textContent).not.toContain('123')
   })
 
   it('retries a wallet read without starting checkout', async () => {

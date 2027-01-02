@@ -49,9 +49,12 @@ export function imageStartRef(image: Pick<Image, 'name' | 'aliases' | 'curated'>
   return image.aliases.length > 0 ? `${image.name}:${image.aliases[0]}` : image.name
 }
 
-/** The box ids a removal conflict names, so they can be shown as boxes rather than ids. */
+/** Only an explicit Box conflict carries Box IDs. Checkpoints can block removal too. */
 export function conflictBoxIds(message: string): string[] {
-  const list = message.split(':').at(-1) ?? ''
+  const list = message.match(
+    /cannot be removed while \d+ box\(es\) (?:can still boot from it|pull through it): (.+)$/,
+  )?.[1]
+  if (!list) return []
   return list
     .split(',')
     .map((id) => id.trim())

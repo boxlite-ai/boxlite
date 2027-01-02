@@ -163,6 +163,26 @@ describe('OnboardingGuideDialog tabs', () => {
     expect(document.activeElement === document.querySelector('pre.quickstart-code')).toBe(true)
   })
 
+  it('locks the inline key name during creation', async () => {
+    const saved = Promise.withResolvers<{ data: { value: string } }>()
+    mocks.createApiKey.mockReturnValueOnce(saved.promise)
+    await inlinePreview().renderMethod('sdk')
+    await click([...document.querySelectorAll('button')].find((b) => b.textContent === 'Create key'))
+    expect(document.querySelector('input[aria-label="Quickstart API key name"]')).toHaveProperty('disabled', true)
+    await act(async () => saved.resolve({ data: { value: 'created-key' } }))
+    expect(document.body.textContent).toContain('created-key')
+  })
+
+  it('reports clipboard denial on the full example and permits a retry', async () => {
+    await inlinePreview().renderMethod('sdk')
+    mocks.copy.mockResolvedValueOnce(false)
+    const full = [...document.querySelectorAll('button')].find((b) => b.textContent === 'Copy full example')
+    await click(full)
+    expect(full?.textContent).toContain('Blocked')
+    await click(full)
+    expect(full?.textContent).toContain('Copied')
+  })
+
   it('renders SDK and editable local-agent handoff inline without a dialog or second scenario picker', async () => {
     const { renderMethod, progress } = inlinePreview()
     await renderMethod('sdk')

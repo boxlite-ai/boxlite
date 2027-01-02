@@ -4,6 +4,7 @@
 package services
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -157,15 +158,17 @@ func remoteBox(id string, state apiclient.BoxState) map[string]any {
 // runnerAPIStub records the state updates the sync loop pushes and can be told
 // to reject the transitional-state query the way an older API does.
 type runnerAPIStub struct {
-	transitionalBoxes      []map[string]any
-	rejectTransitional     bool
-	startedBoxes           []map[string]any
-	stoppedBoxes           []map[string]any
-	stoppedRequests        int
-	stoppedSkipReconciling []string
-	updates                map[string]string
-	updateBodies           map[string]map[string]any
-	transitionalRequests   int
+	transitionalBoxes           []map[string]any
+	rejectTransitional          bool
+	startedBoxes                []map[string]any
+	stoppedBoxes                []map[string]any
+	stoppedRequests             int
+	stoppedSkipReconciling      []string
+	updates                     map[string]string
+	updateBodies                map[string]map[string]any
+	transitionalRequests        int
+	transitionalStates          []string
+	transitionalSkipReconciling []string
 }
 
 func (s *runnerAPIStub) handler(t *testing.T) http.Handler {
@@ -185,6 +188,8 @@ func (s *runnerAPIStub) handler(t *testing.T) http.Handler {
 				return
 			}
 			s.transitionalRequests++
+			s.transitionalStates = append(s.transitionalStates, request.URL.Query().Get("states"))
+			s.transitionalSkipReconciling = append(s.transitionalSkipReconciling, request.URL.Query().Get("skipReconcilingBoxes"))
 			if s.rejectTransitional {
 				response.WriteHeader(http.StatusBadRequest)
 				_, _ = response.Write([]byte(`{"message":"State creating does not have a corresponding desired state"}`))
@@ -719,5 +724,222 @@ func TestPerformSyncReconcilesStoppedBoxResourcesOnceAtStartup(t *testing.T) {
 	}
 	if api.updateBodies["/box/box-stopped/state"] != nil {
 		t.Fatalf("stopped box should not be re-synced on periodic tick: %#v", api.updateBodies["/box/box-stopped/state"])
+	}
+}
+
+func TestGetRemoteBoxStatesQueriesErrorWithSkipReconcilingFalse(t *testing.T) {
+	api := &runnerAPIStub{
+		startedBoxes: []map[string]any{},
+		transitionalBoxes: []map[string]any{
+			remoteBox("box-err", apiclient.BOXSTATE_ERROR),
+		},
+	}
+	server := httptest.NewServer(api.handler(t))
+	defer server.Close()
+
+	states, err := newSyncServiceForTest(server, &stubBoxReader{}).GetRemoteBoxStates(t.Context())
+	if err != nil {
+		t.Fatalf("GetRemoteBoxStates: %v", err)
+	}
+	if states["box-err"] != apiclient.BOXSTATE_ERROR {
+		t.Fatalf("box-err state = %q, want %q", states["box-err"], apiclient.BOXSTATE_ERROR)
+	}
+	if len(api.transitionalStates) != 1 {
+		t.Fatalf("transitional queries = %d, want 1", len(api.transitionalStates))
+	}
+	gotStates := strings.Split(api.transitionalStates[0], ",")
+	for _, want := range []string{
+		string(apiclient.BOXSTATE_CREATING),
+		string(apiclient.BOXSTATE_STARTING),
+		string(apiclient.BOXSTATE_ERROR),
+	} {
+		if !slices.Contains(gotStates, want) {
+			t.Errorf("transitional states query %q missing %q", api.transitionalStates[0], want)
+		}
+	}
+	if !slices.Equal(api.transitionalSkipReconciling, []string{"false"}) {
+		t.Fatalf("transitional skipReconcilingBoxes = %v, want [false]", api.transitionalSkipReconciling)
+	}
+}
+
+func TestPerformSyncReconcilesErrorBoxOnlyForStoppedOrStartedWithStartedAt(t *testing.T) {
+	startedAt := time.Now()
+	tests := []struct {
+		name      string
+		infos     []sdkboxlite.BoxInfo
+		pending   map[string]blclient.PulledImage
+		wantSent  bool
+		wantState apiclient.BoxState
+	}{
+		{
+			name:      "Stopped reconciles to STOPPED",
+			infos:     []sdkboxlite.BoxInfo{{ID: "box-1", State: sdkboxlite.StateStopped}},
+			wantSent:  true,
+			wantState: apiclient.BOXSTATE_STOPPED,
+		},
+		{
+			name:      "Running with StartedAt reconciles to STARTED",
+			infos:     []sdkboxlite.BoxInfo{{ID: "box-1", State: sdkboxlite.StateRunning, PID: 42, StartedAt: startedAt}},
+			wantSent:  true,
+			wantState: apiclient.BOXSTATE_STARTED,
+		},
+		{
+			name:      "Paused with StartedAt reconciles to STARTED",
+			infos:     []sdkboxlite.BoxInfo{{ID: "box-1", State: sdkboxlite.StatePaused, PID: 42, StartedAt: startedAt}},
+			wantSent:  true,
+			wantState: apiclient.BOXSTATE_STARTED,
+		},
+		{
+			name:     "Running without StartedAt is skipped",
+			infos:    []sdkboxlite.BoxInfo{{ID: "box-1", State: sdkboxlite.StateRunning, PID: 42}},
+			wantSent: false,
+		},
+		{
+			name:     "Paused without StartedAt is skipped",
+			infos:    []sdkboxlite.BoxInfo{{ID: "box-1", State: sdkboxlite.StatePaused, PID: 42}},
+			wantSent: false,
+		},
+		{
+			name:     "Stopping is skipped",
+			infos:    []sdkboxlite.BoxInfo{{ID: "box-1", State: sdkboxlite.StateStopping}},
+			wantSent: false,
+		},
+		{
+			name:     "Configured is skipped",
+			infos:    []sdkboxlite.BoxInfo{{ID: "box-1", State: sdkboxlite.StateConfigured}},
+			wantSent: false,
+		},
+		{
+			name:     "Failed is skipped",
+			infos:    []sdkboxlite.BoxInfo{{ID: "box-1", State: sdkboxlite.StateFailed}},
+			pending:  map[string]blclient.PulledImage{"box-1": {Digest: "sha256:abc", SizeBytes: 123}},
+			wantSent: false,
+		},
+		{
+			name:     "Unknown is skipped",
+			infos:    []sdkboxlite.BoxInfo{{ID: "box-1", State: sdkboxlite.StateUnknown}},
+			wantSent: false,
+		},
+		{
+			name:     "NotFound (absent locally) is skipped",
+			infos:    nil,
+			wantSent: false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			api := &runnerAPIStub{
+				startedBoxes: []map[string]any{},
+				transitionalBoxes: []map[string]any{
+					remoteBox("box-1", apiclient.BOXSTATE_ERROR),
+				},
+			}
+			server := httptest.NewServer(api.handler(t))
+			defer server.Close()
+
+			service := newSyncServiceForTest(server, &stubBoxReader{infos: tt.infos, pending: tt.pending})
+			if err := service.PerformSync(t.Context()); err != nil {
+				t.Fatalf("PerformSync: %v", err)
+			}
+
+			sentState, sent := api.updates["/box/box-1/state"]
+			if sent != tt.wantSent {
+				t.Fatalf("state update sent = %v (%q), want %v", sent, sentState, tt.wantSent)
+			}
+			if tt.wantSent && sentState != string(tt.wantState) {
+				t.Fatalf("reported state = %q, want %q", sentState, tt.wantState)
+			}
+		})
+	}
+}
+
+func TestPerformSyncDowngradesOldAPIBadRequestForErrorBoxWithoutDisruptingOtherBoxes(t *testing.T) {
+	tests := []struct {
+		name           string
+		errorBoxStatus int
+		wantErrorLog   bool
+	}{
+		{
+			name:           "old API 400 logs below Error and continues syncing",
+			errorBoxStatus: http.StatusBadRequest,
+			wantErrorLog:   false,
+		},
+		{
+			name:           "500 on error box still logs at Error",
+			errorBoxStatus: http.StatusInternalServerError,
+			wantErrorLog:   true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			api := &runnerAPIStub{
+				startedBoxes: []map[string]any{
+					remoteBox("box-normal", apiclient.BOXSTATE_STARTED),
+				},
+				transitionalBoxes: []map[string]any{
+					remoteBox("box-err", apiclient.BOXSTATE_ERROR),
+				},
+			}
+			baseHandler := api.handler(t)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodPut && r.URL.Path == "/box/box-err/state" {
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(tt.errorBoxStatus)
+					_, _ = w.Write([]byte(`{"statusCode":400,"message":"Cannot update state from error"}`))
+					return
+				}
+				baseHandler.ServeHTTP(w, r)
+			}))
+			defer server.Close()
+
+			reader := &stubBoxReader{
+				infos: []sdkboxlite.BoxInfo{
+					{ID: "box-err", State: sdkboxlite.StateStopped},
+					{ID: "box-normal", State: sdkboxlite.StateStopped},
+				},
+			}
+
+			var logBuf bytes.Buffer
+			service := newSyncServiceForTest(server, reader)
+			service.log = slog.New(slog.NewJSONHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+
+			if err := service.PerformSync(t.Context()); err != nil {
+				t.Fatalf("PerformSync: %v", err)
+			}
+
+			if got := api.updates["/box/box-normal/state"]; got != string(apiclient.BOXSTATE_STOPPED) {
+				t.Fatalf("box-normal state update = %q, want %q", got, apiclient.BOXSTATE_STOPPED)
+			}
+
+			var sawErrorLog, sawDowngradedLog bool
+			for _, line := range strings.Split(strings.TrimSpace(logBuf.String()), "\n") {
+				if line == "" {
+					continue
+				}
+				var record map[string]any
+				if err := json.Unmarshal([]byte(line), &record); err != nil {
+					t.Fatalf("parse log line %q: %v", line, err)
+				}
+				if record["boxId"] != "box-err" {
+					continue
+				}
+				level, _ := record["level"].(string)
+				if level == "ERROR" {
+					sawErrorLog = true
+				}
+				if level == "WARN" || level == "DEBUG" {
+					sawDowngradedLog = true
+				}
+			}
+
+			if sawErrorLog != tt.wantErrorLog {
+				t.Fatalf("box-err ERROR log = %v, want %v; logs:\n%s", sawErrorLog, tt.wantErrorLog, logBuf.String())
+			}
+			if !tt.wantErrorLog && !sawDowngradedLog {
+				t.Fatalf("expected WARN or DEBUG log for old-API 400 on box-err; logs:\n%s", logBuf.String())
+			}
+		})
 	}
 }

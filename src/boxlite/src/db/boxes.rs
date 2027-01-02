@@ -8,6 +8,7 @@
 
 pub(crate) mod mounts;
 pub(crate) mod outbound;
+pub(crate) mod proxy;
 
 use chrono::Utc;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
@@ -276,6 +277,9 @@ impl BoxStore {
              json = json_set( \
                  CASE WHEN json_type(json, '$.outbound_control') IS NULL THEN ?3 \
                       ELSE json_set(?3, '$.outbound_control', json -> '$.outbound_control') END, \
+                 '$.protected_boot', json_extract(json, '$.protected_boot'), \
+                 '$.proxy_abort', CASE WHEN ?2 IS NULL OR pid IS ?2 THEN json_extract(json, '$.proxy_abort') END, \
+                 '$.proxy_direct', CASE WHEN ?2 IS NULL OR pid IS ?2 THEN json_extract(json, '$.proxy_direct') END, \
                  '$.outbound_policy', json_extract(json, '$.outbound_policy'), \
                  '$.disk_size_gb', json_extract(json, '$.disk_size_gb'), \
                  '$.memory_mib', json_extract(json, '$.memory_mib'), \
@@ -470,6 +474,73 @@ impl BoxStore {
                 params![box_id],
             ))?,
         };
+        if changed == 0 {
+            return Err(BoxliteError::NotFound(box_id.to_string()));
+        }
+        Ok(())
+    }
+
+    /// Atomically persist or clear the active container ID override in box state
+    /// without modifying lifecycle columns (`status`, `pid`) or unrelated fields.
+    pub fn set_container_id(
+        &self,
+        box_id: &str,
+        container_id: Option<&crate::runtime::types::ContainerID>,
+    ) -> BoxliteResult<()> {
+        let changed = match container_id {
+            Some(cid) => db_err!(self.db.conn().execute(
+                "UPDATE box_state SET json = json_set(json, '$.container_id', ?1) WHERE id = ?2",
+                params![cid.as_str(), box_id],
+            ))?,
+            None => db_err!(self.db.conn().execute(
+                "UPDATE box_state SET json = json_set(json, '$.container_id', json('null')) WHERE id = ?1",
+                params![box_id],
+            ))?,
+        };
+        if changed == 0 {
+            return Err(BoxliteError::NotFound(box_id.to_string()));
+        }
+        Ok(())
+    }
+
+    /// Atomically record app-snapshot restore launch metadata (`container_id`,
+    /// `rootfs_initialized = true`, and `resolved_image` when present) before
+    /// launching the detached restore shim.
+    pub fn record_app_restore_launch(
+        &self,
+        box_id: &str,
+        container_id: &crate::runtime::types::ContainerID,
+        resolved_image: Option<&crate::images::ResolvedImage>,
+    ) -> BoxliteResult<()> {
+        let changed = match resolved_image {
+            Some(img) => {
+                let image_json = serde_json::to_string(img).map_err(|e| {
+                    BoxliteError::Database(format!("Failed to serialize resolved_image: {e}"))
+                })?;
+                db_err!(self.db.conn().execute(
+                    "UPDATE box_state SET json = json_set(json, '$.container_id', ?1, '$.rootfs_initialized', json('true'), '$.resolved_image', json(?2), '$.pending_app_restore', json('true')) WHERE id = ?3",
+                    params![container_id.as_str(), image_json, box_id],
+                ))?
+            }
+            None => db_err!(self.db.conn().execute(
+                "UPDATE box_state SET json = json_set(json, '$.container_id', ?1, '$.rootfs_initialized', json('true'), '$.pending_app_restore', json('true')) WHERE id = ?2",
+                params![container_id.as_str(), box_id],
+            ))?,
+        };
+        if changed == 0 {
+            return Err(BoxliteError::NotFound(box_id.to_string()));
+        }
+        Ok(())
+    }
+
+    /// Atomically reset app-snapshot restore launch metadata (`container_id`,
+    /// `rootfs_initialized`, and `resolved_image`) after confirmed stop and
+    /// disk removal ahead of cold-boot fallback.
+    pub fn clear_app_restore_launch(&self, box_id: &str) -> BoxliteResult<()> {
+        let changed = db_err!(self.db.conn().execute(
+            "UPDATE box_state SET json = json_set(json, '$.container_id', json('null'), '$.rootfs_initialized', json('false'), '$.resolved_image', json('null'), '$.pending_app_restore', json('false')) WHERE id = ?1",
+            params![box_id],
+        ))?;
         if changed == 0 {
             return Err(BoxliteError::NotFound(box_id.to_string()));
         }
@@ -928,6 +999,77 @@ mod tests {
     use crate::vmm::VmmKind;
     use std::path::PathBuf;
     use tempfile::tempdir;
+
+    #[test]
+    fn managed_bridge_pending_pin_survives_stale_lifecycle_write_and_reopen() {
+        use crate::net::gvproxy::managed::{ManagedProxyIdentity, ManagedRecoveryGateId, ProxyUdp};
+        let (store, dir) = create_test_db();
+        let stale = BoxState::new();
+        store.save(&create_test_config(TEST_ID_1), &stale).unwrap();
+        let op = proxy::Operation {
+            organization: "org".into(),
+            runner: "runner".into(),
+            gate: ManagedRecoveryGateId {
+                epoch: "boot".into(),
+                generation: "start".into(),
+            },
+            attempt: "bind".into(),
+            udp: Some(ProxyUdp::Blocked),
+            binding: Some(ManagedProxyIdentity {
+                epoch: "boot".into(),
+                registration_id: "a".into(),
+            }),
+        };
+        let pin = store
+            .begin_proxy(
+                TEST_ID_1,
+                None,
+                op.clone(),
+                Some("start".into()),
+                Default::default(),
+            )
+            .unwrap();
+        store.update_state(TEST_ID_1, &stale).unwrap();
+        let other = BoxStore::new(Database::open(&dir.path().join("test.db")).unwrap());
+        assert_eq!(other.proxy_pin(TEST_ID_1).unwrap().as_ref(), Some(&pin));
+        assert!(
+            other
+                .save_policy(TEST_ID_1, &Default::default(), None)
+                .is_err()
+        );
+        assert!(
+            other
+                .begin_proxy(TEST_ID_1, None, op, None, Default::default())
+                .is_err()
+        );
+        assert_eq!(other.proxy_pin(TEST_ID_1).unwrap().as_ref(), Some(&pin));
+
+        // The failed template child must be gone before a cold retry can own this pin.
+        let mut pending = pin.clone();
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let pid = child.id();
+        child.wait().unwrap();
+        store
+            .record_proxy_child(TEST_ID_1, &mut pending, pid)
+            .unwrap();
+        let mut stale = pin;
+        let live = std::process::id();
+        assert!(
+            other
+                .record_proxy_child(TEST_ID_1, &mut stale, live)
+                .is_err()
+        );
+        store
+            .record_proxy_child(TEST_ID_1, &mut pending, live)
+            .expect("cold fallback");
+        assert!(
+            store
+                .record_proxy_child(TEST_ID_1, &mut pending, pid)
+                .is_err()
+        );
+        assert!(matches!(other.proxy_pin(TEST_ID_1).unwrap(),
+            Some(proxy::Pin::Preparing {child: Some(record), ..}) if record.pid == live));
+    }
 
     #[test]
     fn stale_lifecycle_writer_preserves_directory_mounts() {

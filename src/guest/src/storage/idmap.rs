@@ -137,6 +137,27 @@ pub fn remap_mount(
         }
     };
 
+    if !remap_tree(&tree_fd, path, uid_mappings, gid_mappings)? {
+        return Ok(false);
+    }
+    sys::move_mount(
+        tree_fd.as_raw_fd(),
+        c"",
+        libc::AT_FDCWD,
+        &path_cstr,
+        sys::MOVE_MOUNT_F_EMPTY_PATH,
+    )
+    .map_err(|e| BoxliteError::Storage(format!("move_mount failed for {}: {e}", path.display())))?;
+    Ok(true)
+}
+
+/// Apply the mapping before publishing the detached mount in a container.
+pub(super) fn remap_tree(
+    tree_fd: &OwnedFd,
+    path: &Path,
+    uid_mappings: &[IdMapping],
+    gid_mappings: &[IdMapping],
+) -> BoxliteResult<bool> {
     // Create a user namespace with the desired UID/GID mappings
     let userns_fd = create_userns(uid_mappings, gid_mappings).map_err(|e| {
         BoxliteError::Storage(format!("Failed to create user namespace for idmap: {}", e))
@@ -150,8 +171,7 @@ pub fn remap_mount(
         userns_fd: userns_fd.as_raw_fd() as u64,
     };
 
-    let empty = CString::new("").unwrap();
-    if let Err(e) = sys::mount_setattr(tree_fd.as_raw_fd(), &empty, sys::AT_EMPTY_PATH, &attr) {
+    if let Err(e) = sys::mount_setattr(tree_fd.as_raw_fd(), c"", sys::AT_EMPTY_PATH, &attr) {
         if e.raw_os_error() == Some(libc::EINVAL) {
             tracing::warn!("mount_setattr EINVAL — filesystem may not support idmap");
             return Ok(false);
@@ -166,30 +186,6 @@ pub fn remap_mount(
             e
         )));
     }
-
-    drop(userns_fd);
-
-    // Replace the original mount with the idmapped clone
-    if let Err(e) = sys::move_mount(
-        tree_fd.as_raw_fd(),
-        &empty,
-        libc::AT_FDCWD,
-        &path_cstr,
-        sys::MOVE_MOUNT_F_EMPTY_PATH,
-    ) {
-        return Err(BoxliteError::Storage(format!(
-            "move_mount failed for {}: {}",
-            path.display(),
-            e
-        )));
-    }
-
-    tracing::info!(
-        "Applied idmap to {} ({} uid mappings, {} gid mappings)",
-        path.display(),
-        uid_mappings.len(),
-        gid_mappings.len()
-    );
 
     Ok(true)
 }
@@ -311,8 +307,9 @@ fn format_id_map(mappings: &[IdMapping]) -> String {
 }
 
 fn write_id_map(pid: i32, map_file: &str, mappings: &[IdMapping]) -> io::Result<()> {
+    // A user namespace needs both maps even when only one ID changes.
     if mappings.is_empty() {
-        return Ok(());
+        return write_proc_file(pid, map_file, "0 0 65536\n");
     }
     write_proc_file(pid, map_file, &format_id_map(mappings))
 }

@@ -1,13 +1,20 @@
 // Copyright 2026 BoxLite AI
 // SPDX-License-Identifier: AGPL-3.0
 
-import { ConflictException, Injectable, Logger, NotFoundException, ServiceUnavailableException } from '@nestjs/common'
+import {
+  BadRequestException,
+  ConflictException,
+  Injectable,
+  Logger,
+  NotFoundException,
+  ServiceUnavailableException,
+} from '@nestjs/common'
 import { Cron, CronExpression } from '@nestjs/schedule'
 import { randomUUID } from 'node:crypto'
 import { buffer } from 'node:stream/consumers'
 import tar from 'tar-stream'
 import { DataSource } from 'typeorm'
-import { AgentAccountsService, type Provider } from '../agent-accounts/agent-accounts.service'
+import { AccountNotConnected, AgentAccountsService, type Provider } from '../agent-accounts/agent-accounts.service'
 import { AgentKeysService } from '../agent-accounts/agent-keys.service'
 import { AgentModelService } from '../agent-model/agent-model.service'
 import { BoxService } from '../box/services/box.service'
@@ -87,7 +94,7 @@ export class AgentStartsService {
     private readonly keys: AgentKeysService,
   ) {}
 
-  async start(who: OrganizationAuthContext, input: StartInput): Promise<{ id: string }> {
+  private async checkStart(who: OrganizationAuthContext, input: StartInput) {
     if (!this.config.get('agentAccounts.modelUrl'))
       throw new ServiceUnavailableException('Agents are not set up on this server yet.')
     if (input.credential_id) {
@@ -95,35 +102,53 @@ export class AgentStartsService {
     } else {
       if (input.fallback_ids?.length) throw new ConflictException('Select a named key before adding fallback keys.')
       const models = await this.accounts.models(who, input.account)
-      const { fields } = await this.accounts.credential(who, input.account)
-      const offered = agentModels(input.account, models, fields, this.config.get('agentAccounts.pairs'))
+      const { fields, chatgptAccount } = await this.accounts.credential(who, input.account)
+      const pairs = this.config.get('agentAccounts.pairs')
+      const offered = agentModels(input.account, models, fields, pairs, !!chatgptAccount)
       if (!offered[input.agent]?.includes(input.model))
         throw new ConflictException('This model is no longer offered. Pick another one.')
     }
+  }
+
+  async start(who: OrganizationAuthContext, input: StartInput): Promise<{ id: string }> {
+    await this.checkStart(who, input)
     const sleep = managed(input.agent)
       ? { auto_stop: IDLE_SECONDS }
       : { auto_stop: TERMINAL_IDLE_SECONDS, auto_resume: false }
     return this.begin(who, input, sleep, (job) => this.setUp(who, input, job))
   }
 
-  /** Opens a program that the person signs in to by themselves, in its own terminal. */
+  /** Only an explicit account selection may spend the person's connected plan. */
   async open(
     who: OrganizationAuthContext,
     agent: TerminalAgent,
-    { task, repository }: { task?: string; repository?: string } = {},
+    {
+      task,
+      repository,
+      account,
+      model,
+    }: { task?: string; repository?: string; account?: 'chatgpt'; model?: string } = {},
   ): Promise<{ id: string }> {
-    const { name, account } = TERMINAL_PROGRAMS[agent]
-    if (!this.config.get('agentAccounts.types')?.includes(account))
+    const { name, account: type } = TERMINAL_PROGRAMS[agent]
+    if (!this.config.get('agentAccounts.types')?.includes(type))
       throw new ServiceUnavailableException('This agent is not available yet.')
     await this.terminals.requireOnlyMember(who)
-    // Waking ends in a new sign-in, so only the person does it.
+    let linked: StartInput | undefined
+    if (account !== undefined || model !== undefined) {
+      if (agent !== 'codex' || account !== 'chatgpt' || !model)
+        throw new BadRequestException('Select ChatGPT and a model for the Codex terminal.')
+      linked = { agent, account, model, repository, task: task ?? '' }
+      await this.checkStart(who, linked)
+    }
     const sleep = { auto_stop: TERMINAL_IDLE_SECONDS, auto_resume: false }
     return this.begin(who, { task: task ?? name, agent }, sleep, async (job) => {
       // Somebody may have joined while the Box was made.
       await this.terminals.mark(who, job.boxId, agent).catch((error) => {
         throw error instanceof ConflictException ? new StartFailed(error.message) : error
       })
+      if (linked) return this.setUp(who, linked, job, 'terminal')
       await job.save({ phase: 'install' })
+      if (agent === 'codex') await checkProgram(job.exec, agent)
       const files = await prepareNative({ agent, task, cwd: workspace(repository) }, installer(job, name))
       await this.workspaceFiles(job, files, repository)
       return TERMINAL_ID
@@ -228,7 +253,7 @@ export class AgentStartsService {
       const agentId = await work({ boxId, call, exec, save })
       await save({ phase: 'done', agent_id: agentId })
     } catch (error) {
-      const known = error instanceof StartFailed
+      const known = error instanceof StartFailed || error instanceof AccountNotConnected
       this.logger.warn(`Start ${job.id} failed in ${phase}: ${error instanceof Error ? error.message : 'unknown'}`)
       const message = known ? error.message : 'Something went wrong. Start the agent again.'
       await save({ error: message }).catch(() => undefined)
@@ -239,12 +264,11 @@ export class AgentStartsService {
     }
   }
 
-  private async setUp(who: OrganizationAuthContext, input: StartInput, job: Job) {
+  private async setUp(who: OrganizationAuthContext, input: StartInput, job: Job, view?: 'terminal') {
     const { boxId, call, exec, save } = job
     await save({ phase: 'install' })
     const { agent: program, account, repository, task } = input
-    if (managed(program))
-      await exec('This Box did not get the agent program. Try again later.', 'test -x "$1"', [PROGRAMS[program]])
+    if (managed(program)) await checkProgram(exec, program)
     const named = input.credential_id && { ...input, credential_id: input.credential_id }
     const { api, fields } = named ? await this.keys.prepare(who, named) : await this.accounts.credential(who, account)
     const key = named ? await this.keys.issue(who, boxId, named) : await this.models.issueKey(who, boxId, account)
@@ -253,7 +277,8 @@ export class AgentStartsService {
     const model = modelId(input)
     // A named key allows one model. With a personal account the agent may switch to any other of its models.
     const models = named ? [model] : await this.accounts.models(who, account)
-    const files = managed(program)
+    const chat = program === 'opencode' || (program === 'codex' && view !== 'terminal')
+    const files = chat
       ? settingsFiles(program, { key, url, account, fields, models, api, cwd })
       : await prepareNative(
           {
@@ -272,7 +297,7 @@ export class AgentStartsService {
 
     await save({ phase: 'agent' })
     if (!managed(program)) await exec('Could not start the agent.', 'sh /home/boxlite/.boxlite-agent/open start', [])
-    const agent = managed(program)
+    const agent = chat
       ? await call<{ id: string }>('POST', '/agents', {
           agent: input.agent,
           options: { cwd, config: { model: input.model } },
@@ -291,10 +316,10 @@ export class AgentStartsService {
         who.userId,
         account,
         repository ?? null,
-        managed(program) ? null : titleOf(task),
+        chat || !task ? null : titleOf(task),
       ],
     )
-    if (!managed(program)) return agent.id
+    if (!chat) return agent.id
     const path = `/agents/${encodeURIComponent(agent.id)}`
     await call('PATCH', path, { title: titleOf(input.task) }).catch(() => undefined)
     await call('POST', `${path}/turns`, { text: input.task })
@@ -334,6 +359,10 @@ export class AgentStartsService {
 /** The provider's own name for the model. OpenCode puts the provider first. */
 const modelId = ({ agent, account, model }: StartInput) =>
   agent === 'opencode' ? model.slice(openCodeProvider(account).length + 1) : model
+
+function checkProgram(exec: Job['exec'], agent: AgentKind) {
+  return exec('This Box did not get the agent program. Try again later.', 'test -x "$1"', [PROGRAMS[agent]])
+}
 
 function installer({ exec }: Job, name: string) {
   return (script: string, args: string[]) => {

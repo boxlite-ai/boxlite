@@ -90,6 +90,7 @@ help:
 	@echo "    make coverage:vmm:kvm      - Add KVM hardware coverage to existing unit profiles"
 	@echo "    make coverage:vmm:boot     - Add real-kernel boot coverage of VMM_KERNEL to existing profiles"
 	@echo "    make coverage:jailer:cgroup - Add Linux delegated-cgroup no-fork spawn coverage to existing unit profiles"
+	@echo "    make coverage:managed-bridge - Add native proxy and recovery coverage using real gvproxy"
 	@echo "    make test:guest-perms       - Run guest mount tests (privileged cases use sudo)"
 	@echo "    make test:guest-artifacts   - Build and qualify the standalone guest artifacts"
 	@echo "    make test:warm-cache:rust   - Pre-warm Rust integration image cache"

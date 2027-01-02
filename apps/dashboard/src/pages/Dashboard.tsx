@@ -72,7 +72,7 @@ const Dashboard: React.FC = () => {
 
   const content = (
     <div className="min-h-0 min-w-0 flex-1">
-      <div className="w-full min-h-[var(--app-content-height,calc(100svh_-_64px))] overscroll-none">
+      <div className="w-full min-h-[var(--app-content-height)] overscroll-none">
         <Suspense
           fallback={
             <div className="page-container pt-6">
@@ -87,16 +87,11 @@ const Dashboard: React.FC = () => {
   )
 
   return (
-    <div
-      className={cn(
-        'relative w-full [--app-banner-height:0px]',
-        isBannerVisible && 'pt-16 [--app-banner-height:4rem] md:pt-12 md:[--app-banner-height:3rem]',
-      )}
-    >
+    <div className={cn('relative w-full', isBannerVisible && 'workspace-with-banner pt-[var(--app-banner-height)]')}>
       {isBannerVisible && bannerText && (
         <AnnouncementBanner text={bannerText} onDismiss={handleDismissBanner} learnMoreUrl={bannerLearnMoreUrl} />
       )}
-      <div className="flex min-h-[calc(100svh_-_var(--app-banner-height))] flex-col">
+      <div className="flex flex-col">
         <ConsoleNavigation isBannerVisible={isBannerVisible}>{content}</ConsoleNavigation>
         {/* Keyed by organization, so switching to another organization shows its own welcome. */}
         <WelcomeDialog key={selectedOrganization?.id} />

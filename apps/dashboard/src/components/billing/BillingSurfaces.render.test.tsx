@@ -102,6 +102,7 @@ describe('billing surface contracts', () => {
       </MemoryRouter>,
     )
     expect(host.querySelector('thead')?.textContent).toContain('$149')
+    expect(host.querySelector('thead')?.textContent).toContain('$250 included usage')
     const quota = [...host.querySelectorAll('tr')].find(
       (tr) => tr.querySelector('th')?.textContent === 'Included usage value',
     )
@@ -120,8 +121,15 @@ describe('billing surface contracts', () => {
     expect(host.querySelector('thead')?.textContent).toContain('Starter$149')
     expect(host.querySelector('thead')?.textContent).not.toContain('/ month')
     expect(row('Included usage value').textContent).toContain('$30$250$900')
-    expect(row('Max Box size').textContent).toContain('1C · 2G · 10G')
-    expect([...row('Max concurrency').querySelectorAll('td')].map((td) => td.textContent)).toEqual([
+    expect(within(host).getByRole('row', { name: /Published Box size/ }).textContent).toContain('1C · 2G · 10G')
+    const totals = row('Total Boxes (including stopped)')
+    expect([...totals.querySelectorAll('td')].map((td) => td.textContent)).toEqual([
+      '20',
+      '100',
+      '1,000',
+      'By agreement',
+    ])
+    expect([...row('Published running count').querySelectorAll('td')].map((td) => td.textContent)).toEqual([
       '2',
       '80',
       '1,000',
@@ -138,6 +146,20 @@ describe('billing surface contracts', () => {
     expect(row('Box usage dashboard').querySelectorAll('td')[2].textContent).toBe('Included')
     expect(row('Key management')).toBeUndefined()
     expect(row('Enterprise SSO').textContent).toContain('Coming soon')
+  })
+  it('distinguishes a zero Box allowance from unlimited and unknown', () => {
+    const plans = catalog.map((entry, i) => ({ ...entry, concurrencyLimit: [0, null, -1][i] }))
+    const host = render(
+      <MemoryRouter>
+        <PlanComparison plans={plans} />
+      </MemoryRouter>,
+    )
+    const total = within(host).getByRole('row', { name: /Total Boxes \(including stopped\)/ })
+    expect(
+      within(total)
+        .getAllByRole('cell')
+        .map((cell) => cell.textContent),
+    ).toEqual(['0', 'Unlimited', '—Not specified', 'By agreement'])
   })
   it.each([
     [1, '1 Second'],
@@ -241,8 +263,8 @@ describe('billing surface contracts', () => {
       </MemoryRouter>,
     )
     expect(host.textContent).toContain('No plans are available right now.')
-    const row = [...host.querySelectorAll('tr')].find((tr) => tr.querySelector('th')?.textContent === 'Max Box size')!
-    expect(row.querySelectorAll('td')[3].textContent).toBe('—Not specified')
+    const row = within(host).getByRole('row', { name: /Published Box size/ })
+    expect(within(row).getAllByRole('cell')[3].textContent).toBe('—Not specified')
   })
   it('presents PAYG without a monthly price and prevents non-owner plan actions', () => {
     const host = render(
@@ -280,6 +302,7 @@ describe('billing surface contracts', () => {
       name: 'Starter (legacy)',
       priceMonthlyCents: 500,
       includedQuotaCents: 2000,
+      concurrencyLimit: 40,
       selfServe: true,
     }
     const starter = {
@@ -324,10 +347,11 @@ describe('billing surface contracts', () => {
     expect(included[3].textContent).toBe('$1,000')
     expect(included[5].textContent).toBe('$20')
     expect(row('Usage per dollar')[3].textContent).toBe('10× PAYG')
-    expect(row('Max Boxes')[2].textContent).toBe('80')
-    expect(row('Max concurrency')[2].textContent).toBe('80')
-    expect(row('Max Box size')[2].textContent).toBe('2C · 4G · 20G')
-    expect(row('Max Boxes')[5].textContent).toBe('40')
+    expect(host.textContent).toContain('Total Boxes (including stopped)')
+    expect(row('Total Boxes (including stopped)')[2].textContent).toBe('80')
+    expect(row('Published running count')[2].textContent).toBe('80')
+    expect(row('Published Box size')[2].textContent).toBe('2C · 4G · 20G')
+    expect(row('Total Boxes (including stopped)')[5].textContent).toBe('40')
     expect(row('Trial eligibility')[2].textContent).toContain('3 days · card verification required')
   })
   it.each([
@@ -425,13 +449,19 @@ describe('billing surface contracts', () => {
     ])
     expect(view.getByRole('heading', { name: 'Subscribed Plan' })).toBeDefined()
     expect(host.textContent).toContain('Pro$149/mo')
-    expect(host.textContent).toContain('Credit Balance$88.45')
+    expect(host.textContent).toContain('Settled credit balance$88.45')
     expect(host.textContent).not.toContain('$87.45')
     expect(host.textContent).toContain('Plan Included Credits$18.45Credits used$1.55 / $20.00')
     expect(host.textContent).toContain('Granted Credits$60.00Credits used$20.00 / $80.00')
     expect(host.textContent).toContain('Purchased Credits$50.00Credits used$0.00 / $50.00')
     expect(host.textContent).not.toContain('FREE TRIAL')
   })
+  it('keeps cents in the subscribed monthly price', () => {
+    const catalogPlan = { ...catalog[1], priceMonthlyCents: 1099 }
+    const host = render(<CycleOverview wallet={wallet} organizationPlan={plan} catalogPlan={catalogPlan} />)
+    expect(host.textContent).toContain('$10.99/mo')
+  })
+
   it('shows the remaining trial time in the active subscription summary', () => {
     vi.useFakeTimers()
     vi.setSystemTime(new Date(2026, 7, 4))
@@ -459,7 +489,7 @@ describe('billing surface contracts', () => {
   it('keeps all three empty categories visible and preserves debt without a subscription', () => {
     const host = render(<CycleOverview wallet={{ ...wallet, balanceCents: -125, ongoingBalanceCents: -225 }} />)
     expect(host.textContent).toContain('Pay as you go')
-    expect(host.textContent).toContain('Credit Balance-$1.25')
+    expect(host.textContent).toContain('Settled credit balance-$1.25')
     expect(host.textContent).toContain('No active credits.')
     for (const label of ['Plan Included Credits', 'Granted Credits', 'Purchased Credits']) {
       expect(host.textContent).toContain(label + '$0.00')
@@ -473,7 +503,7 @@ describe('billing surface contracts', () => {
   })
   it('does not report zero balances when the wallet omits its breakdown', () => {
     const host = render(<CycleOverview wallet={{ ...wallet, creditDetails: undefined }} organizationPlan={plan} />)
-    expect(host.textContent).toContain('Credit Balance$20.00')
+    expect(host.textContent).toContain('Settled credit balance$20.00')
     expect(host.textContent).toContain('Granted Credits—')
     expect(host.textContent).toContain('Credit details unavailable.')
     expect(host.textContent).not.toContain('Credits used')

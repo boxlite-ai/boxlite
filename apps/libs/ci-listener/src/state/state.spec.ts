@@ -151,6 +151,33 @@ for (const backend of ['sqlite', 'postgres'] as const) {
       ])
     })
     const owner = async (): Promise<ExecutionLease> => (await state.acquire(randomUUID(), 10_000))!
+    if (backend === 'postgres')
+      it.each(['insert', 'batch', 'update'])(
+        'projects only active-scope organizations on PostgreSQL %s',
+        async (mode) => {
+          const client = pg
+          if (!client) throw Error('Expected PostgreSQL')
+          const lease = await owner()
+          const key = 'active-scope/' + 'a'.repeat(64)
+          const [existing] =
+            mode === 'update' ? await state.commit(lease, [{ key, expected: null, payload: { active: 1 } }]) : []
+          const [marker] = await state.commit(lease, [
+            { key, expected: existing?.version ?? null, payload: { active: 1, organization: 'tenant-a' } },
+            ...(mode === 'batch'
+              ? [{ key: 'notice/test', expected: null, payload: { organization: 'tenant-b' } }]
+              : []),
+          ])
+          const projections = () =>
+            client.query(
+              `SELECT record_key, to_jsonb(s)->>'active_scope_organization' AS organization
+               FROM ci_listener_state s WHERE namespace=$1 AND to_jsonb(s)->>'active_scope_organization' IS NOT NULL`,
+              [namespace],
+            )
+          expect(await projections()).toEqual([{ record_key: key, organization: 'tenant-a' }])
+          await state.commit(lease, [{ key, expected: marker.version, payload: { active: 1, organization: null } }])
+          expect(await projections()).toEqual([])
+        },
+      )
     const roots = () =>
       database.transaction(namespace, async (tx) => ({
         owner: await tx.get('@owner'),

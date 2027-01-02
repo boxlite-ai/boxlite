@@ -120,7 +120,7 @@ impl GvproxyBackend {
     }
 
     /// One-shot HTTP/1.1 request to the services socket. Returns `(status, body)`.
-    async fn request(
+    pub(super) async fn request(
         &self,
         method: Method,
         path: &str,
@@ -186,11 +186,12 @@ impl GvproxyBackend {
             // A rejection is definitive even if reading its error body fails.
             *unconfirmed = resp.status().is_success();
             let body = resp.into_body();
-            let collected = if matches!(path, "/network/outbound" | "/network/guest-link") {
-                Limited::new(body, limit).collect().await
-            } else {
-                body.collect().await.map_err(Into::into)
-            };
+            let collected =
+                if path.starts_with("/network/outbound") || path == "/network/guest-link" {
+                    Limited::new(body, limit).collect().await
+                } else {
+                    body.collect().await.map_err(Into::into)
+                };
             let bytes = collected
                 .map_err(|e| {
                     BoxliteError::Network(format!("gvproxy services read {path} failed: {e}"))
@@ -642,10 +643,30 @@ fn http_reply_complete(reply: &[u8]) -> bool {
 /// Parse gvproxy's `/stats` body onto the neutral [`NetworkBackendStats`]'s typed
 /// fields. Parsing goes via gvproxy's own `NetworkStats` wire shape (PascalCase),
 /// so that gvproxy-specific format stays out of `net::`.
+///
+/// Direction semantics:
+/// - `bytes_sent` (`BytesSent`) is host → guest (Box RX); `bytes_received`
+///   (`BytesReceived`) is guest → host (Box TX).
+/// - Inside `"Shaper"`, `Tx*` counters follow Box TX (guest → host) and `Rx*`
+///   counters follow Box RX (host → guest). `TxThrottledNs` and `RxThrottledNs`
+///   record cumulative estimated deficit wait time in nanoseconds and are
+///   converted to milliseconds via `/ 1_000_000`.
+/// - When `"Shaper"` is absent (older `boxlite-shim`), `throttle` stays `None`
+///   so downstream consumers distinguish `0` (supported, unthrottled) from `null`
+///   (unavailable).
 fn parse_stats(body: &str) -> BoxliteResult<NetworkBackendStats> {
     let wire = super::NetworkStats::from_json_str(body).map_err(|e| {
         BoxliteError::Network(format!("gvproxy /stats parse failed: {e} (body: {body})"))
     })?;
+    let throttle = wire.shaper.map(|shaper| crate::net::NetworkThrottleStats {
+        tx_throttled_events: shaper.tx_throttled_events,
+        tx_throttled_ms: shaper.tx_throttled_ns / 1_000_000,
+        rx_throttled_events: shaper.rx_throttled_events,
+        rx_throttled_ms: shaper.rx_throttled_ns / 1_000_000,
+        rx_dropped_frames: shaper.rx_dropped_frames,
+        rx_dropped_bytes: shaper.rx_dropped_bytes,
+        rx_delivered_bytes: shaper.rx_delivered_bytes,
+    });
     Ok(NetworkBackendStats {
         bytes_sent: wire.bytes_sent,
         bytes_received: wire.bytes_received,
@@ -654,6 +675,7 @@ fn parse_stats(body: &str) -> BoxliteResult<NetworkBackendStats> {
         tcp_retransmits: wire.tcp.retransmits,
         tcp_timeouts: wire.tcp.timeouts,
         tcp_forward_max_inflight_drop: wire.tcp.forward_max_inflight_drop,
+        throttle,
     })
 }
 
@@ -2054,5 +2076,84 @@ mod tests {
             format!("{err}").contains("cannot dial guest"),
             "error should carry the bridge's cause: {err}"
         );
+    }
+
+    #[test]
+    fn parse_stats_maps_shaper_ns_to_ms_and_preserves_absent_as_none() {
+        let with_shaper = r#"{
+            "BytesSent": 100,
+            "BytesReceived": 200,
+            "TCP": {
+                "ForwardMaxInFlightDrop": 0,
+                "CurrentEstablished": 1,
+                "FailedConnectionAttempts": 0,
+                "Retransmits": 0,
+                "Timeouts": 0
+            },
+            "Shaper": {
+                "TxThrottledEvents": 3,
+                "TxThrottledNs": 25999999,
+                "RxThrottledEvents": 5,
+                "RxThrottledNs": 1500000,
+                "RxDroppedFrames": 2,
+                "RxDroppedBytes": 2800,
+                "RxDeliveredBytes": 64000
+            }
+        }"#;
+        let parsed = parse_stats(with_shaper).expect("parse with shaper");
+        assert_eq!(parsed.bytes_sent(), 100);
+        assert_eq!(parsed.bytes_received(), 200);
+        assert_eq!(
+            parsed.throttle(),
+            Some(crate::net::NetworkThrottleStats {
+                tx_throttled_events: 3,
+                tx_throttled_ms: 25,
+                rx_throttled_events: 5,
+                rx_throttled_ms: 1,
+                rx_dropped_frames: 2,
+                rx_dropped_bytes: 2_800,
+                rx_delivered_bytes: 64_000,
+            })
+        );
+
+        let zero_shaper = r#"{
+            "BytesSent": 0,
+            "BytesReceived": 0,
+            "TCP": {
+                "ForwardMaxInFlightDrop": 0,
+                "CurrentEstablished": 0,
+                "FailedConnectionAttempts": 0,
+                "Retransmits": 0,
+                "Timeouts": 0
+            },
+            "Shaper": {
+                "TxThrottledEvents": 0,
+                "TxThrottledNs": 0,
+                "RxThrottledEvents": 0,
+                "RxThrottledNs": 0,
+                "RxDroppedFrames": 0,
+                "RxDroppedBytes": 0,
+                "RxDeliveredBytes": 0
+            }
+        }"#;
+        let parsed_zero = parse_stats(zero_shaper).expect("parse zero shaper");
+        assert_eq!(
+            parsed_zero.throttle(),
+            Some(crate::net::NetworkThrottleStats::default())
+        );
+
+        let old_shim = r#"{
+            "BytesSent": 10,
+            "BytesReceived": 20,
+            "TCP": {
+                "ForwardMaxInFlightDrop": 0,
+                "CurrentEstablished": 0,
+                "FailedConnectionAttempts": 0,
+                "Retransmits": 0,
+                "Timeouts": 0
+            }
+        }"#;
+        let parsed_old = parse_stats(old_shim).expect("parse without shaper");
+        assert_eq!(parsed_old.throttle(), None);
     }
 }

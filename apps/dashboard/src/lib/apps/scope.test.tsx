@@ -1,8 +1,10 @@
 // @vitest-environment jsdom
 /* Copyright 2026 BoxLite AI · SPDX-License-Identifier: AGPL-3.0 */
 
+import { fireEvent, within, screen } from '@testing-library/dom'
 import { AgentHandoffPanel } from '@/components/apps/AgentHandoffPanel'
 import { OrganizationScope } from '@/components/apps/OrganizationScope'
+import { VolumeFilesSheet } from '@/components/apps/VolumeFiles'
 import { DatabaseTab } from '@/components/apps/tabs/DatabaseTab'
 import { DomainsTab } from '@/components/apps/tabs/DomainsTab'
 import type { AppDetail } from './types'
@@ -10,11 +12,11 @@ import { ApiClient } from '@/api/apiClient'
 import { useCreateApp } from '@/hooks/mutations/useAppMutations'
 import { useAppQuery, useAppsQuery } from '@/hooks/queries/useAppsQuery'
 import { queryKeys } from '@/hooks/queries/queryKeys'
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { keepPreviousData, QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import axios, { AxiosError, type AxiosResponse, type InternalAxiosRequestConfig } from 'axios'
 import { act, useState, type ReactNode } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
-import { MemoryRouter, useLocation } from 'react-router-dom'
+import { MemoryRouter, useLocation, useSearchParams } from 'react-router-dom'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 const state = vi.hoisted(() => ({
@@ -127,6 +129,30 @@ describe('cloud App organization isolation', () => {
     expect(cache.getQueryData(queryKeys.apps.list('org-a'))).toEqual([{ id: 'a', name: 'app-a' }])
     expect(requests.map((request) => request.url)).toEqual(['/v1/org-a/apps', '/v1/org-b/apps'])
     expect(requests.every((request) => request.headers.Authorization === 'Bearer platform-token')).toBe(true)
+  })
+
+  it('withholds the previous app while a new environment loads', async () => {
+    cache.setDefaultOptions({ queries: { retry: false, placeholderData: keepPreviousData } })
+    const staging = Promise.withResolvers<void>()
+    respond = async (request) => {
+      const env = request.params.env
+      if (env === 'staging') await staging.promise
+      return response(request, { id: 'app-1', environment: env, status: 'draft', releases: [] })
+    }
+    function Detail() {
+      const [, switchEnvironment] = useSearchParams()
+      const { data } = useAppQuery('app-1')
+      return <button onClick={() => switchEnvironment({ env: 'staging' })}>{data?.environment ?? 'loading'}</button>
+    }
+    render(<Detail />)
+    await settled()
+    const change = within(host).getByRole('button', { name: 'main' })
+    await act(async () => change.click())
+    expect(requests.at(-1)?.params).toEqual({ env: 'staging' })
+    expect(host.textContent).toBe('loading')
+    staging.resolve()
+    await settled()
+    expect(host.textContent).toBe('staging')
   })
 
   it('uses the explicit view endpoint and keeps the selected environment', async () => {
@@ -249,6 +275,110 @@ describe('cloud App organization isolation', () => {
       await expect(create.mutateAsync({ name: 'demo' })).rejects.toThrow('permission')
     })
     expect(requests).toHaveLength(0)
+  })
+
+  it('scopes a pending folder deletion to its full path after navigating to the volume root', async () => {
+    const removal = Promise.withResolvers<void>()
+    respond = async (request) => {
+      if (request.method === 'delete') {
+        await removal.promise
+        return response(request, { volume: 'data', path: '/reports/archive', removed: 'directory' })
+      }
+      const folders = request.params.path === '/' ? ['reports', 'archive'] : ['archive']
+      return response(request, { entries: folders.map((name) => ({ name, type: 'dir' })) })
+    }
+    const volume = {
+      name: 'data',
+      mountPath: '/data',
+      mode: 'rw',
+      volumeName: 'shop-data',
+      volumeId: null,
+      sizeBytes: null,
+      state: null,
+    }
+    render(
+      <VolumeFilesSheet app={{ id: 'shop', environment: 'staging' } as AppDetail} volume={volume} onClose={vi.fn()} />,
+      '/dashboard/apps/shop?env=staging',
+    )
+    await settled()
+    const button = (name: string) => screen.getByRole<HTMLButtonElement>('button', { name })
+    await act(async () => button('Open reports').click())
+    await settled()
+    await act(async () => button('Delete archive').click())
+    expect(screen.getByText(/data:\/reports\/archive/)).toBeTruthy()
+    await act(async () => button('Delete').click())
+    await settled()
+    expect(button('Delete archive').disabled).toBe(true)
+    await act(async () => button('data').click())
+    await settled()
+    expect(button('Delete archive').disabled).toBe(false)
+    await act(async () => removal.resolve())
+    await settled()
+    expect(requests.filter(({ method }) => method === 'delete')).toMatchObject([
+      {
+        url: '/v1/org-a/apps/shop/volumes/data/files',
+        params: { env: 'staging', path: '/reports/archive', recursive: 1 },
+      },
+    ])
+  })
+
+  async function openDomainBinding() {
+    render(
+      <DomainsTab
+        app={
+          {
+            id: 'app-one',
+            environment: 'main',
+            visibility: 'private',
+            domains: { supported: true, target: null, list: [] },
+          } as AppDetail
+        }
+      />,
+    )
+    await act(async () => within(host).getByRole('button', { name: 'Bind domain' }).click())
+    return within(screen.getByRole('dialog')).getByRole<HTMLInputElement>('textbox')
+  }
+
+  it('retains the hostname and accepts a retry after a failed domain binding', async () => {
+    respond = async () => {
+      throw new Error('offline')
+    }
+    const input = await openDomainBinding()
+    act(() => {
+      fireEvent.change(input, { target: { value: 'held.example.test' } })
+    })
+    await act(async () => {
+      fireEvent.keyDown(input, { key: 'Enter' })
+    })
+    await settled()
+    expect(requests).toHaveLength(1)
+    expect(screen.getByRole<HTMLInputElement>('textbox').value).toBe('held.example.test')
+    respond = async (request) => response(request, { host: 'held.example.test' })
+    await act(async () => {
+      fireEvent.keyDown(input, { key: 'Enter' })
+    })
+    await settled()
+    expect(screen.queryByRole('dialog')).toBeNull()
+    expect(requests).toHaveLength(2)
+    expect(JSON.parse(requests[1].data)).toEqual({ host: 'held.example.test' })
+  })
+
+  it('does not repeat a pending domain binding on Enter', async () => {
+    const pending = Promise.withResolvers<void>()
+    respond = async (request) => {
+      await pending.promise
+      return response(request, { host: 'held.example.test' })
+    }
+    const input = await openDomainBinding()
+    act(() => {
+      fireEvent.change(input, { target: { value: 'held.example.test' } })
+    })
+    await act(async () => {
+      input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))
+      input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))
+    })
+    await act(async () => pending.resolve())
+    expect(requests).toHaveLength(1)
   })
 
   it('binds an existing platform domain in the App environment without a BYOD verification flow', async () => {

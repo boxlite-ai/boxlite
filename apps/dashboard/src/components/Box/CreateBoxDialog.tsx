@@ -9,8 +9,8 @@ import {
   FormDialogFooter as DialogFooter,
   FormDialogBody,
 } from '@/components/ui/form-dialog'
-import { AsciiButton } from '@/components/ascii'
-import { BRAND, PanelNote } from '@/components/ascii'
+import { AsciiButton, PanelNote } from '@/components/ascii'
+import { Button } from '@/components/ui/button'
 import { Dialog, DialogDescription, DialogTitle, DialogTrigger } from '@/components/ui/dialog'
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from '@/components/ui/dropdown-menu'
 import { Switch } from '@/components/ui/switch'
@@ -28,17 +28,19 @@ import { formatLifecycleSeconds, validateLifecyclePolicy, validateMounts, type B
 import { useUsagePricesQuery } from '@/hooks/queries/useUsagePricesQuery'
 import { useImagesQuery } from '@/hooks/queries/useImagesQuery'
 import { useVolumesQuery } from '@/hooks/queries/useVolumesQuery'
+import { useLatestRequest } from '@/hooks/useLatestRequest'
+import { BoxliteError } from '@/api/errors'
 import { VolumeState } from '@boxlite-ai/api-client'
 import { cn } from '@/lib/utils'
-import type { Box } from '@boxlite-ai/api-client'
-import { ChevronDown } from '@/components/ui/icon'
-import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react'
+import { Check, ChevronDown, X } from '@/components/ui/icon'
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { generatePath, useNavigate } from 'react-router-dom'
 import { toast } from 'sonner'
 
 const CPU_STOPS = [0.125, 0.25, 0.5, 1, 2, 4, 8, 16]
 
 const NAME_REGEX = /^[a-zA-Z0-9][a-zA-Z0-9._-]*$/
+const NAME_ERROR = 'Start with a letter or digit. Use only letters, digits, dots, underscores and dashes.'
 
 const DEFAULTS = {
   cpu: 1,
@@ -68,11 +70,9 @@ export function resolvePerBoxLimits(org: OrgPerBoxLimits | null | undefined) {
   }
 }
 
-// Stepper: − / editable value / + . Enforces the ceiling at both edges — the
-// input is pinned at max the moment the typed value would overshoot (so the box
-// never visually holds an over-limit value), and blur/Enter normalizes an empty
-// or shortened entry (parseInt("") → NaN → min).
+// Preserve invalid input for correction. Only valid sizes can be capped at the organization limit.
 function Stepper({
+  id,
   resource,
   value,
   onChange,
@@ -82,6 +82,7 @@ function Stepper({
   fractional = false,
   onValidityChange,
 }: {
+  id: string
   resource: string
   value: number
   onChange: (v: number) => void
@@ -103,100 +104,76 @@ function Stepper({
     const v = Math.max(min, n)
     return max != null ? Math.min(max, v) : v
   }
-  // Handle a keystroke or paste: clamp the raw text to max so the input can
-  // never display an out-of-range value (defeats the earlier bug where blur
-  // wouldn't re-sync `text` when the clamped result equalled the previous
-  // parent value, leaving a stale typed number in the box).
   const handleTyped = (raw: string) => {
-    if (fractional) {
-      const n = Number(raw)
-      const valid =
-        (wholeMiB ? /^\d+(?:\.\d*)?$/ : /^\d+(?:\.\d{0,3})?$/).test(raw) &&
-        Number.isFinite(n) &&
-        n >= min &&
-        (!wholeMiB || Number.isInteger(n * 1024))
-      setInvalid(!valid)
-      onValidityChange?.(valid)
-      if (!valid) {
-        setText(raw)
-        return
-      }
-      if (max != null && n > max) onExceed?.()
-      const next = clamp(n)
-      setText(next === n ? raw : String(next))
-      onChange(next)
+    const n = Number(raw)
+    const validSize = !fractional
+      ? /^\d+$/.test(raw) && Number.isSafeInteger(n)
+      : wholeMiB
+        ? /^\d+(?:\.\d*)?$/.test(raw) && Number.isInteger(n * 1024)
+        : /^\d+(?:\.\d{0,3})?$/.test(raw)
+    const valid = validSize && Number.isFinite(n) && n >= min
+    setInvalid(!valid)
+    onValidityChange?.(valid)
+    if (!valid) {
+      setText(raw)
       return
     }
-    const digits = raw.replace(/[^0-9]/g, '')
-    if (digits === '') {
-      setText('')
-      return
-    }
-    const n = parseInt(digits, 10)
-    if (max != null && n > max) {
-      onExceed?.()
-      setText(String(max))
-      return
-    }
-    setText(digits)
-  }
-  // On blur / Enter, normalize the text and forward the value to the parent.
-  // Text sync is unconditional so `text` stays consistent even when the parent
-  // value doesn't change (e.g., already at max).
-  const commit = (raw: string) => {
-    if (fractional) {
-      handleTyped(raw)
-      return
-    }
-    const n = parseInt(raw, 10)
-    const next = Number.isFinite(n) ? clamp(n) : min
+    if (max != null && n > max) onExceed?.()
+    const next = clamp(n)
+    setText(next === n ? raw : String(next))
     onChange(next)
-    setText(String(next))
   }
+  const error = !invalid
+    ? undefined
+    : !fractional
+      ? 'Enter a whole number of GiB, at least 1.'
+      : wholeMiB
+        ? 'Enter memory in whole MiB increments, at least 0.125 GiB.'
+        : 'Enter at least 0.125 CPU with up to three decimal places.'
   const btn =
-    'flex size-11 flex-none items-center justify-center font-sans text-em text-muted-foreground transition-colors enabled:hover:bg-accent enabled:hover:text-foreground disabled:cursor-not-allowed disabled:opacity-40 sm:size-9'
+    'flex size-11 items-center justify-center border text-em text-muted-foreground transition-colors enabled:hover:bg-control-hover enabled:hover:text-foreground focus-visible:outline-offset-[-2px] disabled:cursor-not-allowed disabled:opacity-40 sm:size-9'
   return (
-    <div className="flex items-stretch border border-border bg-card">
+    <div className="grid grid-cols-[auto_minmax(0,1fr)_auto]">
       <button
         type="button"
-        aria-label="decrease"
+        aria-label={`Decrease ${resource}`}
         onClick={() =>
           onChange(clamp(fractional ? ([...CPU_STOPS].reverse().find((stop) => stop < value) ?? min) : value - 1))
         }
         disabled={value <= min}
-        className={cn(btn, 'border-r border-border')}
+        className={cn(btn, 'rounded-l-control')}
       >
         −
       </button>
       <input
+        id={id}
         data-replay-field={resource}
         value={text}
         inputMode={fractional ? 'decimal' : 'numeric'}
         aria-invalid={invalid}
-        title={
-          invalid
-            ? wholeMiB
-              ? 'Enter memory in whole MiB increments, at least 0.125 GiB'
-              : 'Enter at least 0.125 CPU with up to three decimal places'
-            : undefined
-        }
-        aria-label="value"
+        title={error}
+        aria-describedby={error ? `${id}-error` : undefined}
         onChange={(e) => handleTyped(e.target.value)}
-        onBlur={(e) => commit(e.target.value)}
+        onBlur={(e) => handleTyped(e.target.value)}
         onKeyDown={(e) => {
           if (e.key === 'Enter') (e.target as HTMLInputElement).blur()
         }}
-        className="min-w-0 flex-1 bg-transparent py-[9px] text-center font-mono text-body text-foreground outline-none"
+        className="min-w-0 border-y bg-background text-center font-mono text-body focus-visible:outline-offset-[-2px] aria-[invalid=true]:border-destructive"
       />
       <button
         type="button"
-        aria-label="increase"
+        aria-label={`Increase ${resource}`}
         onClick={() => onChange(clamp(fractional ? (CPU_STOPS.find((stop) => stop > value) ?? value + 1) : value + 1))}
         disabled={max != null && value >= max}
-        className={cn(btn, 'border-l border-border')}
+        className={cn(btn, 'rounded-r-control')}
       >
         +
       </button>
+      {error && (
+        <p role="alert" id={`${id}-error`} className="col-span-3 mt-2 text-meta text-destructive-foreground">
+          {error}
+        </p>
+      )}
     </div>
   )
 }
@@ -225,12 +202,14 @@ function ResourceField({
   fractional?: boolean
   onValidityChange?: (valid: boolean) => void
 }) {
+  const id = useId()
   return (
-    <div className="flex flex-col gap-[9px]">
-      <div className="font-sans text-label uppercase tracking-[1px]" data-replay-label={label}>
-        {label} <span className="normal-case tracking-normal text-muted-foreground">({unit})</span>
-      </div>
+    <div className="flex min-w-0 flex-col gap-2">
+      <label htmlFor={id} className="text-meta font-medium" data-replay-label={label}>
+        {label} <span className="text-muted-foreground">({unit})</span>
+      </label>
       <Stepper
+        id={id}
         resource={label}
         value={value}
         onChange={onChange}
@@ -271,11 +250,6 @@ function CappedResourcesNote({ items }: { items: { label: string; unit: string; 
 }
 
 // ── Size ────────────────────────────────────────────────────────────────────
-// Previously buried in a collapsed "Advanced Options" section whose only
-// content was ever these three numbers — cost and headroom are as
-// consequential as which image to boot, not a detail to tuck away. Presets
-// mirror the Lifecycle pattern (chips + a `Custom` escape hatch) so the two
-// sections teach one interaction, not two.
 const SIZE_PRESETS = [
   { id: 'matchbox', label: 'Matchbox', cpu: 0.125, memory: 0.25, disk: 10 },
   { id: 'pocket', label: 'Pocket', cpu: 0.25, memory: 0.5, disk: 10 },
@@ -298,10 +272,7 @@ const STOP_OPTIONS = [
   { seconds: 14400, label: '4 hours' },
 ] as const
 
-// No "immediately" (0) option: with a stop threshold set, `validateLifecyclePolicy`
-// requires auto_delete strictly greater than auto_stop, so a 0 delay would
-// equal the stop threshold and be rejected — a delay has to be positive to
-// mean anything. `0` here means "never delete" instead (see `autoDelete` below).
+// The API uses zero to disable automatic deletion.
 const DELETE_DELAY_OPTIONS = [
   { seconds: 0, label: 'Never' },
   { seconds: 3600, label: '1 hour' },
@@ -372,7 +343,7 @@ function SelectField({
   if (customOpen) {
     const unitLabel = DURATION_UNITS.find((u) => u.id === customUnit)?.label
     return (
-      <div className="flex items-center justify-between gap-3">
+      <div className="flex flex-wrap items-center justify-between gap-2">
         <span className="font-sans text-meta font-medium" data-replay-label={label}>
           {label}
         </span>
@@ -388,12 +359,12 @@ function SelectField({
             onKeyDown={(e) => {
               if (e.key === 'Enter') (e.target as HTMLInputElement).blur()
             }}
-            className="w-[56px] border border-border bg-card px-[10px] py-[7px] text-center font-mono text-meta text-foreground outline-none focus:border-brand"
+            className="h-9 w-16 rounded-l-control border bg-background px-2 text-center font-mono text-body"
           />
           <DropdownMenu>
             <DropdownMenuTrigger
-              aria-label={`${label} unit`}
-              className="flex min-w-[64px] items-center justify-between gap-1 border border-l-0 border-border bg-card px-[9px] py-[7px] font-mono text-meta text-muted-foreground outline-none data-[state=open]:border-brand"
+              aria-label={`${label} unit ${unitLabel}`}
+              className="flex min-w-16 items-center justify-between gap-1 rounded-r-control border border-l-0 bg-background px-2 text-meta hover:bg-control-hover data-[state=open]:bg-selection"
             >
               <span data-replay-label={unitLabel}>{unitLabel}</span>
               <ChevronDown className="size-3 shrink-0" />
@@ -419,18 +390,22 @@ function SelectField({
     )
   }
 
+  const displayValue = current?.label ?? formatLifecycleSeconds(value)
   return (
-    <div className="flex items-center justify-between gap-3">
+    <div className="flex flex-wrap items-center justify-between gap-2">
       <span className="font-sans text-meta font-medium" data-replay-label={label}>
         {label}
       </span>
       <DropdownMenu>
-        <DropdownMenuTrigger
-          aria-label={label}
-          className="flex min-w-[104px] items-center justify-between gap-2 border border-border bg-card px-[11px] py-[7px] font-mono text-meta text-foreground outline-none data-[state=open]:border-brand"
-        >
-          <span data-replay-label={current?.label}>{current?.label ?? formatLifecycleSeconds(value)}</span>
-          <ChevronDown className="size-3 shrink-0 text-muted-foreground" />
+        <DropdownMenuTrigger asChild>
+          <Button
+            variant="outline"
+            aria-label={`${label} ${displayValue}`}
+            className="min-w-28 justify-between px-3 font-normal max-sm:h-11"
+          >
+            <span data-replay-label={current?.label}>{displayValue}</span>
+            <ChevronDown className="size-4 text-muted-foreground" />
+          </Button>
         </DropdownMenuTrigger>
         <DropdownMenuContent align="end" className="font-mono text-meta">
           {options.map((o) => (
@@ -452,29 +427,61 @@ function SelectField({
   )
 }
 
+function InventoryNotice({
+  resource,
+  query,
+}: {
+  resource: 'images' | 'volumes'
+  query: ReturnType<typeof useImagesQuery> | ReturnType<typeof useVolumesQuery>
+}) {
+  if (query.error) {
+    const denied = query.error instanceof BoxliteError && query.error.statusCode === 403
+    return (
+      <>
+        <DropdownMenuItem disabled>
+          {denied ? `No permission to list ${resource}` : `Could not load ${resource}`}
+        </DropdownMenuItem>
+        <DropdownMenuItem
+          disabled={query.isFetching}
+          onSelect={(event) => {
+            event.preventDefault()
+            void query.refetch()
+          }}
+        >
+          Retry {resource}
+        </DropdownMenuItem>
+      </>
+    )
+  }
+  if (query.data?.length) return null
+  return <DropdownMenuItem disabled>{query.data ? `No ${resource} yet` : `Loading ${resource}…`}</DropdownMenuItem>
+}
+
 // One volume attached at one path. Only `ready` volumes can be picked: the API
 // rejects anything else ("not in a ready state"), and a volume is briefly
 // `creating` after it is made, so an unfiltered picker would offer a choice
 // that fails on submit.
 function MountRow({
   mount,
-  volumes,
+  inventory,
   onChange,
   onRemove,
 }: {
   mount: BoxVolumeMount
-  volumes: { id: string; name: string; state: string }[]
+  inventory: ReturnType<typeof useVolumesQuery>
   onChange: (next: BoxVolumeMount) => void
   onRemove: () => void
 }) {
+  const volumes = inventory.data ?? []
   const selected = volumes.find((v) => v.name === mount.volumeId || v.id === mount.volumeId)
   return (
-    <div className="flex flex-col gap-[6px]">
-      <div className="flex items-stretch gap-[7px]">
+    <fieldset className="min-w-0">
+      <legend className="sr-only">Volume mount</legend>
+      <div className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-2 sm:grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)_auto]">
         <DropdownMenu>
           <DropdownMenuTrigger
-            aria-label="Volume"
-            className="flex min-w-0 flex-1 items-center justify-between gap-2 border border-border bg-card px-[11px] py-[8px] font-mono text-meta outline-none data-[state=open]:border-brand"
+            aria-label={selected ? `Volume ${selected.name}` : undefined}
+            className="form-field-input col-span-2 flex min-w-0 items-center justify-between gap-2 font-mono hover:bg-control-hover focus-visible:ring-ring sm:col-span-1"
           >
             <span className={cn('truncate', !selected && 'text-muted-foreground')}>
               {selected?.name ?? 'Select a volume'}
@@ -482,7 +489,7 @@ function MountRow({
             <ChevronDown className="size-3 shrink-0 text-muted-foreground" />
           </DropdownMenuTrigger>
           <DropdownMenuContent align="start" className="font-mono text-meta">
-            {volumes.length === 0 && <DropdownMenuItem disabled>No volumes yet</DropdownMenuItem>}
+            <InventoryNotice resource="volumes" query={inventory} />
             {volumes.map((v) => {
               const ready = v.state === VolumeState.READY
               return (
@@ -504,26 +511,23 @@ function MountRow({
           </DropdownMenuContent>
         </DropdownMenu>
 
-        <span className="self-center font-mono text-meta text-muted-foreground">→</span>
+        <span aria-hidden className="hidden text-muted-foreground sm:block">
+          →
+        </span>
 
         <input
           value={mount.mountPath}
           onChange={(e) => onChange({ ...mount, mountPath: e.target.value })}
           placeholder="/data"
           aria-label="Mount path"
-          className="min-w-0 flex-1 border border-border bg-card px-[11px] py-[8px] font-mono text-meta text-foreground outline-none focus:border-brand"
+          className="form-field-input min-w-0 font-mono focus-visible:ring-ring"
         />
 
-        <button
-          type="button"
-          onClick={onRemove}
-          aria-label="Remove mount"
-          className="shrink-0 border border-border px-[10px] font-sans text-meta text-muted-foreground transition-colors hover:border-destructive hover:text-destructive"
-        >
-          ✕
-        </button>
+        <Button type="button" onClick={onRemove} aria-label="Remove mount" variant="quiet-danger" size="icon-lg">
+          <X aria-hidden />
+        </Button>
       </div>
-    </div>
+    </fieldset>
   )
 }
 
@@ -549,7 +553,7 @@ export const CreateBoxDialog = ({
   open?: boolean
   onOpenChange?: (open: boolean) => void
   onCloseAutoFocus?: () => void
-  onCreated?: (box: Box) => void
+  onCreated?: () => void
   /**
    * Volume id to pre-mount at /data. The API takes a name too and resolves
    * either to the canonical id, but a name is only unique within one
@@ -569,6 +573,12 @@ export const CreateBoxDialog = ({
   const setOpen = onOpenChange ?? setInternalOpen
 
   const { selectedOrganization } = useSelectedOrganization()
+  const [submitting, setSubmitting] = useState(false)
+  const beginCreation = useLatestRequest()
+  useLayoutEffect(() => {
+    beginCreation()
+    setSubmitting(false)
+  }, [beginCreation, open, selectedOrganization?.id])
   const {
     data: confirmedLimits,
     isError: limitsError,
@@ -580,8 +590,9 @@ export const CreateBoxDialog = ({
   const createBoxMutation = useCreateBoxMutation()
   const secrets = useBoxSecrets(open, prefillSecret)
   const secretPicker = <BoxSecrets key={JSON.stringify([secrets.org, secrets.write])} selection={secrets} />
-  const { data: availableVolumes = [] } = useVolumesQuery()
-  const { data: catalogImages = [] } = useImagesQuery()
+  const volumes = useVolumesQuery()
+  const images = useImagesQuery()
+  const { data: catalogImages = [] } = images
 
   // Only confirmed effective limits constrain input; the server validates unknown limits on creation.
   const resolvedLimits = resolvePerBoxLimits(confirmedLimits)
@@ -602,6 +613,8 @@ export const CreateBoxDialog = ({
   const initialDisk = limits.disk == null ? DEFAULTS.disk : Math.min(DEFAULTS.disk, limits.disk)
 
   const [name, setName] = useState('')
+  const nameId = useId()
+  const imageId = useId()
   const [imageRef, setImageRef] = useState('')
   const [imageControl, setImageControl] = useState<HTMLDivElement | null>(null)
   const [imageMenuWidth, setImageMenuWidth] = useState(0)
@@ -625,7 +638,9 @@ export const CreateBoxDialog = ({
   const [cpu, setCpu] = useState(initialCpu)
   const [cpuValid, setCpuValid] = useState(true)
   const [memoryValid, setMemoryValid] = useState(true)
-  const resourceDescriptionId = useId()
+  const [diskValid, setDiskValid] = useState(true)
+  const resourcesValid = cpuValid && memoryValid && diskValid
+  const customResourcesId = useId()
   const customDraft = useRef<BoxSpec | null>(null)
   useEffect(() => {
     customDraft.current = null
@@ -645,6 +660,12 @@ export const CreateBoxDialog = ({
   const [autoResume, setAutoResumeEnabled] = useState(true)
   const [mounts, setMounts] = useState<BoxVolumeMount[]>([])
   const [sizePreset, setSizePreset] = useState<SizePresetId>('small')
+  // Only user edits invalidate the redirect. A quota refresh may adjust the preset in the background.
+  const markDraft = useLatestRequest()
+  useLayoutEffect(() => {
+    markDraft()
+  }, [markDraft, imageRef, sizePreset, mounts, secrets.items, stopSeconds, deleteDelaySeconds, autoResume])
+
   const customResourcesRef = useRef<HTMLDivElement>(null)
   const focusCustomResources = () => {
     customResourcesRef.current?.querySelector('input')?.focus({ preventScroll: true })
@@ -654,11 +675,11 @@ export const CreateBoxDialog = ({
     if (open && sizePreset === 'custom') focusCustomResources()
   }, [open, sizePreset])
 
-  const [submitting, setSubmitting] = useState(false)
   const [capped, setCapped] = useState({ cpu: false, memory: false, disk: false })
 
   // Clear a field's "hit the cap" hint once its value is back under the max.
   const changeResource = (key: 'cpu' | 'memory' | 'disk', set: (v: number) => void) => (v: number) => {
+    if (v !== { cpu, memory, disk }[key]) markDraft()
     set(v)
     const limit = limits[key]
     if (limit != null && v < limit) setCapped((c) => (c[key] ? { ...c, [key]: false } : c))
@@ -684,7 +705,7 @@ export const CreateBoxDialog = ({
     setSizePreset('small')
     setCpuValid(true)
     setMemoryValid(true)
-    setSubmitting(false)
+    setDiskValid(true)
     setCapped({ cpu: false, memory: false, disk: false })
   }, [open, initialCpu, initialMemory, initialDisk, prefillVolume, prefillImage])
 
@@ -728,13 +749,8 @@ export const CreateBoxDialog = ({
 
   const nameValid = !name || NAME_REGEX.test(name)
 
-  // The two values the API takes, derived from the policy the user edits. The
-  // delete is a delay *after* the stop, so it is always strictly later than the
-  // stop threshold and `validateLifecyclePolicy` can never fail on their
-  // relationship — it stays only as a backstop.
-  const autoStopIntervalSeconds = stopSeconds
-  const autoDelete = deleteDelaySeconds > 0 ? stopSeconds + deleteDelaySeconds : 0
-  const lifecycleError = validateLifecyclePolicy({ autoStopIntervalSeconds, autoDelete })
+  const lifecycle = { autoStopIntervalSeconds: stopSeconds, autoDelete: deleteDelaySeconds }
+  const lifecycleError = validateLifecyclePolicy(lifecycle)
   const mountError = validateMounts(mounts)
 
   // Unlike Lifecycle's direct selects, a Size preset can collide with an org ceiling
@@ -747,7 +763,7 @@ export const CreateBoxDialog = ({
       if (id === 'custom') focusCustomResources()
       return
     }
-    if (sizePreset === 'custom' && cpuValid && memoryValid) customDraft.current = { cpu, memory, disk }
+    if (sizePreset === 'custom' && resourcesValid) customDraft.current = { cpu, memory, disk }
     if (id === 'custom' && customDraft.current) {
       const restored = effectiveSpec(customDraft.current)
       setCpu(restored.cpu)
@@ -762,6 +778,7 @@ export const CreateBoxDialog = ({
     setSizePreset(id)
     setCpuValid(true)
     setMemoryValid(true)
+    setDiskValid(true)
     const spec = SIZE_PRESETS.find((p) => p.id === id)
     if (!spec || spec.cpu == null || spec.memory == null || spec.disk == null) return // `custom` only reveals the controls
     const nextCpu = limits.cpu != null && spec.cpu > limits.cpu ? limits.cpu : spec.cpu
@@ -774,13 +791,13 @@ export const CreateBoxDialog = ({
   }
 
   const handleCreate = async () => {
-    if (!cpuValid || !memoryValid) return
+    if (!resourcesValid || submitting) return
     if (!selectedOrganization?.id) {
       toast.error('Select an organization to create a box.')
       return
     }
     if (!nameValid) {
-      toast.error('Only letters, digits, dots, underscores and dashes are allowed in the name.')
+      toast.error(NAME_ERROR)
       return
     }
     if (lifecycleError) {
@@ -791,6 +808,8 @@ export const CreateBoxDialog = ({
       toast.error(mountError)
       return
     }
+    const isCurrent = beginCreation()
+    const isUnedited = markDraft()
     setSubmitting(true)
     try {
       const box = await createBoxMutation.mutateAsync({
@@ -801,14 +820,15 @@ export const CreateBoxDialog = ({
         image: imageRef.trim() || undefined,
         network: { mode: 'enabled' },
         resources: { cpu, memory, disk },
-        autoStopIntervalSeconds,
-        autoDelete,
+        ...lifecycle,
         autoResume,
         volumes: mounts.length ? mounts : undefined,
         secretNames: secrets.items.map((item) => item.name),
       })
-      onCreated?.(box)
       toast.success('Box created')
+      if (!isCurrent()) return
+      onCreated?.()
+      if (!isUnedited()) return
       setOpen(false)
       const boxId = getBoxRouteId(box)
       if (boxId) {
@@ -817,7 +837,7 @@ export const CreateBoxDialog = ({
     } catch (error) {
       handleApiError(error, 'Failed to create box')
     } finally {
-      setSubmitting(false)
+      if (isCurrent()) setSubmitting(false)
     }
   }
 
@@ -825,36 +845,44 @@ export const CreateBoxDialog = ({
     <Dialog open={open} onOpenChange={setOpen}>
       {children && <DialogTrigger asChild>{children}</DialogTrigger>}
 
-      <DialogContent className={cn('sm:max-w-[760px]', className)} onCloseAutoFocus={onCloseAutoFocus}>
-        <DialogHeader>
+      <DialogContent
+        className={cn('sm:max-w-[760px]', className)}
+        onCloseAutoFocus={onCloseAutoFocus}
+        onChangeCapture={markDraft}
+      >
+        <DialogHeader className="px-4 py-4 sm:px-6">
           <DialogTitle data-replay-label="New Box">New Box</DialogTitle>
           <DialogDescription className="sr-only">Create a Box for your agent.</DialogDescription>
         </DialogHeader>
 
-        <FormDialogBody>
-          {/* name + image — two short single-line controls; a full-width row
-              each was pure vertical waste. */}
-          <div className="grid grid-cols-1 gap-[14px] sm:grid-cols-2">
-            <div className="flex flex-col gap-[9px]">
-              <div className="form-field-label">Name</div>
+        <FormDialogBody className="space-y-4 px-4 py-4 sm:px-6">
+          <div className="grid gap-4 sm:grid-cols-[2fr_3fr]">
+            <div className="flex min-w-0 flex-col gap-1.5">
+              <label htmlFor={nameId} className="text-body font-medium">
+                Name
+              </label>
               <input
+                id={nameId}
                 value={name}
                 onChange={(e) => setName(e.target.value)}
                 placeholder="my-new-box"
                 aria-invalid={!nameValid}
-                aria-describedby="create-box-name-hint"
-                className="form-field-input font-mono"
+                aria-describedby={`${nameId}-hint`}
+                className="form-field-input font-mono placeholder:text-muted-foreground focus-visible:ring-ring"
               />
-              {/* Submitting an empty name is a real, supported path — the API then assigns
-                  an adjective-animal name of its own. Say so here, or the placeholder reads
-                  as a promise that the box will be called something like "my-new-box". */}
-              <div id="create-box-name-hint" className="font-sans text-meta leading-relaxed text-muted-foreground">
-                Optional — auto-named like <span className="text-foreground">cozy-otter</span>.
-              </div>
+              <p
+                id={`${nameId}-hint`}
+                aria-live="polite"
+                className={cn('text-meta', nameValid ? 'text-muted-foreground' : 'text-destructive-foreground')}
+              >
+                {nameValid ? 'Optional — auto-named like cozy-otter.' : NAME_ERROR}
+              </p>
             </div>
 
-            <div className="flex min-w-0 flex-col gap-[9px]">
-              <div className="form-field-label">Image</div>
+            <div className="flex min-w-0 flex-col gap-1.5">
+              <label htmlFor={imageId} className="text-body font-medium">
+                Image
+              </label>
               {/* Free text with the catalog as suggestions, not a closed list:
                   any reference the operator's allowlist admits is valid here,
                   and an image only enters the catalog after something has
@@ -862,20 +890,21 @@ export const CreateBoxDialog = ({
                   never offer the first one. */}
               <div
                 ref={setImageControl}
-                className="flex min-w-0 items-stretch border border-border bg-card focus-within:border-brand"
+                className="flex h-10 min-w-0 rounded-control border bg-background focus-within:border-ring focus-within:ring-1 focus-within:ring-ring"
               >
                 <input
+                  id={imageId}
                   value={imageRef}
                   onChange={(e) => setImageRef(e.target.value)}
                   placeholder="Default image"
                   aria-label="Image reference"
                   aria-describedby={imageRefOverflows ? imageDescriptionId : undefined}
-                  className="w-full min-w-0 border-0 bg-transparent px-[13px] py-[11px] font-mono text-body text-foreground outline-none placeholder:text-muted-foreground"
+                  className="w-full min-w-0 bg-transparent px-3 font-mono text-body outline-none placeholder:text-muted-foreground"
                 />
                 <DropdownMenu>
                   <DropdownMenuTrigger
                     aria-label="Browse images"
-                    className="flex shrink-0 items-center gap-2 border-l border-border px-[11px] text-meta text-foreground outline-none transition-colors hover:bg-accent focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+                    className="flex shrink-0 items-center gap-1 rounded-r-control border-l px-2 text-meta font-medium transition-colors hover:bg-control-hover focus-visible:outline-offset-[-2px] data-[state=open]:bg-selection sm:px-3"
                   >
                     Browse images
                     <ChevronDown className="size-3.5" />
@@ -885,22 +914,19 @@ export const CreateBoxDialog = ({
                     style={{ width: imageMenuWidth || undefined }}
                     className="max-h-[min(260px,var(--radix-dropdown-menu-content-available-height))] min-w-0 max-w-[calc(100vw-32px)] overflow-x-hidden overflow-y-auto font-mono text-meta"
                   >
-                    {imageSuggestions.length === 0 ? (
-                      <DropdownMenuItem disabled>No images yet</DropdownMenuItem>
-                    ) : (
-                      imageSuggestions.map((suggestion) => (
-                        <DropdownMenuItem
-                          key={suggestion.ref}
-                          className={cn(
-                            'min-w-0 cursor-pointer whitespace-normal [overflow-wrap:anywhere]',
-                            suggestion.ref === imageRef && 'text-brand',
-                          )}
-                          onClick={() => setImageRef(suggestion.ref)}
-                        >
-                          {suggestion.ref}
-                        </DropdownMenuItem>
-                      ))
-                    )}
+                    <InventoryNotice resource="images" query={images} />
+                    {imageSuggestions.map((suggestion) => (
+                      <DropdownMenuItem
+                        key={suggestion.ref}
+                        className={cn(
+                          'min-w-0 cursor-pointer whitespace-normal [overflow-wrap:anywhere]',
+                          suggestion.ref === imageRef && 'text-brand',
+                        )}
+                        onClick={() => setImageRef(suggestion.ref)}
+                      >
+                        {suggestion.ref}
+                      </DropdownMenuItem>
+                    ))}
                   </DropdownMenuContent>
                 </DropdownMenu>
               </div>
@@ -912,30 +938,24 @@ export const CreateBoxDialog = ({
                   {imageRef}
                 </p>
               )}
-              <div className="font-sans text-meta leading-relaxed text-muted-foreground">
-                Optional — any reference your operator allows. The first box on a new image waits for it to be pulled.
-              </div>
+              <p className="text-meta text-muted-foreground">Optional. New images take longer on the first pull.</p>
             </div>
           </div>
 
           {prefillSecret && secretPicker}
 
-          {/* size — pulled out of a collapsed "Advanced Options" whose only
-              content was ever these three numbers. What a box can do and what
-              it costs is not an advanced concern; it gets the same visibility
-              as Lifecycle and Volumes below. */}
-          <fieldset aria-label="Box resources" className="flex min-w-0 flex-col gap-[13px] border-t border-border pt-5">
+          <fieldset aria-label="Box resources" className="flex min-w-0 flex-col gap-3 border-t pt-4">
             <div role="group" aria-label="Size" className="space-y-3">
               <div className="flex items-center justify-between gap-3">
-                <div className="form-field-label mb-0">Size</div>
+                <h3 className="text-em font-semibold">Size</h3>
                 <AsciiButton
                   aria-label="Larger or custom box"
                   data-replay-label="Larger or custom box"
                   aria-pressed={sizePreset === 'custom'}
                   variant="secondary"
-                  className={sizePreset === 'custom' ? 'border-foreground bg-secondary' : undefined}
+                  className="aria-pressed:border-primary max-sm:h-10"
                   aria-expanded={sizePreset === 'custom'}
-                  aria-controls={`${resourceDescriptionId}-custom`}
+                  aria-controls={customResourcesId}
                   size="sm"
                   onClick={() => applySizePreset('custom')}
                 >
@@ -961,43 +981,49 @@ export const CreateBoxDialog = ({
                     <button
                       key={p.id}
                       type="button"
-                      aria-label={p.label}
-                      aria-describedby={`${resourceDescriptionId}-${p.id}`}
                       aria-pressed={selected}
                       onClick={() => applySizePreset(p.id)}
                       className={cn(
-                        'group min-w-0 border p-3 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
+                        'flex min-w-0 flex-col rounded-surface border p-2.5 text-left transition-colors sm:px-3',
                         selected
-                          ? 'border-foreground bg-secondary'
-                          : 'border-border hover:border-muted-foreground hover:bg-accent',
+                          ? 'border-primary bg-selection text-selection-foreground ring-1 ring-inset ring-primary'
+                          : 'border-border hover:border-muted-foreground hover:bg-control-hover',
                       )}
                     >
-                      <span className="mb-1 flex items-center justify-between gap-2">
-                        <span className="text-body font-medium" data-replay-label={p.label}>
+                      <span className="mb-1 flex w-full items-center justify-between gap-1">
+                        <span className="text-body font-semibold" data-replay-label={p.label}>
                           {p.label}
                         </span>
-                        <svg
-                          aria-hidden="true"
-                          viewBox="0 0 32 32"
-                          className={cn('size-7 shrink-0', selected ? 'text-foreground' : 'text-muted-foreground')}
-                          fill="none"
-                          stroke="currentColor"
-                          strokeWidth="1.2"
-                        >
-                          <g transform={`translate(16 16) scale(${0.55 + index * 0.085}) translate(-16 -16)`}>
-                            <path d="M16 2 29 9.5v13L16 30 3 22.5v-13Z M3 9.5 16 17l13-7.5 M16 17v13 M9.5 5.75l13 7.5" />
-                          </g>
-                        </svg>
+                        {selected ? (
+                          <span className="grid size-5 shrink-0 place-items-center rounded-full bg-primary text-primary-foreground">
+                            <Check aria-hidden className="size-3.5" strokeWidth={2.5} />
+                          </span>
+                        ) : (
+                          <svg
+                            aria-hidden="true"
+                            viewBox="0 0 32 32"
+                            className="size-5 shrink-0 text-muted-foreground"
+                            fill="none"
+                            stroke="currentColor"
+                            strokeWidth="1.2"
+                          >
+                            <g transform={`translate(16 16) scale(${0.55 + index * 0.085}) translate(-16 -16)`}>
+                              <path d="M16 2 29 9.5v13L16 30 3 22.5v-13Z M3 9.5 16 17l13-7.5 M16 17v13 M9.5 5.75l13 7.5" />
+                            </g>
+                          </svg>
+                        )}
                       </span>
-                      <span id={`${resourceDescriptionId}-${p.id}`} className="block">
-                        <span className="block font-mono text-em">
+                      <span className="flex w-full flex-1 flex-col gap-1">
+                        <span className="font-mono text-body tabular-nums">
                           {spec.cpu} <span className="text-meta text-muted-foreground">vCPU</span>
                         </span>
-                        <span className="mt-1 block text-meta text-muted-foreground">
-                          {spec.memory} GiB RAM · {spec.disk} GiB disk
+                        <span className="mb-1 text-meta text-muted-foreground">
+                          <span className="inline-block">{spec.memory} GiB RAM</span>{' '}
+                          <span className="max-sm:hidden">· </span>
+                          <span className="block sm:inline-block">{spec.disk} GiB disk</span>
                         </span>
-                        <span className="mt-2 flex flex-wrap items-baseline justify-between gap-1 border-t border-border pt-2">
-                          <span className="font-mono text-body">
+                        <span className="mt-auto flex flex-wrap items-baseline justify-between gap-1 border-t pt-1.5">
+                          <span className="font-mono text-body font-semibold tabular-nums">
                             {!config.billingApiUrl ? '$0.00' : quote ? formatPriceCents(quote.totalCents) : '—'}
                             <span className="font-sans text-meta text-muted-foreground"> / hr</span>
                           </span>
@@ -1009,16 +1035,6 @@ export const CreateBoxDialog = ({
                 })}
               </div>
             </div>
-
-            {/* Hidden once Custom is open: the steppers below already show
-                these same three numbers as editable fields, so keeping this
-                line too was pure duplication — it only earns its place when
-                there's no other visible readout of the current size. */}
-            {sizePreset !== 'custom' && (
-              <div className="font-mono text-meta text-muted-foreground">
-                Selected: {cpu} vCPU · {memory} GiB RAM · {disk} GiB disk
-              </div>
-            )}
 
             {/* Shown regardless of whether Custom is expanded: a preset that
                 got silently clamped (e.g. "Large" against a 2-vCPU org cap)
@@ -1035,8 +1051,8 @@ export const CreateBoxDialog = ({
             {sizePreset === 'custom' && (
               <div
                 ref={customResourcesRef}
-                id={`${resourceDescriptionId}-custom`}
-                className="grid scroll-mt-4 grid-cols-1 gap-[14px] border-t border-dashed border-border pt-[13px] sm:grid-cols-3"
+                id={customResourcesId}
+                className="grid scroll-mt-4 grid-cols-1 gap-4 border-t pt-3 sm:grid-cols-3"
               >
                 <ResourceField
                   fractional
@@ -1062,7 +1078,8 @@ export const CreateBoxDialog = ({
                 />
                 <ResourceField
                   label="Disk"
-                  estimate={resourceEstimate('disk')}
+                  estimate={diskValid ? resourceEstimate('disk') : '—'}
+                  onValidityChange={setDiskValid}
                   unit="GiB"
                   value={disk}
                   onChange={changeResource('disk', setDisk)}
@@ -1075,33 +1092,18 @@ export const CreateBoxDialog = ({
 
           {!prefillSecret && secretPicker}
 
-          {/* volumes — the only moment a box and a volume can be connected:
-              there is no attach/detach endpoint, so a running box can never
-              gain or lose one. That fact used to be spelled out in a note
-              below the list, but Size is equally locked at create time (no
-              resize endpoint either) and gets no such disclaimer — singling
-              Volumes out implied a false asymmetry. Dropped; "+ Mount a
-              volume" moved into the header row instead, saving the row it
-              cost. */}
-          <div className="flex flex-col gap-[11px] border-t border-border pt-5">
-            <div className="flex items-center justify-between gap-3">
-              <div className="form-field-label">
-                <span style={{ color: BRAND }}>▸</span> Volumes
-              </div>
-              <button
-                type="button"
+          <section className="space-y-2 border-t pt-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h3 className="text-em font-semibold">Volumes</h3>
+              <AsciiButton
+                size="sm"
+                className="max-sm:h-10"
                 onClick={() => setMounts((prev) => [...prev, { volumeId: '', mountPath: '/data' }])}
-                className="inline-flex h-7 items-center border border-border px-[10px] font-sans text-meta transition-colors hover:border-brand"
               >
                 + Mount a volume
-              </button>
+              </AsciiButton>
             </div>
-
-            {/* Disk above is scratch space that dies with the box; a volume is
-                the opposite of that, which is the one fact worth stating here. */}
-            <PanelNote>
-              A volume persists independently of this box and can be mounted into another box later.
-            </PanelNote>
+            <PanelNote>A volume persists independently of this box.</PanelNote>
 
             {mounts.length > 0 && (
               <div className="flex flex-col gap-[9px]">
@@ -1109,25 +1111,23 @@ export const CreateBoxDialog = ({
                   <MountRow
                     key={index}
                     mount={mount}
-                    volumes={availableVolumes}
+                    inventory={volumes}
                     onChange={(next) => setMounts((prev) => prev.map((m, i) => (i === index ? next : m)))}
                     onRemove={() => setMounts((prev) => prev.filter((_, i) => i !== index))}
                   />
                 ))}
               </div>
             )}
-          </div>
+            {mountError && (
+              <p role="alert" className="text-meta text-destructive-foreground">
+                {mountError}
+              </p>
+            )}
+          </section>
 
-          {/* lifecycle — decides when the box disappears (and whether its disk
-              goes with it); placed last so it sits directly above the price it
-              changes. Three flat rows, always visible: no presets to learn,
-              no "Custom" panel hiding the real controls. */}
-          <div className="flex flex-col gap-[13px] border-t border-border pt-5">
-            <div className="form-field-label">
-              <span style={{ color: BRAND }}>▸</span> Lifecycle
-            </div>
-
-            <div className="flex flex-col gap-[9px]">
+          <section className="space-y-3 border-t pt-4">
+            <h3 className="text-em font-semibold">Lifecycle</h3>
+            <div className="space-y-2">
               <SelectField
                 label="Stop when idle"
                 value={stopSeconds}
@@ -1160,8 +1160,6 @@ export const CreateBoxDialog = ({
                 box.
               </PanelNote>
 
-              {/* Expressed relative to the stop it follows, not as its own
-                  absolute threshold — see the `autoDelete` derivation above. */}
               <SelectField
                 label="Delete after stopping"
                 value={deleteDelaySeconds}
@@ -1176,29 +1174,16 @@ export const CreateBoxDialog = ({
                 </p>
               )}
             </div>
-          </div>
-          <div className="-mx-6">
-            {!memoryValid && (
-              <p role="alert" className="text-destructive">
-                Enter memory in whole MiB increments, at least 0.125 GiB.
+            {lifecycleError && (
+              <p role="alert" className="text-meta text-destructive-foreground">
+                {lifecycleError}
               </p>
             )}
-            {!cpuValid && (
-              <p role="alert" className="text-destructive">
-                Enter at least 0.125 CPU with up to three decimal places.
-              </p>
-            )}
-            {/* Keep blocking reasons outside collapsible options, within the scrollable body. */}
-            {(lifecycleError || mountError) && (
-              <p className="border-t border-border px-6 pt-3 font-sans text-meta text-destructive">
-                {lifecycleError ?? mountError}
-              </p>
-            )}
-          </div>
+          </section>
         </FormDialogBody>
-        <DialogFooter className="flex-wrap items-center">
+        <DialogFooter className="flex-wrap items-center gap-2 bg-muted/30 px-4 py-3 sm:gap-3 sm:px-6">
           <div className="mr-auto flex basis-full flex-wrap items-center gap-x-4 gap-y-2 text-left sm:basis-auto">
-            {cpuValid && memoryValid && config.billingApiUrl && selectedQuote ? (
+            {resourcesValid && config.billingApiUrl && selectedQuote ? (
               <BoxPriceSummary
                 quote={selectedQuote}
                 spec={{ cpu, memory, disk }}
@@ -1208,7 +1193,7 @@ export const CreateBoxDialog = ({
               <div>
                 <div className="text-meta text-muted-foreground">Estimated total</div>
                 <div className="font-mono text-em">
-                  {!cpuValid || !memoryValid
+                  {!resourcesValid
                     ? '—'
                     : !config.billingApiUrl
                       ? '$0.00'
@@ -1228,20 +1213,19 @@ export const CreateBoxDialog = ({
               </p>
             )}
           </div>
-          <AsciiButton className="h-11 sm:h-9" type="button" onClick={() => setOpen(false)}>
+          <AsciiButton className="h-11 max-sm:flex-1 sm:h-9" type="button" onClick={() => setOpen(false)}>
             Cancel
           </AsciiButton>
           <AsciiButton
             variant="primary"
-            className="h-11 sm:h-9"
+            className="h-11 max-sm:flex-1 sm:h-9"
             type="button"
             data-console-action="create_box"
             data-replay-label="Create Box"
             onClick={handleCreate}
             disabled={
               submitting ||
-              !cpuValid ||
-              !memoryValid ||
+              !resourcesValid ||
               !selectedOrganization?.id ||
               !nameValid ||
               Boolean(lifecycleError) ||

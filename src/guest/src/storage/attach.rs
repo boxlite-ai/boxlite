@@ -93,6 +93,7 @@ fn bad_destination(destination: &Path) -> BoxliteError {
 /// so a container never has two attach children.
 #[derive(Debug, Default)]
 pub(crate) struct Attacher {
+    user: (u32, u32),
     /// Pidfd of a killed child that had not exited yet.
     straggler: Option<OwnedFd>,
     runtime: HashMap<String, RuntimeMount>,
@@ -304,6 +305,15 @@ fn open_mounted(root: &File, relative: &Path) -> BoxliteResult<File> {
 }
 
 impl Attacher {
+    pub(crate) fn for_user(uid: u32, gid: u32) -> Self {
+        Self {
+            user: (uid, gid),
+            straggler: None,
+            runtime: HashMap::new(),
+            unrecorded: Vec::new(),
+        }
+    }
+
     pub(crate) fn runtime_attached(&self, key: &str) -> bool {
         self.runtime
             .get(key)
@@ -541,6 +551,70 @@ impl Attacher {
         confirmation
     }
 
+    /// Bind a post-restore directory or single-file export at `destination`
+    /// inside `target`'s mount namespace and record it as unrecorded (matching
+    /// cold-boot initial mounts so runtime detach never removes its parent).
+    ///
+    /// Unlike [`Self::attach`], directory destinations may already have entries
+    /// (cold-boot OCI bind-mount semantics). Missing parent directories and
+    /// regular-file leaf nodes are created safely without following symlinks.
+    pub(crate) fn attach_post_restore(
+        &mut self,
+        source: &Path,
+        target: &Target,
+        destination: &Path,
+        read_only: bool,
+        is_file: bool,
+    ) -> BoxliteResult<()> {
+        validate_destination(destination)?;
+        if let Some(root) = reserved_mount_target(destination) {
+            return Err(BoxliteError::InvalidArgument(format!(
+                "{} is reserved for the container's own mount at {root}",
+                destination.display()
+            )));
+        }
+        let covers = |mount_point: &Path| mount_point.starts_with(destination);
+        if self
+            .runtime
+            .values()
+            .any(|record| record.tree.is_some() && covers(&record.mount_point))
+            || self.unrecorded.iter().any(|path| covers(path))
+        {
+            return Err(BoxliteError::InvalidState(
+                "destination would cover a runtime mount".into(),
+            ));
+        }
+        let src_fd = open_pinned_source(source, is_file)?;
+        self.reap_straggler()?;
+        let fd = clone_detached_from_fd(&src_fd, source, read_only)?;
+        drop(src_fd);
+        let components = components(destination)?;
+        let mode = if is_file {
+            Mode::AttachPostRestoreFile
+        } else {
+            Mode::AttachPostRestoreDir
+        };
+        let child = Child::spawn(&target.namespace, Some(&fd), &components, Stall::No, mode)?;
+        let report = match child.report_within(ATTACH_DEADLINE) {
+            Some(report) if report.stage == Some(Stage::Ready) => child.go(),
+            Some(report) => {
+                child.reap();
+                report
+            }
+            None => {
+                self.straggler = child.kill();
+                return Err(BoxliteError::Storage(format!(
+                    "mount at {} in {} was not ready within {ATTACH_DEADLINE:?}; the attempt was stopped",
+                    destination.display(),
+                    target.pid
+                )));
+            }
+        };
+        report.into_result(target.pid, destination)?;
+        self.unrecorded.push(destination.to_owned());
+        Ok(())
+    }
+
     fn attach_tree(
         &mut self,
         source: &Path,
@@ -566,6 +640,23 @@ impl Attacher {
         }
         self.reap_straggler()?;
         let fd = clone_detached(source, read_only)?;
+        if runtime_namespace.is_some() && !read_only {
+            // Read ownership from the clone, never re-resolve the export path.
+            let owner = rustix::fs::fstat(&fd).map_err(|e| {
+                BoxliteError::Storage(format!("stat detached mount {}: {e}", source.display()))
+            })?;
+            let (uid, gid) = self.user;
+            if (owner.st_uid, owner.st_gid) != self.user {
+                let uids = super::idmap::build_swap_mapping(owner.st_uid, uid, 65536);
+                let gids = super::idmap::build_swap_mapping(owner.st_gid, gid, 65536);
+                if !super::idmap::remap_tree(&fd, source, &uids, &gids)? {
+                    return Err(BoxliteError::Unsupported(format!(
+                        "cannot map runtime mount {} to {uid}:{gid}",
+                        source.display()
+                    )));
+                }
+            }
+        }
         // A mount keeps its ID when it moves, so the installed mount is identified
         // before anything is published in the container.
         let id = mount_identity(fd.as_raw_fd()).map_err(|code| {
@@ -669,20 +760,54 @@ impl Drop for Attacher {
     }
 }
 
-/// Clone `source` as a detached mount tree, optionally marked read-only.
-/// A writable clone keeps the source mount's own flags; content policy for
-/// read-only exports is enforced by the host backend either way.
-fn clone_detached(source: &Path, read_only: bool) -> BoxliteResult<OwnedFd> {
+/// Open `source` with `O_PATH | O_NOFOLLOW | O_CLOEXEC` and validate its file
+/// type on the pinned descriptor so `open_tree(..., AT_EMPTY_PATH)` cannot race
+/// against a path swap or follow a symlink leaf.
+fn open_pinned_source(source: &Path, is_file: bool) -> BoxliteResult<OwnedFd> {
     let path = c_string(source.as_os_str())?;
-    let tree = sys::open_tree(
-        libc::AT_FDCWD,
-        &path,
-        sys::OPEN_TREE_CLONE | sys::OPEN_TREE_CLOEXEC | sys::AT_RECURSIVE,
-    )
-    .map_err(|error| BoxliteError::Storage(format!("clone {}: {error}", source.display())))?;
-    if !read_only {
-        return Ok(tree);
+    // SAFETY: NUL-terminated path; a non-negative fd is immediately owned.
+    let raw_fd = unsafe {
+        libc::open(
+            path.as_ptr(),
+            libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if raw_fd < 0 {
+        let error = io::Error::last_os_error();
+        return Err(BoxliteError::Storage(format!(
+            "open mount source {}: {error}",
+            source.display()
+        )));
     }
+    // SAFETY: `raw_fd >= 0` is uniquely owned by this function.
+    let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+    // SAFETY: `stat` is POD; Linux supports `fstat` on `O_PATH` descriptors.
+    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(fd.as_raw_fd(), &mut stat) } != 0 {
+        let error = io::Error::last_os_error();
+        return Err(BoxliteError::Storage(format!(
+            "stat mount source {}: {error}",
+            source.display()
+        )));
+    }
+    let file_type = stat.st_mode & libc::S_IFMT;
+    if is_file {
+        if file_type != libc::S_IFREG {
+            return Err(BoxliteError::InvalidArgument(format!(
+                "file mount source {} must be a regular file",
+                source.display()
+            )));
+        }
+    } else if file_type != libc::S_IFDIR {
+        return Err(BoxliteError::InvalidArgument(format!(
+            "directory mount source {} must be a directory",
+            source.display()
+        )));
+    }
+    Ok(fd)
+}
+
+fn make_tree_read_only(tree: &OwnedFd, source: &Path) -> BoxliteResult<()> {
     let read_only_attr = sys::MountAttr {
         attr_set: sys::MOUNT_ATTR_RDONLY,
         attr_clr: 0,
@@ -695,9 +820,42 @@ fn clone_detached(source: &Path, read_only: bool) -> BoxliteResult<OwnedFd> {
         sys::AT_EMPTY_PATH | sys::AT_RECURSIVE,
         &read_only_attr,
     )
-    .map_err(|error| {
-        BoxliteError::Storage(format!("make {} read-only: {error}", source.display()))
-    })?;
+    .map_err(|error| BoxliteError::Storage(format!("make {} read-only: {error}", source.display())))
+}
+
+/// Clone a previously pinned `O_PATH` source descriptor as a detached mount
+/// tree, optionally marked read-only.
+fn clone_detached_from_fd(
+    src_fd: &OwnedFd,
+    source: &Path,
+    read_only: bool,
+) -> BoxliteResult<OwnedFd> {
+    let tree = sys::open_tree(
+        src_fd.as_raw_fd(),
+        c"",
+        sys::OPEN_TREE_CLONE | sys::OPEN_TREE_CLOEXEC | sys::AT_EMPTY_PATH | sys::AT_RECURSIVE,
+    )
+    .map_err(|error| BoxliteError::Storage(format!("clone {}: {error}", source.display())))?;
+    if read_only {
+        make_tree_read_only(&tree, source)?;
+    }
+    Ok(tree)
+}
+
+/// Clone `source` as a detached mount tree, optionally marked read-only.
+/// A writable clone keeps the source mount's own flags; content policy for
+/// read-only exports is enforced by the host backend either way.
+fn clone_detached(source: &Path, read_only: bool) -> BoxliteResult<OwnedFd> {
+    let path = c_string(source.as_os_str())?;
+    let tree = sys::open_tree(
+        libc::AT_FDCWD,
+        &path,
+        sys::OPEN_TREE_CLONE | sys::OPEN_TREE_CLOEXEC | sys::AT_RECURSIVE,
+    )
+    .map_err(|error| BoxliteError::Storage(format!("clone {}: {error}", source.display())))?;
+    if read_only {
+        make_tree_read_only(&tree, source)?;
+    }
     Ok(tree)
 }
 
@@ -979,6 +1137,12 @@ fn reap(pidfd: &OwnedFd) {
 enum Mode {
     /// Move the prepared tree onto the checked mount point.
     Attach,
+    /// Move the prepared directory tree onto a directory mount point, allowing
+    /// existing entries (cold-boot OCI bind-mount semantics).
+    AttachPostRestoreDir,
+    /// Move the prepared file tree onto a regular-file mount point, creating
+    /// missing parents and leaf without following symlinks.
+    AttachPostRestoreFile,
     /// Detach through the pinned directory, without resolving ancestors again.
     Detach(u64),
     /// Verify a retry still names the tree originally installed for its key.
@@ -1034,20 +1198,24 @@ fn attach_in_child(
         if libc::setns(fds.namespace, libc::CLONE_NEWNS) != 0 {
             return Some(Report::new(Stage::JoinNamespace, errno()));
         }
-        let create = matches!(mode, Mode::Attach);
-        let directory = match open_mount_point(components, create) {
-            Ok(directory) => directory,
+        let target_fd = match mode {
+            Mode::Attach | Mode::AttachPostRestoreDir => open_mount_point(components, true),
+            Mode::AttachPostRestoreFile => open_file_mount_point(components),
+            Mode::Detach(_) | Mode::Verify(_) => open_mount_point(components, false),
+        };
+        let target_fd = match target_fd {
+            Ok(fd) => fd,
             Err(report) => return Some(report),
         };
         if matches!(mode, Mode::Attach) {
-            match has_entries(directory) {
+            match has_entries(target_fd) {
                 Err(code) => return Some(Report::new(Stage::ListMountPoint, code)),
                 Ok(true) => return Some(Report::new(Stage::HasEntries, 0)),
                 Ok(false) => {}
             }
         }
         if let Mode::Detach(expected) | Mode::Verify(expected) = mode {
-            match mount_identity(directory) {
+            match mount_identity(target_fd) {
                 Ok(actual) if actual == *expected => {}
                 Ok(_) => return Some(Report::new(Stage::IdentityMismatch, 0)),
                 Err(code) => return Some(Report::new(Stage::Identity, code)),
@@ -1059,11 +1227,11 @@ fn attach_in_child(
             return None;
         }
         match mode {
-            Mode::Attach => Some(
+            Mode::Attach | Mode::AttachPostRestoreDir | Mode::AttachPostRestoreFile => Some(
                 match sys::move_mount(
                     fds.tree,
                     c"",
-                    directory,
+                    target_fd,
                     c"",
                     sys::MOVE_MOUNT_F_EMPTY_PATH | sys::MOVE_MOUNT_T_EMPTY_PATH,
                 ) {
@@ -1074,7 +1242,7 @@ fn attach_in_child(
             Mode::Verify(_) => Some(Report::new(Stage::Verified, 0)),
             Mode::Detach(_) => {
                 // cwd pins the checked mount even if an ancestor is renamed.
-                if libc::fchdir(directory) != 0 {
+                if libc::fchdir(target_fd) != 0 {
                     return Some(Report::new(Stage::Detach, errno()));
                 }
                 let unmounted =
@@ -1103,25 +1271,49 @@ unsafe fn close_others(keep: &[RawFd; 4]) -> libc::c_long {
 }
 
 /// Open the mount point from the container's root, creating each missing
-/// directory and following no link. With `O_DIRECTORY | O_NOFOLLOW` a link
-/// fails with `ENOTDIR` (`ELOOP` without `O_DIRECTORY`). System calls only.
+/// directory and following no link. Existing directories are opened before any
+/// `mkdirat` so targets beneath read-only parent mounts do not hit `EROFS`.
+/// With `O_DIRECTORY | O_NOFOLLOW` a link fails with `ENOTDIR` (`ELOOP`
+/// without `O_DIRECTORY`). System calls only.
 unsafe fn open_mount_point(components: &[CString], create: bool) -> Result<RawFd, Report> {
     let errno = || io::Error::last_os_error().raw_os_error().unwrap_or(0);
     let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
-    let mut directory = libc::open(c"/".as_ptr(), flags);
+    let root = libc::open(c"/".as_ptr(), flags);
+    if root < 0 {
+        return Err(Report::new(Stage::OpenMountPoint, errno()));
+    }
+    let result = open_mount_point_in(root, components, create);
+    libc::close(root);
+    result
+}
+
+/// Walk `components` relative to `root` (without closing `root`), creating
+/// missing directories only when `openat` returns `ENOENT`. System calls only.
+unsafe fn open_mount_point_in(
+    root: RawFd,
+    components: &[CString],
+    create: bool,
+) -> Result<RawFd, Report> {
+    let errno = || io::Error::last_os_error().raw_os_error().unwrap_or(0);
+    let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    let mut directory = libc::openat(root, c".".as_ptr(), flags);
     if directory < 0 {
         return Err(Report::new(Stage::OpenMountPoint, errno()));
     }
     for name in components {
-        if create && libc::mkdirat(directory, name.as_ptr(), 0o755) != 0 {
-            let code = errno();
-            if code != libc::EEXIST {
-                libc::close(directory);
-                return Err(Report::new(Stage::CreateMountPoint, code));
+        let mut next = libc::openat(directory, name.as_ptr(), flags);
+        let mut code = if next < 0 { errno() } else { 0 };
+        if next < 0 && code == libc::ENOENT && create {
+            if libc::mkdirat(directory, name.as_ptr(), 0o755) != 0 {
+                let mkdir_err = errno();
+                if mkdir_err != libc::EEXIST {
+                    libc::close(directory);
+                    return Err(Report::new(Stage::CreateMountPoint, mkdir_err));
+                }
             }
+            next = libc::openat(directory, name.as_ptr(), flags);
+            code = if next < 0 { errno() } else { 0 };
         }
-        let next = libc::openat(directory, name.as_ptr(), flags);
-        let code = errno();
         libc::close(directory);
         if next < 0 {
             let stage = if code == libc::ENOTDIR || code == libc::ELOOP {
@@ -1134,6 +1326,97 @@ unsafe fn open_mount_point(components: &[CString], create: bool) -> Result<RawFd
         directory = next;
     }
     Ok(directory)
+}
+
+/// Open an existing regular-file leaf directly beneath `parent` without
+/// following symbolic links. Refuses symlinks, directories, FIFOs, sockets,
+/// and device nodes. System calls only.
+unsafe fn open_existing_regular_file(parent: RawFd, leaf: &CStr) -> Result<RawFd, Report> {
+    let errno = || io::Error::last_os_error().raw_os_error().unwrap_or(0);
+    let existing = libc::openat(
+        parent,
+        leaf.as_ptr(),
+        libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+    );
+    if existing < 0 {
+        let code = errno();
+        let stage = if code == libc::ELOOP || code == libc::ENOTDIR {
+            Stage::NotDirectory
+        } else {
+            Stage::OpenMountPoint
+        };
+        return Err(Report::new(stage, code));
+    }
+    let mut stat: libc::stat = std::mem::zeroed();
+    if libc::fstat(existing, &mut stat) != 0 {
+        let code = errno();
+        libc::close(existing);
+        return Err(Report::new(Stage::OpenMountPoint, code));
+    }
+    if (stat.st_mode & libc::S_IFMT) != libc::S_IFREG {
+        libc::close(existing);
+        return Err(Report::new(Stage::NotRegularFile, 0));
+    }
+    Ok(existing)
+}
+
+/// Open or create a regular-file mount point from the container's root
+/// without following symbolic links. Existing non-regular entries (symlinks,
+/// directories, FIFOs, sockets, device nodes) are refused. System calls only.
+unsafe fn open_file_mount_point(components: &[CString]) -> Result<RawFd, Report> {
+    let errno = || io::Error::last_os_error().raw_os_error().unwrap_or(0);
+    let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    let root = libc::open(c"/".as_ptr(), flags);
+    if root < 0 {
+        return Err(Report::new(Stage::OpenMountPoint, errno()));
+    }
+    let result = open_file_mount_point_in(root, components);
+    libc::close(root);
+    result
+}
+
+/// Open or create a regular-file mount point relative to `root` (without
+/// closing `root`). Existing entries are opened before any creation attempt so
+/// files inside read-only parent mounts do not hit `EROFS`. System calls only.
+unsafe fn open_file_mount_point_in(root: RawFd, components: &[CString]) -> Result<RawFd, Report> {
+    let errno = || io::Error::last_os_error().raw_os_error().unwrap_or(0);
+    let Some((leaf, parents)) = components.split_last() else {
+        return Err(Report::new(Stage::OpenMountPoint, libc::EINVAL));
+    };
+    let parent = open_mount_point_in(root, parents, true)?;
+    let first = open_existing_regular_file(parent, leaf);
+    match first {
+        Ok(fd) => {
+            libc::close(parent);
+            Ok(fd)
+        }
+        Err(report)
+            if report.stage == Some(Stage::OpenMountPoint) && report.errno == libc::ENOENT =>
+        {
+            let created = libc::openat(
+                parent,
+                leaf.as_ptr(),
+                libc::O_CREAT | libc::O_EXCL | libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                0o644,
+            );
+            if created >= 0 {
+                libc::close(parent);
+                return Ok(created);
+            }
+            let create_err = errno();
+            if create_err != libc::EEXIST {
+                libc::close(parent);
+                return Err(Report::new(Stage::CreateMountPoint, create_err));
+            }
+            let retry = open_existing_regular_file(parent, leaf);
+            libc::close(parent);
+            retry
+        }
+        Err(report) => {
+            libc::close(parent);
+            Err(report)
+        }
+    }
 }
 
 /// Where the child stopped, and the errno there.
@@ -1154,9 +1437,10 @@ enum Stage {
     Identity = 12,
     IdentityMismatch = 13,
     Verified = 14,
+    NotRegularFile = 15,
 }
 
-const STAGES: [Stage; 15] = [
+const STAGES: [Stage; 16] = [
     Stage::Attached,
     Stage::JoinNamespace,
     Stage::CreateMountPoint,
@@ -1172,8 +1456,10 @@ const STAGES: [Stage; 15] = [
     Stage::Identity,
     Stage::IdentityMismatch,
     Stage::Verified,
+    Stage::NotRegularFile,
 ];
 
+#[cfg_attr(test, derive(Debug))]
 struct Report {
     stage: Option<Stage>,
     errno: i32,
@@ -1235,6 +1521,9 @@ impl Report {
             ))),
             Some(Stage::NotDirectory) => Err(BoxliteError::InvalidState(format!(
                 "{place} goes through a link or a file in the container; refusing to follow it"
+            ))),
+            Some(Stage::NotRegularFile) => Err(BoxliteError::InvalidState(format!(
+                "{place} is not a regular file in the container; refusing to bind-mount over it"
             ))),
             Some(Stage::JoinNamespace) => Err(BoxliteError::Storage(format!(
                 "join the mount namespace of {target}: {errno}"
@@ -2060,6 +2349,161 @@ mod tests {
             matches!(&error, BoxliteError::Internal(message)
                 if message.contains("the mount was detached") && message.contains("gone")),
             "{error}"
+        );
+    }
+
+    #[test]
+    fn open_pinned_source_validates_type_and_refuses_symlinks_and_fifos() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("dir");
+        let file = root.path().join("file.conf");
+        let file_link = root.path().join("file-link");
+        let dir_link = root.path().join("dir-link");
+        let fifo = root.path().join("pipe");
+        fs::create_dir(&dir).unwrap();
+        fs::write(&file, b"cfg").unwrap();
+        std::os::unix::fs::symlink(&file, &file_link).unwrap();
+        std::os::unix::fs::symlink(&dir, &dir_link).unwrap();
+        let fifo_c = c_string(fifo.as_os_str()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o600) }, 0);
+
+        assert!(open_pinned_source(&file, true).is_ok());
+        assert!(open_pinned_source(&dir, false).is_ok());
+
+        for bad in [&dir, &file_link, &dir_link, &fifo] {
+            let err = open_pinned_source(bad, true).unwrap_err();
+            assert!(
+                matches!(err, BoxliteError::InvalidArgument(_)),
+                "file source {bad:?}: {err}"
+            );
+        }
+        for bad in [&file, &file_link, &dir_link, &fifo] {
+            let err = open_pinned_source(bad, false).unwrap_err();
+            assert!(
+                matches!(err, BoxliteError::InvalidArgument(_)),
+                "dir source {bad:?}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn open_file_mount_point_creates_missing_reuses_regular_and_refuses_special_entries() {
+        let root = tempfile::tempdir().unwrap();
+        let root_file = File::open(root.path()).unwrap();
+        let root_fd = root_file.as_raw_fd();
+
+        let make_parts = |rel: &str| {
+            rel.split('/')
+                .map(|part| CString::new(part).unwrap())
+                .collect::<Vec<_>>()
+        };
+
+        // Missing parents and regular-file leaf are created safely.
+        let created = unsafe { open_file_mount_point_in(root_fd, &make_parts("etc/app/new.conf")) }
+            .expect("missing file mount point should be created");
+        unsafe { libc::close(created) };
+        let new_path = root.path().join("etc/app/new.conf");
+        assert!(fs::symlink_metadata(&new_path).unwrap().is_file());
+
+        // Existing regular file is opened via O_PATH without truncating contents.
+        fs::write(&new_path, b"keep-me").unwrap();
+        let reused = unsafe { open_file_mount_point_in(root_fd, &make_parts("etc/app/new.conf")) }
+            .expect("existing regular file should be reused");
+        unsafe { libc::close(reused) };
+        assert_eq!(fs::read(&new_path).unwrap(), b"keep-me");
+
+        // Existing symlink (live and dangling), directory, and FIFO are refused.
+        let live_link = root.path().join("etc/app/live-link");
+        let dangling_link = root.path().join("etc/app/dangling-link");
+        let subdir = root.path().join("etc/app/subdir");
+        let fifo = root.path().join("etc/app/fifo");
+        std::os::unix::fs::symlink(&new_path, &live_link).unwrap();
+        std::os::unix::fs::symlink(root.path().join("missing"), &dangling_link).unwrap();
+        fs::create_dir(&subdir).unwrap();
+        let fifo_c = c_string(fifo.as_os_str()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o600) }, 0);
+
+        for rel in [
+            "etc/app/live-link",
+            "etc/app/dangling-link",
+            "etc/app/subdir",
+            "etc/app/fifo",
+        ] {
+            let report = unsafe { open_file_mount_point_in(root_fd, &make_parts(rel)) }
+                .expect_err(&format!("{rel} must be refused"));
+            assert_eq!(report.stage, Some(Stage::NotRegularFile), "{rel}");
+        }
+
+        // A symlink parent directory is refused before creating the leaf.
+        let parent_link = root.path().join("linked-dir");
+        std::os::unix::fs::symlink(root.path().join("etc/app"), &parent_link).unwrap();
+        let report =
+            unsafe { open_file_mount_point_in(root_fd, &make_parts("linked-dir/escape.conf")) }
+                .expect_err("symlink parent must be refused");
+        assert_eq!(report.stage, Some(Stage::NotDirectory));
+        assert!(!root.path().join("etc/app/escape.conf").exists());
+    }
+
+    #[test]
+    #[ignore = "needs root in a private mount namespace: make test:guest-perms"]
+    fn privileged_post_restore_mounts_dirs_files_and_existing_file_in_ro_parent() {
+        let root = runtime_mount_root();
+        let holder = NamespaceHolder::spawn();
+        let target = Target::open(holder.pid).unwrap();
+        let mut attacher = Attacher::default();
+
+        // Non-empty existing directory can be mounted over in RO mode.
+        let dir_src = root.path().join("dir-src");
+        let dir_dst = root.path().join("dir-dst");
+        fs::create_dir(&dir_src).unwrap();
+        fs::write(dir_src.join("base.conf"), b"original").unwrap();
+        fs::write(dir_src.join("from-host"), b"host-dir").unwrap();
+        fs::create_dir(&dir_dst).unwrap();
+        fs::write(dir_dst.join("preexisting"), b"image-entry").unwrap();
+        attacher
+            .attach_post_restore(&dir_src, &target, &dir_dst, true, false)
+            .unwrap();
+        assert_eq!(
+            fs::read(holder.view(&dir_dst).join("from-host")).unwrap(),
+            b"host-dir"
+        );
+        assert_eq!(
+            fs::write(holder.view(&dir_dst).join("new"), b"no")
+                .unwrap_err()
+                .raw_os_error(),
+            Some(libc::EROFS)
+        );
+        assert!(attacher.unrecorded().contains(&dir_dst));
+
+        // Single-file RW mount onto an existing regular file inside the RO parent
+        // succeeds without hitting EROFS on openat(O_CREAT).
+        let file_src = root.path().join("override.conf");
+        fs::write(&file_src, b"override-v1").unwrap();
+        let nested_file_dst = dir_dst.join("base.conf");
+        attacher
+            .attach_post_restore(&file_src, &target, &nested_file_dst, false, true)
+            .unwrap();
+        assert_eq!(
+            fs::read(holder.view(&nested_file_dst)).unwrap(),
+            b"override-v1"
+        );
+        fs::write(holder.view(&nested_file_dst), b"override-v2").unwrap();
+        assert_eq!(fs::read(&file_src).unwrap(), b"override-v2");
+        assert!(attacher.unrecorded().contains(&nested_file_dst));
+
+        // Single-file RO mount onto a missing file creates parents and blocks writes.
+        let ro_file_src = root.path().join("ro.conf");
+        fs::write(&ro_file_src, b"ro-bytes").unwrap();
+        let ro_file_dst = root.path().join("nested/ro.conf");
+        attacher
+            .attach_post_restore(&ro_file_src, &target, &ro_file_dst, true, true)
+            .unwrap();
+        assert_eq!(fs::read(holder.view(&ro_file_dst)).unwrap(), b"ro-bytes");
+        assert_eq!(
+            fs::write(holder.view(&ro_file_dst), b"mut")
+                .unwrap_err()
+                .raw_os_error(),
+            Some(libc::EROFS)
         );
     }
 }

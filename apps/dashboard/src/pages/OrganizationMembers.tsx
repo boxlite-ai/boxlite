@@ -6,6 +6,8 @@
 
 import { CreateOrganizationInvitationDialog } from '@/components/OrganizationMembers/CreateOrganizationInvitationDialog'
 import { OrganizationMemberTable } from '@/components/OrganizationMembers/OrganizationMemberTable'
+import { ResourceErrorNotice, ResourceErrorState } from '@/components/ResourceLayout'
+import { useLatestRequest } from '@/hooks/useLatestRequest'
 import { useApi } from '@/hooks/useApi'
 import { useOrganizations } from '@/hooks/useOrganizations'
 import { useSelectedOrganization } from '@/hooks/useSelectedOrganization'
@@ -24,11 +26,21 @@ const OrganizationMembers: React.FC = () => {
   const { organizationsApi } = useApi()
 
   const { refreshOrganizations } = useOrganizations()
-  const { selectedOrganization, organizationMembers, refreshOrganizationMembers, authenticatedUserOrganizationMember } =
-    useSelectedOrganization()
-  const authenticatedUserIsOwner = authenticatedUserOrganizationMember?.role === OrganizationUserRoleEnum.OWNER
+  const {
+    selectedOrganization,
+    organizationMembers,
+    organizationMembersStatus,
+    refreshOrganizationMembers,
+    authenticatedUserOrganizationMember,
+  } = useSelectedOrganization()
+  const authenticatedUserIsOwner =
+    organizationMembersStatus === 'ready' &&
+    authenticatedUserOrganizationMember?.role === OrganizationUserRoleEnum.OWNER
+  const startInvitations = useLatestRequest()
+  const [organizationsFailed, setOrganizationsFailed] = useState(false)
+  const [refreshingOrganizations, setRefreshingOrganizations] = useState(false)
+  const [invitationsFailed, setInvitationsFailed] = useState(false)
 
-  const [loadingMembers, setLoadingMembers] = useState(true)
   const [invitations, setInvitations] = useState<OrganizationInvitation[]>([])
   const [loadingInvitations, setLoadingInvitations] = useState(true)
 
@@ -37,7 +49,9 @@ const OrganizationMembers: React.FC = () => {
 
   const fetchInvitations = useCallback(
     async (showTableLoadingState = true) => {
+      const isCurrent = startInvitations()
       if (!selectedOrganization || !authenticatedUserIsOwner) {
+        setInvitationsFailed(false)
         setInvitations([])
         setLoadingInvitations(false)
         return
@@ -47,24 +61,45 @@ const OrganizationMembers: React.FC = () => {
       }
       try {
         const response = await organizationsApi.listOrganizationInvitations(selectedOrganization.id)
+        if (!isCurrent()) return
         setInvitations(response.data)
-      } catch (error) {
-        handleApiError(error, 'Failed to fetch invitations')
+        setInvitationsFailed(false)
+      } catch {
+        if (!isCurrent()) return
+        setInvitations([])
+        setInvitationsFailed(true)
       } finally {
-        setLoadingInvitations(false)
+        if (isCurrent()) setLoadingInvitations(false)
       }
     },
-    [organizationsApi, selectedOrganization, authenticatedUserIsOwner],
+    [organizationsApi, selectedOrganization, authenticatedUserIsOwner, startInvitations],
   )
 
+  // The provider reports the current read. A superseded request can still reject its own promise.
+  const refreshMembers = useCallback(
+    () => refreshOrganizationMembers().catch(() => undefined),
+    [refreshOrganizationMembers],
+  )
+
+  const refreshAfterLeaving = async () => {
+    setRefreshingOrganizations(true)
+    try {
+      await refreshOrganizations()
+      setOrganizationsFailed(false)
+    } catch {
+      setOrganizationsFailed(true)
+    } finally {
+      setRefreshingOrganizations(false)
+    }
+  }
+
   useEffect(() => {
-    // A failed load already shows a toast: getOrganizationMembers calls handleApiError and
-    // rethrows, so this catch only keeps the rethrow from becoming an unhandled rejection.
-    refreshOrganizationMembers()
-      .catch(() => undefined)
-      .finally(() => setLoadingMembers(false))
-    fetchInvitations()
-  }, [fetchInvitations, refreshOrganizationMembers])
+    void refreshMembers()
+  }, [refreshMembers])
+
+  useEffect(() => {
+    void fetchInvitations()
+  }, [fetchInvitations])
 
   const handleRemoveMember = async (userId: string): Promise<boolean> => {
     if (!selectedOrganization) {
@@ -74,11 +109,8 @@ const OrganizationMembers: React.FC = () => {
     try {
       await organizationsApi.deleteOrganizationMember(selectedOrganization.id, userId)
       toast.success('Member removed successfully')
-      if (userId === user?.profile.sub) {
-        await refreshOrganizations()
-      } else {
-        await refreshOrganizationMembers()
-      }
+      if (userId === user?.profile.sub) await refreshAfterLeaving()
+      else await refreshMembers()
       return true
     } catch (error) {
       handleApiError(error, 'Failed to remove member')
@@ -152,6 +184,16 @@ const OrganizationMembers: React.FC = () => {
     }
   }
 
+  if (organizationsFailed || organizationMembersStatus === 'error') {
+    return (
+      <ResourceErrorState
+        title={organizationsFailed ? 'Could not refresh organizations' : 'Could not load members'}
+        onRetry={() => void (organizationsFailed ? refreshAfterLeaving() : refreshMembers())}
+        retrying={refreshingOrganizations}
+      />
+    )
+  }
+
   return (
     <div className="space-y-4">
       {authenticatedUserIsOwner && (
@@ -164,10 +206,21 @@ const OrganizationMembers: React.FC = () => {
         </div>
       )}
 
+      {authenticatedUserIsOwner && invitationsFailed && (
+        <ResourceErrorNotice
+          title="Could not load invitations"
+          onRetry={() => void fetchInvitations()}
+          retrying={loadingInvitations}
+        />
+      )}
       <OrganizationMemberTable
         data={organizationMembers}
         invitations={invitations}
-        loadingData={loadingMembers || (authenticatedUserIsOwner && loadingInvitations)}
+        loadingData={
+          organizationMembersStatus === 'loading' ||
+          refreshingOrganizations ||
+          (authenticatedUserIsOwner && loadingInvitations)
+        }
         onRemoveMember={handleRemoveMember}
         loadingMemberAction={loadingMemberAction}
         ownerMode={authenticatedUserIsOwner}

@@ -7,6 +7,7 @@ import subprocess
 import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -130,34 +131,59 @@ async def test_network_harness_rejects_missing_or_failed_probe(output, code):
         await _reaches(ProbeBox(output, code), "example.com")
 
 
-class FramedConnection:
-    def __init__(self):
-        self.chunks = iter([b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r", b"\nbo", b"dy"])
-        self.closed = False
+def _tunnel(*reads):
+    connection = SimpleNamespace(write=AsyncMock(), read=AsyncMock(side_effect=reads), close=AsyncMock())
+    return SimpleNamespace(connect=AsyncMock(return_value=connection)), connection
 
-    async def write(self, _request):
-        pass
 
-    async def read(self, _size):
-        try:
-            return next(self.chunks)
-        except StopIteration:
-            raise RuntimeError("peer closed connection without sending TLS close_notify")
-
-    async def close(self):
-        self.closed = True
+_HEADERS = b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r"
+_GET = b"GET /slow?private HTTP/1.1\r\nHost: example.test\r\nX-Test: private\r\n\r\n"
+_TLS = "peer closed connection without sending TLS close_notify"
 
 
 async def test_network_harness_reads_complete_http_without_waiting_for_tls_eof():
-    connection = FramedConnection()
-
-    class Tunnel:
-        async def connect(self):
-            return connection
-
-    response = await test_sdk_tunnel._request(Tunnel(), b"GET / HTTP/1.1\r\nHost: example.test\r\n\r\n")
+    tunnel, connection = _tunnel(_HEADERS, b"\nbo", b"dy", RuntimeError(_TLS))
+    response = await test_sdk_tunnel._request(tunnel, _GET, b"body")
     assert response.endswith(b"\r\n\r\nbody")
-    assert connection.closed
+    connection.close.assert_awaited_once()
+
+
+@pytest.mark.parametrize("reads,diagnostic", [
+    ((_HEADERS, b""), "declared=unknown received=0.*closed before"),
+    ((_HEADERS, b"\nb", b"o", b""), "declared=4 received=2.*closed before"),
+    ((_HEADERS, b"\nb", b"o", RuntimeError(_TLS)), "declared=4 received=2.*close_notify"),
+    ((_HEADERS, TimeoutError()), "declared=unknown received=0.*timed out"),
+])
+async def test_network_harness_python_partial_response(reads, diagnostic):
+    tunnel, connection = _tunnel(*reads)
+    with pytest.raises((AssertionError, RuntimeError, TimeoutError), match="GET /slow: " + diagnostic) as failure:
+        await test_sdk_tunnel._request(tunnel, _GET, b"body", read_eof=True)
+    assert not isinstance(failure.value, test_sdk_tunnel.UnexpectedTunnelEOF)
+    assert "private" not in str(failure.value)
+    if isinstance(reads[-1], Exception):
+        assert failure.value.__cause__ is reads[-1]
+    connection.close.assert_awaited_once()
+
+
+async def test_network_harness_python_checks_complete_body_before_shutdown():
+    tunnel, _ = _tunnel(_HEADERS, b"\nbody", RuntimeError(_TLS))
+    with pytest.raises(test_sdk_tunnel.UnexpectedTunnelEOF):
+        await test_sdk_tunnel._request(tunnel, _GET, b"body", read_eof=True)
+
+    tunnel, connection = _tunnel(_HEADERS, b"\nbodX", RuntimeError(_TLS))
+    with pytest.raises(AssertionError, match="GET /slow: declared=4 received=4.*body mismatch"):
+        await test_sdk_tunnel._request(tunnel, _GET, b"body", read_eof=True)
+    assert connection.read.await_count == 2
+    connection.close.assert_awaited_once()
+
+
+async def test_network_harness_python_websocket_read_failure():
+    error = RuntimeError(_TLS)
+    tunnel, connection = _tunnel(error)
+    with pytest.raises(RuntimeError, match="GET /ws.*upgrade.*close_notify") as failure:
+        await test_sdk_tunnel._websocket_echo(tunnel, b"guest")
+    assert failure.value.__cause__ is error
+    connection.close.assert_awaited_once()
 
 
 @pytest.mark.parametrize("status", [b"200 OK", b"502 Bad Gateway"])
@@ -198,12 +224,13 @@ def test_network_harness_node_framing_and_websocket_echo():
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 const { readHttp, websocketEcho } = await import(process.argv[2])
+const probe = { request: 'GET /', expectedBody: Buffer.from('body') }
 const chunks = [Buffer.from('HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r'), Buffer.from('\nbody')]
 assert((await readHttp({read: async () => {
   assert(chunks.length, 'read past framed HTTP response')
   return chunks.shift()
-}})).toString().endsWith('\r\n\r\nbody'))
-await assert.rejects(() => readHttp({read: async () => Buffer.alloc(0)}), /closed before/)
+}}, probe)).toString().endsWith('\r\n\r\nbody'))
+await assert.rejects(() => readHttp({read: async () => Buffer.alloc(0)}, probe), /closed before/)
 for (const echo of [null, 'wrong', 'guest:node-ws']) {
   let data = Buffer.alloc(0)
   const socket = {

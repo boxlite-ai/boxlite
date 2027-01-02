@@ -5,7 +5,8 @@ import { generatePath, Link, useLocation, useNavigate } from 'react-router-dom'
 import { isUnanswered, type AgentAccount, type StartInput } from '@/api/agents'
 import { Button } from '@/components/ui/button'
 import { DropdownMenuItem, DropdownMenuSeparator } from '@/components/ui/dropdown-menu'
-import { Github } from '@/components/ui/icon'
+import { ArrowUp, Github, KeyRound } from '@/components/ui/icon'
+import { Input } from '@/components/ui/input'
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
 import { RoutePath } from '@/enums/RoutePath'
 import { useAgentAccounts, useAgentsApi } from '@/hooks/useAgents'
@@ -44,7 +45,7 @@ function RepositoryPicker({
             Public GitHub repository
           </label>
           <div className="flex gap-2">
-            <input
+            <Input
               id="agent-repository"
               name="repository"
               defaultValue={value}
@@ -57,11 +58,9 @@ function RepositoryPicker({
               data-lpignore="true"
               data-1p-ignore
               data-bwignore
-              className="min-w-0 flex-1 rounded-control border border-border bg-background px-3 py-1.5 text-body"
+              className="flex-1"
             />
-            <Button type="submit" size="sm">
-              Use
-            </Button>
+            <Button type="submit">Use</Button>
           </div>
           {value && (
             <Button
@@ -98,8 +97,11 @@ function choicesFor(agent: string, accounts: AgentAccount[]) {
   })
   const offered = known.filter((account) => account.status !== 'unavailable' || account.message)
   const rank = (account: AgentAccount) => {
-    if (account.status !== 'connected') return account.status === 'unavailable' ? 0 : 1
-    return 2 + Number(account.scope !== 'organization') + 2 * Number(!!account.is_default)
+    if (account.status === 'connected')
+      return 4 + Number(account.scope !== 'organization') + 2 * Number(!!account.is_default)
+    if (account.status === 'unavailable') return 0
+    if (agent === 'codex' && account.provider === 'chatgpt') return 3
+    return account.status === 'in_box' ? 2 : 1
   }
   return (offered.length ? offered : known).sort((a, b) => rank(b) - rank(a))
 }
@@ -153,7 +155,8 @@ function FallbackKeys({
 }
 
 /** A start that failed comes back here with what the person asked for. */
-export type StartDraft = { draft?: StartInput }
+type Draft = StartInput & { terminal: boolean }
+export type StartDraft = { draft?: Draft }
 
 export function AgentPrompt() {
   const { draft } = (useLocation().state ?? {}) as StartDraft
@@ -166,6 +169,7 @@ export function AgentPrompt() {
   const [fallback, setFallback] = useState<string[]>(draft?.fallback_ids ?? [])
   const [chosenModel, setModel] = useState(draft ? modelName(draft.model, draft.agent) : '')
   const [repository, setRepository] = useState(draft?.repository ?? '')
+  const [linked, setLinked] = useState(draft?.terminal === true && draft.account === 'chatgpt')
   const [connecting, setConnecting] = useState<string | null>(null)
 
   const { Mark: AgentMark, name } = harness(agent)
@@ -178,6 +182,16 @@ export function AgentPrompt() {
   const model = models.find((item) => modelName(item, agent) === chosenModel) ?? models[0] ?? ''
   const ready = account?.status === 'connected'
   const unlisted = ready && !models.length
+  const codexPlan = agent === 'codex' && account?.provider === 'chatgpt' && !account.id
+  const needsSignIn = codexPlan && (account.status === 'none' || account.status === 'expired')
+  const canLink =
+    codexPlan &&
+    ready &&
+    !accounts?.shared &&
+    choices.some((choice) => choice.provider === 'codex-cli' && choice.status === 'in_box')
+  const terminal = inBox || linked
+  const missingTerminal = linked && !canLink && !needsSignIn
+  const missingModel = linked && canLink && !unlisted && chosenModel !== model
   const alternatives =
     account?.id && account.provider !== 'opencode-go'
       ? choices.filter(
@@ -194,16 +208,17 @@ export function AgentPrompt() {
   /** The start whose answer got lost. Asking for the same again repeats its key, so there is still one agent. */
   const unanswered = useRef<{ input: string; key: string }>(undefined)
   const start = useMutation({
-    mutationFn: (choices: StartInput) => {
-      const input = JSON.stringify(choices)
+    mutationFn: (draft: Draft) => {
+      const input = JSON.stringify(draft)
       if (unanswered.current?.input !== input) unanswered.current = { input, key: crypto.randomUUID() }
       const { key } = unanswered.current
-      return inBox
-        ? api.open(choices.agent, key, choices.task || undefined, choices.repository)
-        : api.start(choices, key)
+      const { terminal, ...choices } = draft
+      if (!terminal) return api.start(choices, key)
+      const options = { task: choices.task || undefined, repository: choices.repository }
+      return choices.account === 'chatgpt'
+        ? api.open({ ...options, agent: 'codex', account: 'chatgpt', model: choices.model }, key)
+        : api.open({ ...options, agent: choices.agent }, key)
     },
-    onSuccess: ({ id }, draft) =>
-      navigate(generatePath(RoutePath.AGENT_START, { startId: id }), { state: { draft } satisfies StartDraft }),
     onError: (error) => {
       if (!isUnanswered(error)) unanswered.current = undefined
       // The model may have been withdrawn since the list was read.
@@ -211,17 +226,32 @@ export function AgentPrompt() {
     },
   })
   const blocked =
-    !(inBox || task.trim()) || !account || stale || account.status === 'unavailable' || unlisted || start.isPending
+    !(terminal || needsSignIn || task.trim()) ||
+    !account ||
+    stale ||
+    missingTerminal ||
+    missingModel ||
+    account.status === 'unavailable' ||
+    unlisted ||
+    start.isPending
+  // A per-call callback belongs to this mounted prompt. Starting can finish on another page.
   const begin = () =>
-    start.mutate({
-      task: task.trim(),
-      agent,
-      account: account.provider,
-      model,
-      repository: repository || undefined,
-      credential_id: account.id,
-      fallback_ids: fallback.length ? fallback : undefined,
-    })
+    start.mutate(
+      {
+        terminal,
+        task: task.trim(),
+        agent,
+        account: account.provider,
+        model,
+        repository: repository || undefined,
+        credential_id: account.id,
+        fallback_ids: fallback.length ? fallback : undefined,
+      },
+      {
+        onSuccess: ({ id }, draft) =>
+          navigate(generatePath(RoutePath.AGENT_START, { startId: id }), { state: { draft } satisfies StartDraft }),
+      },
+    )
   function submit() {
     if (blocked) return
     if (ready || inBox) begin()
@@ -232,6 +262,9 @@ export function AgentPrompt() {
   }
   /** A choice made while a start is on its way could send a second one. */
   const disabled = start.isPending
+  const startAfterSignIn = ready && !blocked && !codexPlan
+  const prefix = account?.status === 'expired' ? 'Sign in to ' : account?.status === 'none' ? 'Connect ' : ''
+  const action = needsSignIn ? prefix + 'ChatGPT' : terminal ? 'Open' : 'Start'
   /** A new choice clears what went wrong with the last one. */
   const choose = (pick: () => void) => () => {
     start.reset()
@@ -251,20 +284,23 @@ export function AgentPrompt() {
           event.preventDefault()
           submit()
         }}
-        className="rounded-surface border border-border bg-card p-3 focus-within:border-border-selected"
+        className="agent-composer"
       >
         {inBox && (
           <p className="p-1.5 text-meta text-muted-foreground">
-            {name} opens in its own terminal. Sign in there. Stopping the Box clears your sign-in and keeps your files.
+            {agent === 'codex'
+              ? 'In the terminal, choose “Sign in with Device Code”. Stopping the Box clears your sign-in and chat history but keeps your files.'
+              : `${name} opens in its own terminal. Sign in there. Stopping the Box clears your sign-in and keeps your files.`}
             {agent === 'gemini' && ' Choose a personal or Google Cloud account in Antigravity.'}
           </p>
         )}
         <textarea
           rows={3}
           aria-label="Task"
+          readOnly={disabled}
           value={task}
-          placeholder={inBox ? 'Task (optional)' : 'Fix the failing tests in my repo'}
-          className="block max-h-80 w-full resize-none bg-transparent p-1.5 text-em [field-sizing:content] placeholder:text-muted-foreground focus:outline-none"
+          placeholder={terminal ? 'Task (optional)' : 'What should your agent work on?'}
+          className="block max-h-80 min-h-20 w-full resize-none bg-transparent px-1.5 py-1 text-em leading-relaxed [field-sizing:content] placeholder:text-muted-foreground focus:outline-none"
           onChange={(event) => setTask(event.target.value)}
           onKeyDown={(event) => {
             if (event.key !== 'Enter' || event.shiftKey || event.nativeEvent.isComposing) return
@@ -272,7 +308,7 @@ export function AgentPrompt() {
             submit()
           }}
         />
-        <div className="mt-2 flex flex-wrap items-center gap-1">
+        <div className="agent-composer-tools">
           <Picker disabled={disabled} label="Agent" value={name} Icon={AgentMark}>
             {Object.entries(HARNESSES).map(([id, item]) => (
               <Option
@@ -287,6 +323,7 @@ export function AgentPrompt() {
                 onSelect={choose(() => {
                   const options = choicesFor(id, accounts?.items ?? [])
                   setPicked(options.some((entry) => accountId(entry) === picked) ? picked : '')
+                  if (id !== agent) setLinked(false)
                   setAgent(id)
                 })}
               >
@@ -299,9 +336,7 @@ export function AgentPrompt() {
               disabled={disabled}
               label="Account"
               value={
-                { connected: '', expired: 'Sign in to ', none: 'Connect ', in_box: '', unavailable: '' }[
-                  account.status
-                ] +
+                (needsSignIn ? '' : prefix) +
                 (account.label ?? shown.short) +
                 (account.status === 'unavailable'
                   ? account.message
@@ -320,7 +355,10 @@ export function AgentPrompt() {
                     Icon={item.Mark}
                     disabled={choice.status === 'unavailable'}
                     note={choice.message ? 'Not available here' : accountNote[choice.status]}
-                    onSelect={choose(() => setPicked(accountId(choice)))}
+                    onSelect={choose(() => {
+                      if (choice !== selected) setLinked(false)
+                      setPicked(accountId(choice))
+                    })}
                   >
                     {choice.id ? payer(choice) + ' · ' + item.short : item.name}
                   </Option>
@@ -328,11 +366,14 @@ export function AgentPrompt() {
               })}
               <DropdownMenuSeparator />
               <DropdownMenuItem asChild>
-                <Link to={RoutePath.AGENT_ACCOUNTS}>Manage agent accounts</Link>
+                <Link to={RoutePath.AGENT_ACCOUNTS}>
+                  <KeyRound aria-hidden />
+                  Manage agent accounts
+                </Link>
               </DropdownMenuItem>
             </Picker>
           )}
-          {model && (
+          {ready && model && (
             <ModelPicker
               agent={agent}
               model={model}
@@ -343,8 +384,24 @@ export function AgentPrompt() {
             />
           )}
           <RepositoryPicker disabled={disabled} value={repository} pick={setRepository} />
-          <Button type="submit" className="ml-auto" disabled={blocked}>
-            {inBox ? (start.isPending ? 'Opening…' : 'Open') : start.isPending ? 'Starting…' : 'Start'}
+          {(canLink || linked) && (
+            <label className="flex min-h-9 cursor-pointer items-center gap-2 text-body">
+              <input
+                type="checkbox"
+                className="accent-primary"
+                checked={linked}
+                disabled={disabled}
+                onChange={choose(() => {
+                  if (!linked) pickModel(model)
+                  setLinked(!linked)
+                })}
+              />
+              Open in terminal
+            </label>
+          )}
+          <Button type="submit" className="ml-auto w-full xs:w-auto" disabled={blocked}>
+            {start.isPending ? (terminal ? 'Opening…' : 'Starting…') : action}
+            <ArrowUp aria-hidden />
           </Button>
         </div>
         {account?.message && (
@@ -355,7 +412,9 @@ export function AgentPrompt() {
         {account && shown && (ready || inBox) && !account.name && (
           <p className="px-1.5 pt-2 text-meta text-muted-foreground [overflow-wrap:anywhere]">
             Model usage · {payer(account)} · {shown.short}
-            {accounts?.shared && !inBox && ' Members with Box access can spend on this key.'}
+            {accounts?.shared && !inBox && (
+              <span className="block">Members with Box access can spend on this key.</span>
+            )}
           </p>
         )}
         <FallbackKeys
@@ -367,17 +426,19 @@ export function AgentPrompt() {
           }}
           disabled={disabled}
         />
-        {stale && (
+        {(stale || missingTerminal || missingModel) && (
           <p role="alert" className="p-1.5 text-meta text-warning-foreground">
-            An account is unavailable. Select an account again.
+            {stale
+              ? 'An account is unavailable. Select an account again.'
+              : missingModel
+                ? 'The selected model is unavailable. Choose a model again.'
+                : 'The terminal is unavailable. Clear Open in terminal to use chat.'}
           </p>
         )}
       </form>
       {start.isError && (
         <p role="alert" className="mt-2 text-body text-destructive-foreground">
-          {isUnanswered(start.error)
-            ? `No answer from the server. Press ${inBox ? 'Open' : 'Start'} again.`
-            : problem(start.error)}
+          {isUnanswered(start.error) ? `No answer from the server. Press ${action} again.` : problem(start.error)}
         </p>
       )}
       {(isError || unlisted) && (
@@ -392,8 +453,8 @@ export function AgentPrompt() {
         account={connecting}
         close={() => setConnecting(null)}
         // An account whose models could not be read cannot start an agent yet; the page then says so.
-        connected={() => ready && !blocked && begin()}
-        next={ready && !blocked ? 'Connected. Starting your agent…' : undefined}
+        connected={() => startAfterSignIn && begin()}
+        next={startAfterSignIn ? 'Connected. Starting your agent…' : undefined}
       />
     </>
   )

@@ -5,7 +5,7 @@
  */
 
 import { TabIcon } from '@/components/ui/TabIcon'
-import { ResourceSectionHeading } from '@/components/ResourceLayout'
+import { ResourceErrorNotice, ResourceSectionHeading } from '@/components/ResourceLayout'
 import { Button } from '@/components/ui/button'
 import { Building2, Check, Copy } from '@/components/ui/icon'
 import { Input } from '@/components/ui/input'
@@ -41,7 +41,7 @@ import OrganizationMembers from './OrganizationMembers'
 import { RoutePath } from '@/enums/RoutePath'
 import { usePageTitle } from '@/hooks/usePageTitle'
 
-const DEFAULT_ORGANIZATION_DISPLAY_NAME = 'Default Organization'
+const DEFAULT_ORGANIZATION_DISPLAY_NAME = 'Personal Project'
 const FIELD_ROW = 'grid min-w-0 items-center gap-3 p-4 sm:grid-cols-[2fr_3fr] sm:gap-6 sm:p-5'
 const SECTION_HEADING = 'mb-0 px-4 py-4 sm:px-5'
 
@@ -279,6 +279,8 @@ const OrganizationGeneral: React.FC = () => {
 
   const [organizationName, setOrganizationName] = useState('')
   const [renamingOrganization, setRenamingOrganization] = useState(false)
+  const [refreshFailed, setRefreshFailed] = useState(false)
+  const [refreshing, setRefreshing] = useState(false)
 
   useEffect(() => {
     setOrganizationName(getOrganizationDisplayName(selectedOrganization?.name))
@@ -288,14 +290,28 @@ const OrganizationGeneral: React.FC = () => {
     return null
   }
 
-  const isOwner = authenticatedUserOrganizationMember?.role === OrganizationUserRoleEnum.OWNER
+  const isOwner =
+    organizationMembersStatus === 'ready' &&
+    authenticatedUserOrganizationMember?.role === OrganizationUserRoleEnum.OWNER
   const trimmedOrganizationName = organizationName.trim()
   const currentOrganizationDisplayName = getOrganizationDisplayName(selectedOrganization.name)
   const organizationNameChanged =
     trimmedOrganizationName.length > 0 && trimmedOrganizationName !== currentOrganizationDisplayName
 
+  const refreshName = async () => {
+    setRefreshing(true)
+    try {
+      await refreshOrganizations()
+      setRefreshFailed(false)
+    } catch {
+      setRefreshFailed(true)
+    } finally {
+      setRefreshing(false)
+    }
+  }
+
   const handleRenameOrganization = async () => {
-    if (!isOwner || !organizationNameChanged) {
+    if (!isOwner || !organizationNameChanged || renamingOrganization || refreshFailed || refreshing) {
       return
     }
 
@@ -303,7 +319,8 @@ const OrganizationGeneral: React.FC = () => {
     try {
       await axiosInstance.patch(`/organizations/${selectedOrganization.id}/name`, { name: trimmedOrganizationName })
       toast.success('Organization renamed successfully')
-      await refreshOrganizations(selectedOrganization.id)
+      setOrganizationName(trimmedOrganizationName)
+      await refreshName()
     } catch (error) {
       handleApiError(error, 'Failed to rename organization')
     } finally {
@@ -327,7 +344,7 @@ const OrganizationGeneral: React.FC = () => {
             value={organizationName}
             onChange={(e) => setOrganizationName(e.target.value)}
             readOnly={!isOwner}
-            disabled={renamingOrganization}
+            disabled={renamingOrganization || refreshing || refreshFailed}
             className="h-11 flex-1 bg-card sm:h-[38px]"
           />
           {isOwner && (
@@ -335,7 +352,7 @@ const OrganizationGeneral: React.FC = () => {
               className="h-11 sm:h-[38px]"
               type="button"
               onClick={handleRenameOrganization}
-              disabled={!organizationNameChanged || renamingOrganization}
+              disabled={!organizationNameChanged || renamingOrganization || refreshing || refreshFailed}
             >
               {renamingOrganization ? 'Saving…' : 'Save'}
             </Button>
@@ -343,6 +360,13 @@ const OrganizationGeneral: React.FC = () => {
         </div>
       </div>
 
+      {refreshFailed && (
+        <ResourceErrorNotice
+          title="Name saved. Could not refresh organizations."
+          onRetry={refreshName}
+          retrying={refreshing}
+        />
+      )}
       <div className={FIELD_ROW}>
         <div>
           <div className="text-body font-semibold">Organization ID</div>
@@ -357,15 +381,13 @@ const OrganizationGeneral: React.FC = () => {
   return (
     <>
       {details}
-      {organizationMembersStatus === 'ready' && isOwner && billingApiUrl && (
-        <OrganizationReferralLink organizationId={selectedOrganization.id} />
-      )}
+      {isOwner && billingApiUrl && <OrganizationReferralLink organizationId={selectedOrganization.id} />}
     </>
   )
 }
 
 const OrganizationSettings: React.FC = () => {
-  usePageTitle('Organization')
+  usePageTitle('Organization settings')
   const { selectedOrganization } = useSelectedOrganization()
   const [searchParams, setSearchParams] = useSearchParams()
   const selectedTab = searchParams.get('tab')
@@ -378,7 +400,7 @@ const OrganizationSettings: React.FC = () => {
   return (
     <main className="page-container pb-6 pt-4 md:pt-[23px]">
       <header className="resource-page-header">
-        <h1 className="resource-title">Organization</h1>
+        <h1 className="resource-title">Organization settings</h1>
         <p className="flex min-w-0 items-center gap-2 text-body text-muted-foreground">
           <Building2 aria-hidden="true" className="size-4 shrink-0" />
           <span className="min-w-0 [overflow-wrap:anywhere]">

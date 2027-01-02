@@ -13,7 +13,13 @@ import {
 } from '@nestjs/common'
 import { DataSource, QueryRunner } from 'typeorm'
 import { CredentialEnvelope, CredentialIdentity, ProxyCredentialCipher } from './proxy-credential-cipher'
-import { ProxyCredential, ProxyPatch, validateProxyCredential, validateReplacement } from './proxy-registration.input'
+import {
+  ProxyCredential,
+  ProxyPatch,
+  registrationId,
+  validateProxyCredential,
+  validateReplacement,
+} from './proxy-registration.input'
 
 type Registration = CredentialIdentity & { name: string; envelope: CredentialEnvelope | null }
 type PublicProxy = {
@@ -42,8 +48,9 @@ export class ProxyRegistryStore implements OnModuleInit {
   async onModuleInit(): Promise<void> {
     if (!this.cipher.keyIds.length) return
     await this.transaction(async (tx) => {
-      const { writer, candidate } = await this.lockKeyRing(tx)
-      if (writer || !candidate) return
+      const { empty, candidate } = await this.lockKeyRing(tx)
+      // A suspended registry must keep its readers without electing a writer.
+      if (!empty || !candidate) return
       // A checkpoint can outlive its source Box.
       const [history] = await tx.query(`
         SELECT EXISTS (SELECT 1 FROM outbound_proxy_registration)
@@ -57,8 +64,8 @@ export class ProxyRegistryStore implements OnModuleInit {
   // Serialize writer changes, including the first insert when there is no row to lock.
   private async lockKeyRing(tx: QueryRunner) {
     await tx.query('LOCK TABLE outbound_proxy_key IN SHARE ROW EXCLUSIVE MODE')
-    const keys: { id: string; active: boolean; required: boolean }[] = await tx.query(`
-      SELECT id, active, EXISTS (
+    const keys: { id: string; active: boolean; retired: boolean; required: boolean }[] = await tx.query(`
+      SELECT id, active, retired, EXISTS (
         SELECT 1 FROM outbound_proxy_registration WHERE key_id = k.id
       ) AS required FROM outbound_proxy_key k
     `)
@@ -68,12 +75,18 @@ export class ProxyRegistryStore implements OnModuleInit {
     }
     const seen = new Set(keys.map(({ id }) => id))
     const candidates = this.cipher.keyIds.filter((id) => !seen.has(id))
-    if (candidates.length > 1 || (!writer && (keys.length !== 0 || candidates.length !== 1))) throw unavailable()
-    return { writer, candidate: candidates[0] ?? null }
+    const empty = keys.length === 0
+    if (candidates.length > 1 || (empty && candidates.length !== 1)) throw unavailable()
+    const retained = keys.filter((key) => !key.retired)
+    const predecessor = writer ?? (retained.length === 1 ? retained[0].id : null)
+    return { writer, candidate: candidates[0] ?? null, empty, predecessor }
   }
 
   async rotation() {
-    return this.transaction((tx) => this.lockKeyRing(tx))
+    return this.transaction(async (tx) => {
+      const { writer, candidate } = await this.lockKeyRing(tx)
+      return { writer, candidate }
+    })
   }
 
   async list(organizationId: string): Promise<PublicProxy[]> {
@@ -117,7 +130,7 @@ export class ProxyRegistryStore implements OnModuleInit {
     if (patch.url === undefined && patch.credential === undefined) return
     return this.transaction(async (tx) => {
       const previous = await this.lockRegistration(tx, organizationId, name)
-      if (patch.credential && patch.registration_id !== previous.id) throw conflict()
+      if (patch.registration_id !== previous.id) throw conflict()
       const url = patch.url ?? previous.url
       let credential = patch.credential ?? null
       if (patch.credential === undefined && previous.envelope) {
@@ -140,12 +153,20 @@ export class ProxyRegistryStore implements OnModuleInit {
     )
   }
 
-  async remove(organizationId: string, name: string): Promise<void> {
+  async remove(organizationId: string, name: string, expectedId: string): Promise<void> {
+    registrationId(expectedId)
     await this.transaction(async (tx) => {
       const { id } = await this.lockRegistration(tx, organizationId, name)
+      if (id !== expectedId) throw conflict()
       const [pin] = await tx.query(
-        `SELECT 1 FROM checkpoint WHERE "organizationId" = $1
-          AND environment #>> '{outboundProxy,registrationId}' = $2 LIMIT 1`,
+        `SELECT 1 WHERE EXISTS (
+           SELECT 1 FROM checkpoint WHERE "organizationId" = $1
+             AND environment #>> '{outboundProxy,registrationId}' = $2
+         ) OR EXISTS (
+           SELECT 1 FROM job j WHERE j."resourceType"='BOX' AND j.type='OUTBOUND_PROXY' AND j."completedAt" IS NULL
+             AND j.payload::jsonb #>> '{intent,key,organization}' = $1::text
+             AND $2 IN (j.payload::jsonb->>'pin', j.payload::jsonb->>'previousPin')
+         )`,
         [organizationId, id],
       )
       if (pin) throw conflict()
@@ -159,9 +180,9 @@ export class ProxyRegistryStore implements OnModuleInit {
   async activateKey(keyId: string, predecessor: string): Promise<void> {
     this.cipher.requireKey(keyId)
     await this.transaction(async (tx) => {
-      const { writer, candidate } = await this.lockKeyRing(tx)
+      const { writer, candidate, predecessor: previous } = await this.lockKeyRing(tx)
       if (writer === keyId) return
-      if (!writer || writer !== predecessor || candidate !== keyId) throw conflict()
+      if (!previous || previous !== predecessor || candidate !== keyId) throw conflict()
       await this.selectWriter(tx, keyId)
     })
   }

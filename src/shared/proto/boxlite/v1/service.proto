@@ -33,6 +33,10 @@ service Container {
   // leaves the container's mount table while file descriptors opened before
   // the detach keep working. Runtime directory delivery only.
   rpc Detach(ContainerDetachRequest) returns (ContainerDetachResponse);
+
+  // Attach initial directory or single-file mounts and merge environment
+  // overrides into a running container immediately after snapshot restore.
+  rpc PostRestore(ContainerPostRestoreRequest) returns (ContainerPostRestoreResponse);
 }
 
 // Guest agent management
@@ -522,6 +526,32 @@ message ContainerDetachRequest {
 
 message ContainerDetachResponse {}
 
+// A directory or single-file bind mount applied right after snapshot restore.
+message ContainerPostRestoreMount {
+  // The virtio-fs device whose aggregate root holds the export (e.g., "boxlite").
+  string device_tag = 1;
+  // One path component beneath the aggregate root (e.g., "uservol0").
+  string export_key = 2;
+  // Empty for directory mounts; one file-name component for single-file mounts.
+  string source_subpath = 3;
+  // Absolute target path inside the container.
+  string destination = 4;
+  // Bind mount read-only mode.
+  bool read_only = 5;
+  // True for a single-file bind mount, false for a directory bind mount.
+  bool is_file = 6;
+}
+
+message ContainerPostRestoreRequest {
+  string container_id = 1;
+  repeated ContainerPostRestoreMount mounts = 2;
+  // Environment variable overrides merged into the container env (matching
+  // keys overwrite image defaults; remaining image entries are preserved).
+  map<string, string> env = 3;
+}
+
+message ContainerPostRestoreResponse {}
+
 message ContainerStartResponse {
   oneof result {
     ContainerStartSuccess success = 1;
@@ -587,8 +617,8 @@ message BindMount {
   // When set, the guest records the mount it just made under this key, so the
   // host can detach it later with Container.Detach (export_key).
   string record_key = 8;
-  // The directory was saved while the box was stopped: its target must be
-  // empty and reached through no symbolic link, and its owner is not remapped.
+  // Saved through the runtime mount API. The target must be empty and reached
+  // through no symbolic link. Writable mounts retain the runtime owner mapping.
   bool added = 9;
   // Internal cloud-volume hint: create missing relative directories under the
   // shared volume root before resolving them. Only a current host sets this,
@@ -868,6 +898,8 @@ message UploadChunk {
   // so receivers land by it and peers no longer send this.
   reserved 6;
   reserved "source_is_dir";
+  // A failed producer must not commit a complete-looking archive prefix.
+  bool aborted = 7;
 }
 
 message UploadResponse {

@@ -208,12 +208,12 @@ export function CopyableCode({
             <code>
               <span className="block px-4">{'  jobs:'}</span>
               <span className="block px-4">{'    build:'}</span>
-              <span className="block bg-destructive/10 px-4 text-destructive">
+              <span className="block bg-destructive-background px-4 text-destructive-foreground">
                 <span aria-hidden="true">{'− '}</span>
                 <span className="sr-only">Remove: </span>
                 <del>{'    runs-on: ubuntu-latest'}</del>
               </span>
-              <span className="block bg-success/10 px-4 text-success">
+              <span className="block bg-success-background px-4 text-success-foreground">
                 <span aria-hidden="true">{'+ '}</span>
                 <span className="sr-only">Add: </span>
                 <ins className="no-underline">{'    runs-on: boxlite'}</ins>

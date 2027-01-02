@@ -203,13 +203,25 @@ target path. The saved volume configuration supplies that path on restart and
 disk import. Both ordinary and privileged Boxes use the standard mount
 lifecycle. A privileged process can change its own mount view after startup.
 
-For disk checkpoint restore and migration, the Runner recognizes the old
-read-only local bind from `/opt/boxlite/agents/.bundles/<64 lowercase hex digits>`
-to `/opt/boxlite/agents`. It validates the destination installation and rewrites
-the host path in the import copy. Other volumes keep their original settings.
-A local restart still needs the directory recorded when the Box was created.
+Disk and full checkpoint restores and migrations recognize the source host's
+Agent paths: the old read-only local bind from
+`/opt/boxlite/agents/.bundles/<64 lowercase hex digits>` to
+`/opt/boxlite/agents`, or the split pair of versioned
+`/opt/boxlite/agents/codex` and `/opt/boxlite/agents/opencode` directories.
+The Runner validates the destination installation. Disk restores use one
+read-only bind of the destination's `/opt/boxlite/agents`. Full restores keep
+both split mounts in their saved positions and update only their host paths
+so the VM can reopen each filesystem export. The split layout requires
+both tools on the destination. Other volumes keep their original
+settings. A local restart still needs the directory recorded when the Box was
+created.
 
-A disk restore or migration can assign a new Box ID. Provision the same
+Before importing a checkpoint, the Runner checks that each local bind source
+exists on this host, including writable directories. A missing source stops
+the import before it creates a candidate Box. Provision the directory and
+retry the same operation.
+
+A restore or migration can assign a new Box ID. Provision the same
 Agent directories on the destination Runner. Authorize the caller against
 the destination Box, then look up the saved thread there by its original
 agent ID. Disk copies include conversation history and other home directory
@@ -431,14 +443,22 @@ the in-process TTL caches under `pkg/cache/`.
 3. **Background goroutines** are spawned (each one inherits the root
    context, so SIGTERM unwinds them cleanly):
    - `BoxSyncService.StartSyncProcess` — every 10 s, list local
-     boxes, ask the API for boxes still marked STARTED upstream,
-     and push any state mismatch to the API. One-way: **local state is
-     authoritative**, the API is the replica being corrected. One
-     exception: a box the API already shows STARTED is never told
-     `creating` — a configured-but-never-booted local record folds
-     into Creating, and reporting it stale would walk the box
-     backwards and raise a false pending that blocks destroy. Real
-     runtime exits (stopped, error) still push through.
+     boxes, ask the API for boxes marked `started` (`skipReconcilingBoxes=true`)
+     as well as `creating,starting,error` (`skipReconcilingBoxes=false`),
+     and push eligible state mismatches to the API. One-way: **local state is
+     authoritative**, the API is the replica being corrected, with explicit
+     `canReport` guards:
+     - A box the API already shows `STARTED` is never told `creating` — a
+       configured-but-never-booted local record folds into Creating, and
+       reporting it stale would walk the box backwards and raise a false
+       pending that blocks destroy. Real runtime exits (`stopped`, `error`)
+       still push through.
+     - A box the API shows as `ERROR` is reconciled only when the local runtime
+       proves `started` (with a recorded `StartedAt`) or `stopped`; `stopping`,
+       `creating` (`Configured`), `error` (`Failed`), and `unknown` stay silent.
+       If an older API rejects `PUT /box/:id/state` for an `ERROR` box with
+       HTTP `400` during a mixed-version rollout or rollback, the runner logs a
+       warning instead of an error and continues syncing remaining boxes.
    - `metrics.Collector.Start` — periodic CPU and allocation sampling
      for the `/info` and `/metrics` endpoints (see _Metrics_).
    - `healthcheck.Service.Start` and `poller.Service.Start` — only if
@@ -547,7 +567,9 @@ process inside a VM. The endpoints below split create / status / kill
 
 See [Cloud request failures](../../docs/reference/errors.md#cloud-request-failures) for
 shared codes and recovery steps. Before a WebSocket upgrade, attach refusals include
-`X-BoxLite-Error-Code`. The following distinctions matter when tracing a Runner response.
+`X-BoxLite-Error-Code`. The shared Go HTTP error middleware (`apps/libs/common-go/pkg/errors`)
+logs `4xx` responses at `WARN` and `5xx` responses at `ERROR`, including `code` and `box_id`
+fields. The following distinctions matter when tracing a Runner response.
 
 | Situation | Runner behavior |
 | --- | --- |

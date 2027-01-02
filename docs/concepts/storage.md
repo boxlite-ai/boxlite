@@ -66,6 +66,60 @@ without calling `fsync`, so box startup does not wait for a disk flush. The OS
 page cache retains completed writes across an application crash, but a host crash
 or power loss before writeback can lose the new header.
 
+## Application snapshot COW chains
+
+Boxes fast-restored from an application snapshot template (see
+[Native VMM engine](../guides/native-vmm.md#application-level-snapshot-fast-create))
+use a three-layer copy-on-write chain for the container root disk (`vda`):
+
+```text
+boxes/{box-id}/disks/disk.qcow2                     # Per-box writable COW layer
+  └─▶ app-snapshots/roots/{key}-{gen_uuid}/root.qcow2 # Immutable generation layer (mode 0400, 0700 dir)
+        └─▶ images/disk-images/{base}.ext4          # Shared immutable image ext4 base
+```
+
+- The immutable intermediate layer `app-snapshots/roots/{key}-{gen_uuid}/root.qcow2`
+  is captured and published only by lazy template pre-warming on the runtime's
+  first `create()` / `get_or_create()` call, configured via
+  `BOXLITE_APP_SNAPSHOTS` (see
+  [Configuration](../reference/configuration.md#boxlite_app_snapshots)). After a
+  temporary builder box completes cold
+  boot and any configured `warmup_cmd` succeeds, BoxLite resets the guest
+  session (20 ms drain) and runs `pause -> save -> copy disk.qcow2 -> resume`
+  (copying the builder's `disk.qcow2` to a staging file in the builder's temp
+  directory while paused), publishing `root.qcow2`, `state`, and `memory` into
+  an exclusive `roots/{key}-{gen_uuid}/` directory only after a successful
+  resume and then stopping and removing the temporary builder box (torn down on
+  both success and failure paths). The published layer therefore captures both
+  container startup and `warmup_cmd` writes.
+- Each restored box writes only to its own `disks/disk.qcow2`; the immutable
+  generation directory referenced by `meta.json`'s `generation_dir` contains
+  `root.qcow2`, `state`, and `memory` (all mode `0400` inside a `0700`
+  directory under `roots/`). Giving each generation its own `0700` directory
+  ensures jailed `bwrap --ro-bind` of the backing file's parent directory
+  exposes only that single generation, never other templates or generations.
+  Private template directories (`mode & 0o077 == 0`, created as `0700`) and
+  files (`0400`) must be non-symlink entries and, on Unix, owned by the current
+  effective UID (`uid == geteuid()`); this check never applies to shared parent
+  directories such as `/tmp`.
+- Replacing a corrupted `app-snapshots/{key}/` directory only atomically
+  switches `{key}/meta.json` to a new generation, and changing `warmup_cmd`
+  produces a new key directory. Neither operation modifies or deletes older
+  generation directories (`roots/{key}-{gen_uuid}/`), so concurrent restores
+  cannot tear across generations and existing stopped boxes keep their recorded
+  backing file intact and continue to restart safely.
+- Diskless native application-snapshot boxes boot from the built-in initramfs
+  embedded in `boxlite-shim` with no `/dev/vdb` guest rootfs disk; when a
+  template metadata record carries optional `guest_rootfs_path` /
+  `guest_rootfs_bytes`, restore validation verifies that file exists with the
+  recorded byte length.
+- Because stopped restored boxes keep their
+  `app-snapshots/roots/{key}-{gen_uuid}/root.qcow2` file as their backing
+  layer, remove those boxes before deleting the template root or its `roots/`
+  directory. See
+  [File formats](../reference/file-formats.md#application-snapshot-templates)
+  for the template layout.
+
 ## Online disk snapshots
 
 A local libkrun box can take a snapshot of its managed ext4 container disk while it runs.
@@ -268,6 +322,17 @@ including `null`, is a format error.
 - **Importers with extended outbound support** accept tagged disk version 8 and untagged versions 1–7. Disk-only imports reject full archives and bare version 8 during preflight. REST upload endpoints buffer the upload in a temporary file before calling the importer.
 
 ## File copy conflicts
+
+For a single-file upload, the guest replaces the destination only after the
+archive and input stream finish successfully. An extra entry, truncated file,
+or reported stream failure leaves the original file intact. The new file needs
+space alongside the old one until replacement. Both host and guest must support
+upload cancellation to propagate a source failure after the archive end marker.
+
+Directory uploads publish each completed file separately. A later failure can
+leave earlier files in place. Download a regular file or directory instead of a
+FIFO, device or socket. A failed download can leave an incomplete archive at
+the receiver. Discard it if the transfer reports an error.
 
 With `CopyOptions::no_overwrite()`, local copies add new files into existing
 directories and reject existing files, symlinks, and incompatible entry types.

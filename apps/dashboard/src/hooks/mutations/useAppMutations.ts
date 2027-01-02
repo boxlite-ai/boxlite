@@ -14,7 +14,13 @@ import type {
   CreatedApp,
   QueryResult,
 } from '@/lib/apps/types'
-import { useMutation, useQueryClient } from '@tanstack/react-query'
+import {
+  type MutationFilters,
+  type MutationKey,
+  useIsMutating,
+  useMutation,
+  useQueryClient,
+} from '@tanstack/react-query'
 import { queryKeys } from '../queries/queryKeys'
 import { useAppEnv } from '../queries/useAppsQuery'
 
@@ -27,17 +33,18 @@ type AppAction =
   | { kind: 'createEnvironment'; appId: string; name: string; from: string | null; withData: boolean }
   | { kind: 'deleteEnvironment'; appId: string; name: string }
   | { kind: 'copyVariables'; appId: string; from: string }
-  | { kind: 'action'; appId: string; action: AppActionInput }
+  | { kind: 'action'; appId: string; action: AppActionInput; key: string }
 
 // Everything below Overview is scoped to the environment in ?env=; the app
 // itself (create, delete, its environments, its key) is not. Every change goes
 // to the control plane; the ones that change configuration start a deployment.
-export function useAppMutation() {
+export function useAppMutation(mutationKey?: MutationKey) {
   const { client: appsClient, organizationId, canWrite, canDelete } = useAppsScope()
   const queryClient = useQueryClient()
   const env = useAppEnv()
 
   return useMutation({
+    mutationKey,
     onMutate: (action) => {
       const allowed = action.kind === 'delete' ? canDelete : canWrite
       if (!allowed) throw new Error('You do not have permission to change this App')
@@ -110,10 +117,25 @@ export function useCreateApp() {
 
 type DatabaseQueryResult = Omit<QueryResult, 'rows'> & { rows: (QueryResult['rows'][number][number] | object)[][] }
 
+// A tab can unmount while the request continues. Use the mutation cache for
+// rendering and check it synchronously again at submission, after any dialog.
+export function useDatabaseActivity(appId: string, operation: 'sql' | 'restore') {
+  const { organizationId } = useAppsScope()
+  const env = useAppEnv()
+  const client = useQueryClient()
+  const filters: MutationFilters = {
+    mutationKey: queryKeys.apps.databaseWrite(organizationId, env, operation),
+    predicate: ({ state: { variables } }) =>
+      typeof variables === 'object' && variables !== null && 'appId' in variables && variables.appId === appId,
+  }
+  return { pending: useIsMutating(filters) > 0, inFlight: () => client.isMutating(filters) > 0 }
+}
+
 export function useAppSql() {
   const { client: appsClient, organizationId, canWrite } = useAppsScope()
   const env = useAppEnv()
   return useMutation({
+    mutationKey: queryKeys.apps.databaseWrite(organizationId, env, 'sql'),
     onMutate: ({ write }) => {
       if (write && !canWrite) throw new Error('You need App write permission to change data')
       return { organizationId, env }
@@ -148,6 +170,7 @@ export function useRestoreDatabase() {
   const queryClient = useQueryClient()
   const env = useAppEnv()
   return useMutation({
+    mutationKey: queryKeys.apps.databaseWrite(organizationId, env, 'restore'),
     onMutate: () => {
       if (!canWrite) throw new Error('You do not have permission to change this App')
       return { organizationId, env }

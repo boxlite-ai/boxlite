@@ -16,7 +16,7 @@ export default function LoadingFallback() {
   const { pathname, search } = window.location
   if (pathname !== RoutePath.DASHBOARD && !pathname.startsWith(RoutePath.DASHBOARD + '/')) {
     return (
-      <div className="grid min-h-svh place-items-center px-4">
+      <div className="grid min-h-dvh place-items-center px-4">
         <LoadingStatus title="Loading your session…" offerHelp />
       </div>
     )
@@ -24,7 +24,7 @@ export default function LoadingFallback() {
 
   const boxes = pathname.replace(/\/$/, '') === RoutePath.BOXES && new URLSearchParams(search).get('onboarding') !== '1'
   return (
-    <div className="workspace min-h-svh" data-sidebar={readSidebarExpanded() ? 'open' : 'closed'}>
+    <div className="workspace" data-sidebar={readSidebarExpanded() ? 'open' : 'closed'}>
       <div className="workspace-navigation" aria-hidden="true">
         <div className="workspace-identity max-lg:ml-10">
           <div className="console-identity">

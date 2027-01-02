@@ -399,3 +399,46 @@ impl BoxMetrics {
         self.stage_container_init_ms
     }
 }
+
+/// Internal per-box network shaper throttle metrics (Runner-only).
+///
+/// Not exposed on customer-facing SDK `BoxMetrics` types.
+///
+/// Direction semantics follow the box's perspective (`tx_*` = guest → host,
+/// `rx_*` = host → guest), opposite of gvproxy's host-centric
+/// `network_bytes_sent` (host → guest; Box RX) and `network_bytes_received`
+/// (guest → host; Box TX).
+///
+/// `*_throttled_ms` values are cumulative estimated deficit wait times
+/// converted from nanoseconds via `/ 1_000_000`. Fields stay `None` (JSON
+/// `null`) when the shim did not emit `"Shaper"`, networking is disabled, or
+/// `/stats` is unavailable, strictly distinguishing `0` (supported, unthrottled)
+/// from `null` (unavailable).
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
+pub struct NetworkThrottleMetrics {
+    pub network_tx_throttled_events: Option<u64>,
+    pub network_tx_throttled_ms: Option<u64>,
+    pub network_rx_throttled_events: Option<u64>,
+    pub network_rx_throttled_ms: Option<u64>,
+    pub network_rx_dropped_frames: Option<u64>,
+    pub network_rx_dropped_bytes: Option<u64>,
+    pub network_rx_delivered_bytes: Option<u64>,
+}
+
+impl NetworkThrottleMetrics {
+    pub(crate) fn from_backend_stats(stats: &crate::net::NetworkBackendStats) -> Self {
+        let Some(throttle) = stats.throttle() else {
+            return Self::default();
+        };
+        Self {
+            network_tx_throttled_events: Some(throttle.tx_throttled_events),
+            network_tx_throttled_ms: Some(throttle.tx_throttled_ms),
+            network_rx_throttled_events: Some(throttle.rx_throttled_events),
+            network_rx_throttled_ms: Some(throttle.rx_throttled_ms),
+            network_rx_dropped_frames: Some(throttle.rx_dropped_frames),
+            network_rx_dropped_bytes: Some(throttle.rx_dropped_bytes),
+            network_rx_delivered_bytes: Some(throttle.rx_delivered_bytes),
+        }
+    }
+}

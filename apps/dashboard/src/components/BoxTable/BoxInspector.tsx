@@ -85,8 +85,8 @@ export function BoxInspector({
   useLayoutEffect(() => {
     if (scroll.current) scroll.current.scrollTop = 0
   }, [box.id])
-  return (
-    <aside ref={scroll} className={terminalOpen ? 'box-inspector' : 'box-selection'} aria-label="Box details">
+  const selection = (
+    <div className="box-selection">
       <div className="box-panel-bar">
         <button
           type="button"
@@ -123,7 +123,7 @@ export function BoxInspector({
         </button>
       </div>
       <div className="box-panel-body">
-        <div className="flex flex-wrap items-center gap-x-3.5 gap-y-2">
+        <div className="box-panel-summary flex flex-wrap items-center gap-x-3.5 gap-y-2">
           <h2 tabIndex={-1} className="flex min-w-0 items-center gap-2 font-mono text-section font-semibold">
             <BoxResourceIcon box={box} className="size-6 shrink-0" />
             <a {...detailsLink} title="Open full Box details" className="min-w-0 hover:underline">
@@ -185,12 +185,19 @@ export function BoxInspector({
             </button>
           )}
         </div>
-        {terminalOpen && (
-          <Suspense fallback={<p role="status">Connecting to terminal…</p>}>
-            <Terminal key={box.id} boxId={box.id} boxName={name} className="box-inline-terminal" />
-          </Suspense>
-        )}
       </div>
+    </div>
+  )
+  return (
+    <aside ref={scroll} className="box-inspector" aria-label="Box details">
+      {selection}
+      {terminalOpen && (
+        <div className="box-inline-terminal">
+          <Suspense fallback={<p role="status">Connecting to terminal…</p>}>
+            <Terminal key={box.id} boxId={box.id} boxName={name} className="h-full" />
+          </Suspense>
+        </div>
+      )}
     </aside>
   )
 }

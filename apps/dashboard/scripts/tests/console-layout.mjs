@@ -1,6 +1,7 @@
 /* Copyright 2026 BoxLite AI · SPDX-License-Identifier: AGPL-3.0 */
 import assert from 'node:assert/strict'
 import { checkDetails } from './console-details.mjs'
+import { checkMobileViewport } from './mobile-viewport.mjs'
 
 // A document can fit while a row's commands are still an entire screen away.
 const lists = [
@@ -20,6 +21,7 @@ const lists = [
 ]
 
 export async function checkConsoleLayout(browser, fleetUrl) {
+  await checkMobileViewport(browser, fleetUrl)
   const page = await browser.newPage({ viewport: { width: 320, height: 740 }, reducedMotion: 'reduce' })
   page.setDefaultTimeout(12000)
   const failures = []
@@ -84,6 +86,18 @@ export async function checkConsoleLayout(browser, fleetUrl) {
         await page.getByRole('button', { name: 'Cancel', exact: true }).click()
       }
       if (route === 'boxes/mock-box-running/audit') {
+        const details = row.getByRole('button', { name: /View details/ })
+        await details.press('Enter')
+        await page.getByRole('dialog').waitFor()
+        await page.keyboard.press('Escape')
+        await page.getByRole('dialog').waitFor({ state: 'hidden' })
+        await page.waitForFunction((button) => document.activeElement === button, await details.elementHandle())
+        await page.getByRole('button', { name: 'Select date range' }).click()
+        const apply = page.getByRole('button', { name: 'Apply time range' })
+        await apply.scrollIntoViewIfNeeded()
+        const bounds = await apply.boundingBox()
+        assert.ok(bounds && bounds.x >= 0 && bounds.x + bounds.width <= 320, 'Audit date picker clips Apply')
+        await page.keyboard.press('Escape')
         const active = page.getByRole('navigation', { name: 'Box pages' }).locator('a[aria-current="page"]')
         const visible = await active.evaluate((link) => {
           const nav = link.closest('nav')

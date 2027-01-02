@@ -1,6 +1,6 @@
 # Sidebar billing summary
 
-Choose **Management → Billing** in the primary navigation. The desktop sidebar opens by default from 1024px wide at any height.
+Choose **Organization → Billing** in the primary navigation. The desktop sidebar opens by default from 1024px wide at any height.
 In narrower windows or when the sidebar is closed, choose **Show sidebar** first.
 
 Owners with billing enabled see the remaining amount next to **Billing**.

@@ -126,7 +126,7 @@ pub(crate) trait BoxBackend: Send + Sync + Any {
 
     async fn exec(&self, command: BoxCommand) -> BoxliteResult<Execution>;
 
-    async fn exec_sync(
+    async fn run_sync(
         &self,
         command: BoxCommand,
         max_output_bytes: Option<usize>,
@@ -184,6 +184,16 @@ pub(crate) trait BoxBackend: Send + Sync + Any {
     }
 
     async fn metrics(&self) -> BoxliteResult<BoxMetrics>;
+
+    /// Internal Runner-only network shaper throttle counters.
+    #[doc(hidden)]
+    async fn runner_network_throttle_metrics(
+        &self,
+    ) -> BoxliteResult<crate::metrics::NetworkThrottleMetrics> {
+        Err(BoxliteError::Unsupported(
+            "runner network throttle metrics require a local runtime".into(),
+        ))
+    }
 
     async fn stop(&self) -> BoxliteResult<()>;
 

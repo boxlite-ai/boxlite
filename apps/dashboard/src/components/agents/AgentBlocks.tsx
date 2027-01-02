@@ -5,7 +5,7 @@ import { PatchDiff } from '@pierre/diffs/react'
 import { createCodePlugin } from '@streamdown/code'
 import { Streamdown } from 'streamdown'
 import { Button } from '@/components/ui/button'
-import { Check, ChevronRight, Circle, Loader2, ShieldCheck, X } from '@/components/ui/icon'
+import { Check, ChevronRight, Circle, Code2, Loader2, ShieldCheck, Terminal, X } from '@/components/ui/icon'
 import { useTheme } from '@/contexts/ThemeContext'
 import { cn } from '@/lib/utils'
 import type { Block, QuestionField, RunState } from './messages'
@@ -26,6 +26,18 @@ const safeUrl = (url: string) => (/^(https?|mailto):/i.test(url) ? url : '')
 const PLUGINS = { code }
 const CONTROLS = { table: false, code: { copy: true, download: false } }
 const COMPONENTS = {
+  table: ({ children }: { children?: ReactNode }) => (
+    <div data-streamdown="table-wrapper">
+      <div
+        role="region"
+        aria-label="Table"
+        tabIndex={0}
+        className="max-h-80 overflow-auto focus-visible:-outline-offset-4"
+      >
+        <table className="w-full">{children}</table>
+      </div>
+    </div>
+  ),
   // An image address could carry conversation text to another site, so show its description instead.
   img: ({ alt }: { alt?: string }) => alt ?? null,
   // Agents also link files in the Box, which have no address here.
@@ -68,7 +80,7 @@ const Fold = () => (
 function Reasoning({ text }: { text: string }) {
   return (
     <details className="group text-body text-muted-foreground">
-      <summary className="flex w-fit cursor-pointer gap-1 rounded-control focus-visible:outline-ring">
+      <summary className="flex min-h-6 w-fit cursor-pointer items-center gap-1 rounded-control font-medium hover:text-foreground focus-visible:outline-ring">
         Reasoning
         <Fold />
       </summary>
@@ -78,14 +90,14 @@ function Reasoning({ text }: { text: string }) {
 }
 
 const STEP = {
-  completed: { Icon: Check, name: 'Done', className: 'text-muted-foreground' },
-  in_progress: { Icon: Loader2, name: 'Working', className: '' },
+  completed: { Icon: Check, name: 'Done', className: 'text-muted-foreground [&>svg]:text-success-foreground' },
+  in_progress: { Icon: Loader2, name: 'Working', className: 'font-semibold [&>svg]:text-primary' },
   pending: { Icon: Circle, name: 'To do', className: 'text-muted-foreground' },
   cancelled: { Icon: X, name: 'Cancelled', className: 'text-muted-foreground line-through' },
 }
 function Plan({ steps }: { steps: Extract<Block, { type: 'plan' }>['steps'] }) {
   return (
-    <ul aria-label="Plan" className="grid gap-1.5 rounded-control border border-border p-3 text-body">
+    <ul aria-label="Plan" className="grid grid-cols-1 gap-2 rounded-surface bg-muted p-4 text-body">
       {steps.map((step, i) => {
         const { Icon, name, className } = STEP[step.status]
         return (
@@ -116,8 +128,11 @@ function Patch({ kind, path, oldPath, patch }: Extract<Block, { type: 'patch' }>
       open={added + removed <= OPEN_LINES}
       className="group min-w-0 overflow-hidden rounded-control border border-border text-meta"
     >
-      <summary className="flex cursor-pointer gap-3 px-3 py-2 font-mono focus-visible:-outline-offset-4">
-        <span className="min-w-0 flex-1 truncate">{oldPath ? `${oldPath} → ${path}` : path}</span>
+      <summary className="flex cursor-pointer items-center gap-2 bg-card px-3 py-2.5 font-mono hover:bg-control-hover focus-visible:-outline-offset-4">
+        <Code2 aria-hidden className="size-4 shrink-0 text-muted-foreground" />
+        <span className="min-w-0 flex-1 truncate group-open:whitespace-normal">
+          {oldPath ? `${oldPath} → ${path}` : path}
+        </span>
         {added > 0 && <span className="shrink-0 text-success-foreground">+{added}</span>}
         {removed > 0 && <span className="shrink-0 text-destructive-foreground">−{removed}</span>}
         <Fold />
@@ -147,23 +162,34 @@ const RUN_STATE: Record<Exclude<RunState, 'done'>, { label: string; tone: string
 }
 
 function Run({ title, detail, state }: Omit<Extract<Block, { type: 'run' }>, 'type'>) {
+  const frame = 'min-w-0 rounded-control border border-border bg-card text-meta'
+  const row = 'flex items-center gap-2 px-3 py-2.5'
   const heading = (
     <>
-      <span className="min-w-0 flex-1 truncate font-mono">{title}</span>
+      <Terminal aria-hidden className="size-4 shrink-0 text-primary" />
+      <span
+        className={cn(
+          'min-w-0 flex-1 font-mono [overflow-wrap:anywhere]',
+          detail ? 'truncate group-open:whitespace-pre-wrap' : 'whitespace-pre-wrap',
+        )}
+        title={title}
+      >
+        {title}
+      </span>
       {state !== 'done' && <span className={cn('shrink-0', RUN_STATE[state].tone)}>{RUN_STATE[state].label}</span>}
     </>
   )
-  if (!detail) return <p className="flex gap-3 rounded-control border border-border px-3 py-2 text-meta">{heading}</p>
+  if (!detail) return <p className={cn(frame, row)}>{heading}</p>
   return (
-    <details open={state === 'failed'} className="group min-w-0 rounded-control border border-border text-meta">
-      <summary className="flex cursor-pointer gap-3 px-3 py-2 focus-visible:-outline-offset-4">
+    <details open={state === 'failed'} className={cn(frame, 'group overflow-hidden')}>
+      <summary className={cn(row, 'cursor-pointer hover:bg-control-hover focus-visible:-outline-offset-4')}>
         {heading}
         <Fold />
       </summary>
       <pre
         tabIndex={0}
         aria-label={'Output of ' + title}
-        className="max-h-60 overflow-auto whitespace-pre-wrap break-words border-t border-border p-3 font-mono text-muted-foreground focus-visible:outline-ring"
+        className="max-h-60 overflow-auto whitespace-pre-wrap border-t border-border bg-background p-3 font-mono text-foreground [overflow-wrap:anywhere] focus-visible:-outline-offset-4"
       >
         {detail}
       </pre>
@@ -175,9 +201,9 @@ function Ask({ label, title, children }: { label: string; title: ReactNode; chil
   return (
     <section
       aria-label={label}
-      className="min-w-0 rounded-control border border-warning-separator bg-warning-background p-4"
+      className="min-w-0 rounded-surface border border-warning-separator bg-warning-background p-3 [overflow-wrap:anywhere] sm:p-4"
     >
-      <h3 className="mb-3 flex items-center gap-2 text-body font-semibold text-warning-foreground">{title}</h3>
+      <h2 className="mb-3 flex items-center gap-2 text-body font-semibold text-warning-foreground">{title}</h2>
       {children}
     </section>
   )
@@ -198,7 +224,7 @@ function Approval({ request, tool, detail }: Extract<Block, { type: 'approval' }
       <pre className="mb-3 whitespace-pre-wrap break-words rounded-control bg-background p-3 font-mono text-meta">
         {detail}
       </pre>
-      <div className="flex gap-2">
+      <div className="flex flex-wrap gap-2">
         <Button size="sm" disabled={busy} onClick={() => reply(true)}>
           Allow once
         </Button>
@@ -209,7 +235,8 @@ function Approval({ request, tool, detail }: Extract<Block, { type: 'approval' }
     </Ask>
   )
 }
-const answerBox = 'min-w-0 rounded-control border border-border bg-background px-3 py-1.5 text-body'
+const answerBox =
+  'min-w-0 rounded-control border border-border bg-background px-3 py-1.5 text-body placeholder:text-muted-foreground'
 
 function Question({ request, text, fields }: Extract<Block, { type: 'question' }>) {
   const { respond } = useContext(Responding)
@@ -307,13 +334,13 @@ function QuestionForm({
         }}
       >
         {fields.map((field) => (
-          <fieldset key={field.key} className="grid gap-2 text-body">
+          <fieldset key={field.key} className="grid min-w-0 grid-cols-1 gap-2 text-body">
             <legend className="mb-2 font-semibold">{field.text}</legend>
             {field.options.map((option) => {
               const chosen = picked[field.key] ?? []
               const on = chosen.includes(option.value)
               return (
-                <label key={option.value} className="flex cursor-pointer items-start gap-2">
+                <label key={option.value} className="flex min-h-6 cursor-pointer items-start gap-2">
                   <input
                     type={field.several ? 'checkbox' : 'radio'}
                     name={`${field.key}-choice`}
@@ -396,12 +423,12 @@ const parts = { Text: Markdown, Reasoning, tools: { Fallback: BlockPart } }
 const PlainText = ({ text }: { text: string }) => text
 export const messageComponents = {
   UserMessage: () => (
-    <MessagePrimitive.Root className="ml-auto max-w-[85%] whitespace-pre-wrap break-words rounded-surface bg-muted px-4 py-2.5 text-body">
+    <MessagePrimitive.Root className="ml-auto max-w-[85%] whitespace-pre-wrap rounded-surface rounded-br-inset bg-selection px-4 py-3 text-body leading-relaxed text-selection-foreground [overflow-wrap:anywhere]">
       <MessagePrimitive.Parts components={{ Text: PlainText }} />
     </MessagePrimitive.Root>
   ),
   AssistantMessage: () => (
-    <MessagePrimitive.Root className="grid min-w-0 grid-cols-1 gap-3 empty:hidden">
+    <MessagePrimitive.Root className="grid min-w-0 grid-cols-1 gap-3 [overflow-wrap:anywhere] empty:hidden">
       <MessagePrimitive.Parts components={parts} />
     </MessagePrimitive.Root>
   ),

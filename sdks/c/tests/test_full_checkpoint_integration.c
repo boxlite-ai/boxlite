@@ -2,9 +2,9 @@
  * BoxLite C SDK - full memory checkpoint export and cross-box restore on KVM.
  *
  * Uses the pure C11 Native API (post-and-drain callbacks +
- * boxlite_box_exec_sync) against a real Native VMM box with VMM_KERNEL and
- * custom-kernel enabled. Prints SKIP and exits 0 when run outside Linux x86_64,
- * without read-write /dev/kvm, or without a valid VMM_KERNEL file.
+ * boxlite_execution_on_result) against a real Native VMM box with VMM_KERNEL
+ * and custom-kernel enabled. Prints SKIP and exits 0 when run outside Linux
+ * x86_64, without read-write /dev/kvm, or without a valid VMM_KERNEL file.
  */
 
 #if !defined(_XOPEN_SOURCE) || _XOPEN_SOURCE < 700
@@ -353,6 +353,7 @@ static int run_shell(TestCtx *ctx, CBoxHandle *box, const char *label,
   cmd.args = args;
   cmd.argc = 2;
   cmd.timeout_secs = 60.0;
+  const CExecOptions options = {.sync = 1};
 
   SyncSeen *seen = alloc_callback_state(ctx, sizeof(*seen));
   if (seen == NULL) {
@@ -360,19 +361,24 @@ static int run_shell(TestCtx *ctx, CBoxHandle *box, const char *label,
     return 0;
   }
   CBoxliteError err = {0};
-  if (boxlite_box_exec_sync(box, &cmd, 0, on_sync_exec, seen, &err) != Ok) {
-    log_err("%s: queue exec_sync failed: %s\n", label,
+  CExecutionHandle *execution = NULL;
+  if (boxlite_box_exec_with_options(box, &cmd, &options, &execution, &err) !=
+          Ok ||
+      boxlite_execution_on_result(execution, on_sync_exec, seen, &err) != Ok) {
+    log_err("%s: queue sync exec failed: %s\n", label,
             err.message ? err.message : "(no message)");
     boxlite_error_free(&err);
+    boxlite_execution_free(execution);
     return 0;
   }
+  boxlite_execution_free(execution);
   boxlite_error_free(&err);
 
   if (!drain_until_done(ctx->runtime, &seen->done, label)) {
     return 0;
   }
   if (seen->code != Ok || !seen->has_result) {
-    log_err("%s: exec_sync error (%d): %s\n", label, (int)seen->code,
+    log_err("%s: sync exec error (%d): %s\n", label, (int)seen->code,
             seen->message);
     return 0;
   }

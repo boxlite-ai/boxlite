@@ -71,7 +71,7 @@ const Apps: React.FC = () => {
   }, [apps, filter])
 
   const isEmpty = appsQuery.data?.length === 0
-  const retry = { onRetry: () => void refetch(), retrying: isFetching }
+  const retry = { onRetry: () => void refetch(), retrying: isFetching, waiting: appsQuery.waiting }
 
   const live = apps.filter((app) => app.status === 'live' || app.status === 'degraded').length
   const sleeping = apps.filter((app) => app.status === 'sleeping').length
@@ -118,7 +118,7 @@ const Apps: React.FC = () => {
       )}
 
       {appsQuery.isRefetchError && <ResourceErrorNotice title="Could not refresh apps." {...retry} />}
-      {appsQuery.isLoadingError ? (
+      {appsQuery.isLoadingError || (appsQuery.waiting && !appsQuery.data) ? (
         <ResourceErrorState title="Could not load apps" {...retry} />
       ) : appsQuery.isPending ? (
         <ResourceLoadingState title="Loading apps…" />

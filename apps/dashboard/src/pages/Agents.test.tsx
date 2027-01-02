@@ -2,7 +2,7 @@
 // Copyright 2026 BoxLite AI · SPDX-License-Identifier: AGPL-3.0
 import { act, Fragment, StrictMode } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { onlineManager, QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import axios from 'axios'
 import { delay, http, HttpResponse } from 'msw'
 import { setupServer } from 'msw/node'
@@ -156,6 +156,18 @@ it('groups agents by what they need', async () => {
   expect(groups).toEqual(['Needs input1', 'Idle1'])
 })
 
+it('opens Agent accounts from the page even when there is no account picker', async () => {
+  server.use(http.get(url('/agent-accounts'), () => HttpResponse.json({ items: [] }), { once: true }))
+  await open(RoutePath.AGENTS)
+  await sees('Approval needed')
+  expect(button('Account: ChatGPT')).toBeUndefined()
+  expect(button('Start')).toHaveProperty('disabled', true)
+  await click('Agent accounts')
+  expect(where()).toBe(RoutePath.AGENT_ACCOUNTS)
+  await click('Back to agents')
+  expect(where()).toBe(RoutePath.AGENTS)
+})
+
 it('starts an agent with the chosen account and opens it', async () => {
   await open(RoutePath.AGENTS)
   await until(() => expect(button('Account: ChatGPT')).toBeTruthy())
@@ -288,6 +300,16 @@ async function pick(picker: string, option: string) {
   await act(async () => find()?.click())
 }
 
+it('keeps a keyboard target when the account menu opens by pointer', async () => {
+  await open(RoutePath.AGENTS)
+  await until(() => expect(button('Account: ChatGPT')).toBeTruthy())
+  const down = new MouseEvent('pointerdown', { bubbles: true, cancelable: true, button: 0 })
+  await act(async () => button('Account: ChatGPT')?.dispatchEvent(down))
+  const menu = document.querySelector<HTMLElement>('[role="menu"]')
+  expect(menu).toBeTruthy()
+  expect(menu?.tabIndex).toBe(0)
+})
+
 it('takes a message while an approval waits', async () => {
   await open(OPENCODE)
   await until(() => expect(button('Allow once')).toBeTruthy())
@@ -297,6 +319,22 @@ it('takes a message while an approval waits', async () => {
     expect(document.querySelector('[aria-label="Queued messages"]')?.textContent).toContain('Use the staging table'),
   )
   expect(button('Allow once')).toBeTruthy()
+})
+
+it.each([
+  ['Edit message', 'Then add docs\n\nAnd tests'],
+  ['Remove message', 'And tests'],
+])('retires a newly queued reply after %s', async (control, draft) => {
+  await open(OPENCODE)
+  await sees('Allow this command?')
+  await type('Message', 'Then add docs')
+  await click('Queue')
+  await until(() => expect(button(control)).toHaveProperty('disabled', false))
+  await type('Message', 'And tests')
+  await click(control)
+  await until(() => expect(client.isMutating()).toBe(0))
+  await until(() => expect(field('Message')).toBe(draft))
+  expect(document.querySelector('[aria-label="Queued messages"]')?.textContent).toBeUndefined()
 })
 
 it('starts Codex with its own name for the chosen model', async () => {
@@ -317,6 +355,230 @@ it('starts Codex with its own name for the chosen model', async () => {
   await until(() => expect(document.querySelector('[role="alert"]')).toBeTruthy())
   await pick('Agent: Codex', 'OpenCode')
   await until(() => expect(document.querySelector('[role="alert"]')).toBeNull())
+})
+
+it.each(['none', 'expired'])(
+  'offers dashboard sign-in before Codex CLI with an empty task (%s)',
+  async (status) => {
+    const sent = interceptStarts()
+    const chatgpt = { provider: 'chatgpt', status, models: { codex: ['gpt-6.2'] } }
+    const items = [{ provider: 'codex-cli', status: 'in_box', models: {} }, chatgpt]
+    server.use(
+      http.get(url('/agent-accounts'), () => HttpResponse.json({ items })),
+      http.post(url('/agent-accounts/chatgpt/connect'), () => {
+        chatgpt.status = 'connected'
+        chatgpt.models = { codex: ['gpt-6.2-mini'] }
+        return HttpResponse.json({ url: 'https://provider.test/approve' })
+      }),
+    )
+    await open(RoutePath.AGENTS)
+    await pick('Agent: OpenCode', 'Codex')
+    expect(button('Account: ChatGPT')).toBeTruthy()
+    expect(document.querySelector('[aria-label^="Model:"]')).toBeNull()
+    await click(status === 'none' ? 'Connect ChatGPT' : 'Sign in to ChatGPT')
+    await sees('Connected.')
+    await act(() => delay(1200))
+    await until(() => expect(document.querySelector('[role="dialog"]')).toBeNull())
+    expect(button('Model: gpt-6.2-mini')).toBeTruthy()
+    expect(button('Start')).toHaveProperty('disabled', true)
+    expect(inputFor('Open in terminal').checked).toBe(false)
+    expect(sent).toEqual([])
+  },
+  10_000,
+)
+
+it('opens Codex CLI without a task or credentials when dashboard sign-in is unavailable', async () => {
+  const sent = interceptStarts()
+  const items = [
+    { provider: 'chatgpt', status: 'unavailable', models: {} },
+    { provider: 'openai', status: 'none', models: {} },
+    { provider: 'codex-cli', status: 'in_box', models: {} },
+  ]
+  server.use(http.get(url('/agent-accounts'), () => HttpResponse.json({ items })))
+  await open(RoutePath.AGENTS)
+  await until(() => expect(button('Account: Connect OpenAI key')).toBeTruthy())
+  await pick('Agent: OpenCode', 'Codex')
+  await sees('Sign in with Device Code')
+  expect(button('Account: ChatGPT in terminal')).toBeTruthy()
+  expect(page()).toContain('clears your sign-in and chat history')
+  expect(document.querySelector('[aria-label^="Model:"]')).toBeNull()
+  await click('Open')
+  await until(() => expect(sent).toEqual([['/v1/org-1/agent-starts/terminal', { agent: 'codex' }, true]]))
+})
+
+const standaloneCodex = 'ChatGPT in Codex CLI (separate sign-in)'
+const toggleTerminal = () => act(async () => inputFor('Open in terminal').click())
+
+it('opens a Codex terminal with the selected ChatGPT model and no task', async () => {
+  const sent = interceptStarts()
+  await open(RoutePath.AGENTS)
+  await pick('Agent: OpenCode', 'Codex')
+  await pick('Model: gpt-6.2-codex', 'gpt-6.2-mini')
+  await toggleTerminal()
+  expect(page()).toContain('Model usage · Personal · ChatGPT')
+  expect(page()).not.toContain('Sign in with Device Code')
+  await click('Open')
+  await until(() =>
+    expect(sent).toEqual([
+      ['/v1/org-1/agent-starts/terminal', { agent: 'codex', account: 'chatgpt', model: 'gpt-6.2-mini' }, true],
+    ]),
+  )
+})
+
+it('keeps the linked Codex terminal, task, repository and model when editing a failed start', async () => {
+  const sent = interceptStarts()
+  server.use(
+    http.get(url('/agent-starts/:id'), () =>
+      HttpResponse.json({
+        id: 'unused',
+        agent: 'codex',
+        task: 'Explain the build',
+        phase: 'repository',
+        error: 'No such repository',
+      }),
+    ),
+  )
+  await open(RoutePath.AGENTS)
+  await pick('Agent: OpenCode', 'Codex')
+  await toggleTerminal()
+  await pick('Model: gpt-6.2-codex', 'gpt-6.2-mini')
+  await type('Task', 'Explain the build')
+  await click('Repository: No repository')
+  await enterValue('Public GitHub repository', 'octocat/hello')
+  await click('Use')
+  await click('Open')
+  await sees('No such repository')
+  await click('Edit and try again')
+  await until(() => expect(button('Model: gpt-6.2-mini')).toBeTruthy())
+  expect(inputFor('Open in terminal').checked).toBe(true)
+  expect(button('Repository: octocat/hello')).toBeTruthy()
+  expect(field('Task')).toBe('Explain the build')
+  expect(sent).toEqual([
+    [
+      '/v1/org-1/agent-starts/terminal',
+      {
+        agent: 'codex',
+        account: 'chatgpt',
+        model: 'gpt-6.2-mini',
+        task: 'Explain the build',
+        repository: 'octocat/hello',
+      },
+      true,
+    ],
+  ])
+})
+
+it('retries a Codex terminal with the same key but starts chat with a different one', async () => {
+  const keys: (string | null)[] = []
+  server.use(
+    http.post(url('/agent-starts*'), ({ request }) => {
+      keys.push(request.headers.get('Idempotency-Key'))
+      return HttpResponse.error()
+    }),
+  )
+  await open(RoutePath.AGENTS)
+  await pick('Agent: OpenCode', 'Codex')
+  await type('Task', 'Explain the build')
+  await toggleTerminal()
+  for (const count of [1, 2]) {
+    await click('Open')
+    await until(() => expect(keys).toHaveLength(count))
+    await sees('No answer from the server. Press Open again.')
+  }
+  await toggleTerminal()
+  await click('Start')
+  await until(() => expect(keys).toHaveLength(3))
+  expect(keys[0]).toBeTruthy()
+  expect(keys[1]).toBe(keys[0])
+  expect(keys[2]).not.toBe(keys[0])
+})
+
+it('blocks a linked Codex start when the model or terminal disappears', async () => {
+  const items = [
+    { provider: 'chatgpt', status: 'connected', models: { codex: ['gpt-6.2', 'gpt-6.2-mini'] } },
+    { provider: 'codex-cli', status: 'in_box', models: {} },
+  ]
+  server.use(http.get(url('/agent-accounts'), () => HttpResponse.json({ items })))
+  await open(RoutePath.AGENTS)
+  await pick('Agent: OpenCode', 'Codex')
+  await type('Task', 'Explain the build')
+  await toggleTerminal()
+  items[0].models.codex?.shift()
+  await act(() => client.refetchQueries())
+  await sees('The selected model is unavailable.')
+  expect(button('Open')).toHaveProperty('disabled', true)
+  await pick('Model: gpt-6.2-mini', 'gpt-6.2-mini')
+  expect(button('Open')).toHaveProperty('disabled', false)
+  items.pop()
+  await act(() => client.refetchQueries())
+  await sees('The terminal is unavailable.')
+  expect(button('Open')).toHaveProperty('disabled', true)
+  await toggleTerminal()
+  expect(button('Start')).toHaveProperty('disabled', false)
+})
+
+it('switches between a connected ChatGPT account and Codex CLI without losing the task or model', async () => {
+  const sent = interceptStarts()
+  await open(RoutePath.AGENTS)
+  await pick('Agent: OpenCode', 'Codex')
+  await pick('Model: gpt-6.2-codex', 'gpt-6.2-mini')
+  await type('Task', 'Review the build')
+  await toggleTerminal()
+  await pick('Account: ChatGPT', standaloneCodex)
+  expect(document.querySelector('[aria-label^="Model:"]')).toBeNull()
+  expect(button('Open')).toBeTruthy()
+  await pick('Account: ChatGPT in terminal', 'ChatGPT subscription')
+  expect(inputFor('Open in terminal').checked).toBe(false)
+  expect(button('Model: gpt-6.2-mini')).toBeTruthy()
+  expect(page()).not.toContain('Sign in with Device Code')
+  await click('Start')
+  await until(() =>
+    expect(sent).toEqual([
+      [
+        '/v1/org-1/agent-starts',
+        { agent: 'codex', account: 'chatgpt', task: 'Review the build', model: 'gpt-6.2-mini' },
+        true,
+      ],
+    ]),
+  )
+})
+
+it('keeps the default key first and sends only the task and repository when switching to Codex CLI', async () => {
+  const sent = interceptStarts()
+  const items = [
+    { provider: 'codex-cli', status: 'in_box', models: {} },
+    { ...namedKey, provider: 'openai', models: { codex: ['gpt-6.2-mini'] } },
+  ]
+  server.use(http.get(url('/agent-accounts'), () => HttpResponse.json({ items })))
+  await open(RoutePath.AGENTS)
+  await pick('Agent: OpenCode', 'Codex')
+  await type('Task', 'Explain the build')
+  await click('Repository: No repository')
+  await enterValue('Public GitHub repository', 'octocat/hello')
+  await click('Use')
+  expect(page()).not.toContain('Open in terminal')
+  await pick('Account: Platform', standaloneCodex)
+  await click('Open')
+  await until(() =>
+    expect(sent).toEqual([
+      [
+        '/v1/org-1/agent-starts/terminal',
+        { agent: 'codex', task: 'Explain the build', repository: 'octocat/hello' },
+        true,
+      ],
+    ]),
+  )
+})
+
+it('hides Codex CLI when the server does not offer it', async () => {
+  const items = [{ provider: 'openai', status: 'none', models: {} }]
+  server.use(http.get(url('/agent-accounts'), () => HttpResponse.json({ items })))
+  await open(RoutePath.AGENTS)
+  await pick('Agent: OpenCode', 'Codex')
+  await openPicker('Account: Connect OpenAI key')
+  await sees('OpenAI API key')
+  expect(page()).not.toContain('ChatGPT in Codex CLI')
+  expect(button('Open')).toBeUndefined()
 })
 
 it('adds a message to the running turn of an agent that has no queue', async () => {
@@ -436,12 +698,40 @@ it.each([
   expect(keys[2]).not.toBe(keys[1])
 })
 
-it('keeps the task when the server cannot start agents yet', async () => {
-  server.use(http.post(url('/agent-starts'), () => HttpResponse.json({ message: 'Not Found' }, { status: 404 })))
+it('stays on Agent accounts when an earlier start completes', async () => {
+  const start = Promise.withResolvers<void>()
+  server.use(
+    http.post(url('/agent-starts'), async () => {
+      await start.promise
+      return HttpResponse.json({ id: 'earlier-start' })
+    }),
+  )
   await open(RoutePath.AGENTS)
   await type('Task', 'Fix the tests')
   await click('Start')
+  await until(() => expect(document.querySelector('textarea')?.readOnly).toBe(true))
+  await click('Agent accounts')
+  expect(where()).toBe(RoutePath.AGENT_ACCOUNTS)
+  start.resolve()
+  await until(() => expect(client.isMutating()).toBe(0))
+  expect(where()).toBe(RoutePath.AGENT_ACCOUNTS)
+})
+
+it('keeps the task when the server cannot start agents yet', async () => {
+  const start = Promise.withResolvers<void>()
+  server.use(
+    http.post(url('/agent-starts'), async () => {
+      await start.promise
+      return HttpResponse.json({ message: 'Not Found' }, { status: 404 })
+    }),
+  )
+  await open(RoutePath.AGENTS)
+  await type('Task', 'Fix the tests')
+  await click('Start')
+  await until(() => expect(document.querySelector('textarea')?.readOnly).toBe(true))
+  start.resolve()
   await until(() => expect(document.querySelector('[role="alert"]')).toBeTruthy())
+  expect(document.querySelector('textarea')?.readOnly).toBe(false)
   expect(document.querySelector('textarea')?.value).toBe('Fix the tests')
 })
 
@@ -552,6 +842,92 @@ it('cannot stop or steer an agent before it has read the turn', async () => {
   expect(asked).toEqual([])
 })
 
+it('keeps the pending reply when a different turn has identical text', async () => {
+  const queue: { id: string; text: string }[] = []
+  serveAgent({ queue })
+  server.use(
+    http.post(url('/boxes/b/agents/a/turns'), () => {
+      queue.push({ id: 'other', text: 'Repeat' })
+      return HttpResponse.json({ id: 'mine' })
+    }),
+  )
+  await open(AGENT)
+  await until(() => expect(button('Queue')).toBeTruthy())
+  await type('Message', 'Repeat')
+  await click('Queue')
+  await until(() => expect(button('Edit message')).toBeTruthy())
+  const rows = () => document.querySelectorAll('[aria-label="Queued messages"] li')
+  expect(rows()).toHaveLength(2)
+  expect(rows()[1].querySelector('button')?.disabled).toBe(true)
+  queue.push({ id: 'mine', text: 'Repeat' })
+  await act(() => client.invalidateQueries())
+  await until(() => expect(rows()[1]?.querySelector('button')?.disabled).toBe(false))
+  expect(rows()).toHaveLength(2)
+})
+
+it.each(['running', 'queued'])('remembers a %s turn that disappeared before the send response', async (status) => {
+  const answer = Promise.withResolvers<void>()
+  const turns: MockTurn[] = [{ id: 't', status: 'running', items: [said('t', 'Go')] }]
+  const queue: { id: string; text: string }[] = []
+  serveAgent({})
+  server.use(
+    ...serveSaved(() => ({ turns, queue }), '/boxes/b/agents/a'),
+    http.post(url('/boxes/b/agents/a/turns'), async () => {
+      await answer.promise
+      return HttpResponse.json({ id: 'm' })
+    }),
+    http.post(url('/boxes/b/agents/a/turns/m/remove'), () => {
+      queue.pop()
+      return HttpResponse.json({ id: 'm', status: 'removed' })
+    }),
+  )
+  await open(AGENT)
+  await until(() => expect(button('Queue')).toBeTruthy())
+  await type('Message', 'Then add docs')
+  await click('Queue')
+  await until(() => expect(button('Remove message')).toHaveProperty('disabled', true))
+  if (status === 'queued') queue.push({ id: 'm', text: 'Then add docs' })
+  else turns[0] = { id: 'm', status: 'running', items: [said('m', 'Then add docs')] }
+  await act(() => client.invalidateQueries())
+  if (status === 'queued') {
+    await click('Edit message')
+    await until(() => expect(field('Message')).toBe('Then add docs'))
+  } else {
+    await until(() => expect(button('Remove message')).toBeUndefined())
+    turns[0] = { id: 'other', status: 'running', items: [said('other', 'Next task')] }
+    await act(() => client.invalidateQueries())
+    await sees('Next task')
+  }
+  answer.resolve()
+  await until(() => expect(client.isMutating()).toBe(0))
+  await act(() => client.invalidateQueries())
+  expect(document.querySelector('[aria-label="Queued messages"]')?.textContent).toBeUndefined()
+})
+
+it('keeps the newer pending reply when an earlier send fails', async () => {
+  const first = Promise.withResolvers<void>()
+  serveAgent({})
+  let calls = 0
+  server.use(
+    http.post(url('/boxes/b/agents/a/turns'), async () => {
+      if (++calls === 2) return HttpResponse.json({ id: 'later' })
+      await first.promise
+      return HttpResponse.json({}, { status: 504 })
+    }),
+  )
+  await open(AGENT)
+  await until(() => expect(button('Queue')).toBeTruthy())
+  for (const text of ['First reply', 'Second reply']) {
+    await type('Message', text)
+    await click('Queue')
+    await until(() => expect(field('Message')).toBe(''))
+  }
+  await until(() => expect(calls).toBe(2))
+  first.resolve()
+  await until(() => expect(field('Message')).toBe('First reply'))
+  expect(document.querySelector('[aria-label="Queued messages"]')?.textContent ?? '').toContain('Second reply')
+})
+
 it('moves a queued message into the running turn', async () => {
   const asked = serveAgent({ queue: [{ id: 'm1', text: 'Then add docs' }] })
   await open(AGENT)
@@ -618,6 +994,44 @@ it.each([
   else await until(() => expect(document.querySelector('[role="alert"]')).toBeTruthy())
   expect(field('Message')).toBe(left)
   expect(!!button('Edit message')).toBe(!left)
+})
+
+it('avoids idle actions when agent state is unavailable', async () => {
+  serveAgent({})
+  server.use(http.get(url('/boxes/b/agents/a/state'), () => new HttpResponse(null, { status: 503 })))
+  await open(AGENT)
+  await until(() => expect(client.getQueryState(['agent', 'org-1', 'a', 'state'])?.status).toBe('error'))
+  expect(page()).not.toContain('Idle')
+  expect(page()).toContain('Status unavailable')
+  await type('Message', 'Do more work')
+  expect(button('Send')).toHaveProperty('disabled', true)
+})
+
+it('locks queued messages until a failed agent status read recovers', async () => {
+  const asked = serveAgent({ queue: [{ id: 'm1', text: 'Then add docs' }] })
+  const retry = Promise.withResolvers<void>()
+  let reads = 0
+  server.use(
+    http.get(url('/boxes/b/agents/a/state'), async () => {
+      // The list succeeds, the detail read fails, then the retry waits.
+      if (++reads === 2) return new HttpResponse(null, { status: 503 })
+      if (reads > 2) await retry.promise
+    }),
+  )
+  await open(AGENT)
+  await sees('Then add docs')
+  const check = (disabled: boolean) => {
+    for (const name of ['Send now', 'Edit message', 'Remove message'])
+      expect(button(name), name).toHaveProperty('disabled', disabled)
+  }
+  await until(() => check(true))
+  await click('Retry status')
+  await until(() => expect(reads).toBe(3))
+  check(true)
+  retry.resolve()
+  await until(() => check(false))
+  await click('Send now')
+  await until(() => expect(asked).toEqual([['/agents/a/turns/m1/promote', undefined]]))
 })
 
 it('shows an agent that was stopped with messages waiting as idle, and starts it again', async () => {
@@ -1229,7 +1643,8 @@ it('offers to sign in again when the account of an agent expired', async () => {
   await open(OPENCODE)
   await sees('Your ChatGPT sign-in expired.')
   await click('Sign in')
-  await sees('MOCK-CODE')
+  await sees('Open ChatGPT and approve.')
+  expect(page()).not.toContain('Copy this code')
 })
 
 /** The person's own ChatGPT sign-in has expired until they connect it again. */
@@ -1422,6 +1837,37 @@ it('asks to try again when the accounts could not be loaded', async () => {
   expect(document.querySelector('[role="alert"]')).toBeNull()
 })
 
+it.each(['Add named key', 'Connect OpenAI API key', 'Remove ChatGPT subscription'])(
+  'returns focus to %s when the dialog is dismissed',
+  async (name) => {
+    await open(RoutePath.AGENT_ACCOUNTS)
+    await until(() => expect(button(name)).toBeTruthy())
+    const trigger = button(name)
+    trigger?.focus()
+    await click(name)
+    const dialog = document.querySelector('[role="dialog"], [role="alertdialog"]')
+    await until(() => expect(dialog?.contains(document.activeElement)).toBe(true))
+    await act(async () =>
+      document.activeElement?.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })),
+    )
+    await until(() => expect(document.activeElement === trigger).toBe(true), 800)
+  },
+)
+
+it('shows the current account error when removal follows a failed test', async () => {
+  server.use(
+    http.post(url('/agent-accounts/chatgpt/test'), () => HttpResponse.json({}, { status: 400 })),
+    http.delete(url('/agent-accounts/chatgpt'), () => HttpResponse.json({}, { status: 409 })),
+  )
+  await open(RoutePath.AGENT_ACCOUNTS)
+  await click('Test ChatGPT subscription')
+  await sees('status code 400')
+  await click('Remove ChatGPT subscription')
+  await click('Remove')
+  await sees('status code 409')
+  expect(page()).not.toContain('status code 400')
+})
+
 it('tests and removes an account, and says which are not available', async () => {
   await open(RoutePath.AGENT_ACCOUNTS)
   await sees('Used by 1 agent')
@@ -1429,9 +1875,10 @@ it('tests and removes an account, and says which are not available', async () =>
   await click('Test ChatGPT subscription')
   await sees('Works')
   await click('Remove ChatGPT subscription')
-  await sees('Agents that use it stop for good.')
+  await sees('Every agent using this connection loses access to ChatGPT.')
   await click('Remove')
   await until(() => expect(button('Connect ChatGPT subscription')).toBeTruthy())
+  await sees('Sign in once for every Box in this organization where you choose ChatGPT.')
 })
 
 it('says so when the provider did not confirm the end of a removed sign-in', async () => {
@@ -1449,11 +1896,13 @@ it('says so when the provider did not confirm the end of a removed sign-in', asy
 
 it('connects an API key, and keeps it out of everything but that one request', async () => {
   const keys: unknown[] = []
+  const check = Promise.withResolvers<void>()
   let status = 'none'
   server.use(
     http.get(url('/agent-accounts'), () => HttpResponse.json({ items: [{ provider: 'openai', status, models: {} }] })),
     http.post(url('/agent-accounts/openai/connect'), async ({ request }) => {
       keys.push(await request.json())
+      await check.promise
       if (keys.length === 1) return HttpResponse.json({ message: 'OpenAI did not accept this key.' }, { status: 400 })
       status = 'connected'
       return HttpResponse.json({})
@@ -1472,7 +1921,12 @@ it('connects an API key, and keeps it out of everything but that one request', a
   expect(button('Connect')).toHaveProperty('disabled', true)
   await enter('sk-wrong')
   await click('Connect')
+  await sees('Checking…')
+  expect(input.matches(':disabled')).toBe(true)
+  check.resolve()
   await sees('status code 400')
+  expect(input.matches(':disabled')).toBe(false)
+  expect(input.value).toBe('sk-wrong')
   await enter(' sk-secret ')
   expect(document.querySelector('[role="alert"]')).toBeNull()
   await click('Connect')
@@ -1489,7 +1943,69 @@ it('connects an API key, and keeps it out of everything but that one request', a
   expect(kept).not.toContain('sk-secret')
 })
 
-it('finishes a ChatGPT sign-in once, in the organization it began in', async () => {
+it('says why a one-time code did not work, and then shows a new one', async () => {
+  let codes = 0
+  let account: object = { status: 'none', sign_in_error: 'This is about an earlier code.' }
+  server.use(
+    http.get(url('/agent-accounts'), () =>
+      HttpResponse.json({ items: [{ provider: 'chatgpt', models: {}, ...account }] }),
+    ),
+    http.post(url('/agent-accounts/chatgpt/connect'), () => {
+      if (++codes === 2) return HttpResponse.json({}, { status: 409 })
+      account = { status: 'none' }
+      return HttpResponse.json({ url: 'https://provider.test/device', code: `CODE-${codes}` })
+    }),
+  )
+  await open(RoutePath.AGENT_ACCOUNTS)
+  await click('Connect ChatGPT subscription')
+  await sees('CODE-1')
+  await sees('Never enter a code that someone sent you.')
+  expect(page()).not.toContain('an earlier code')
+  account = { status: 'none', sign_in_error: 'This code ran out. Get a new one.' }
+  await until(() => expect(page()).toContain('This code ran out.'), 3000)
+  expect(page()).not.toContain('CODE-1')
+  await click('Try again')
+  await sees('Request failed with status code 409')
+  expect(page()).not.toContain('This code ran out.')
+  await click('Try again')
+  await sees('CODE-3')
+  account = { status: 'connected' }
+  await until(() => expect(page()).toContain('Connected.'), 3000)
+}, 15_000)
+
+it('does not hide a new one-time code behind a late answer about the last one', async () => {
+  let codes = 0
+  let asked = 0
+  let held: Promise<void> | undefined
+  let release = () => {}
+  server.use(
+    http.get(url('/agent-accounts'), async () => {
+      asked++
+      const sign_in_error = codes === 1 ? 'This code ran out. Get a new one.' : undefined
+      await held
+      return HttpResponse.json({ items: [{ provider: 'chatgpt', models: {}, status: 'none', sign_in_error }] })
+    }),
+    http.post(url('/agent-accounts/chatgpt/connect'), () =>
+      HttpResponse.json({ url: 'https://provider.test/device', code: `CODE-${++codes}` }),
+    ),
+  )
+  await open(RoutePath.AGENT_ACCOUNTS)
+  await click('Connect ChatGPT subscription')
+  await until(() => expect(page()).toContain('This code ran out.'))
+  held = new Promise((done) => (release = done))
+  const before = asked
+  await until(() => expect(asked).toBeGreaterThan(before))
+  await click('Try again')
+  await sees('CODE-2')
+  release()
+  await act(() => new Promise((next) => setTimeout(next, 300)))
+  expect(page()).toContain('CODE-2')
+}, 15_000)
+
+it.each([
+  ['registration', '&client_id=app', { client_id: 'app' }],
+  ['reauthorization', '', {}],
+] as const)('finishes ChatGPT %s once, in the organization it began in', async (_, query, issued) => {
   const finished: unknown[] = []
   server.use(
     http.post('http://agents.test/v1/:org/agent-accounts/chatgpt/complete', async ({ params, request }) => {
@@ -1497,9 +2013,9 @@ it('finishes a ChatGPT sign-in once, in the organization it began in', async () 
       return HttpResponse.json({})
     }),
   )
-  await open(RoutePath.AGENT_ACCOUNTS + '?code=c1&state=org-2.random&client_id=app', StrictMode)
+  await open(RoutePath.AGENT_ACCOUNTS + '?code=c1&state=org-2.random' + query, StrictMode)
   await sees('ChatGPT is connected. You can close this tab.')
-  expect(finished).toEqual([['org-2', { code: 'c1', state: 'org-2.random', client_id: 'app' }]])
+  expect(finished).toEqual([['org-2', { code: 'c1', state: 'org-2.random', ...issued }]])
   expect(where()).toBe(RoutePath.AGENT_ACCOUNTS)
 })
 
@@ -1522,16 +2038,21 @@ it('does not say that a new sign-in works because the last one did', async () =>
 })
 
 it('asks only for approval when the provider needs no code', async () => {
+  const link = Promise.withResolvers<void>()
   server.use(
     http.get(url('/agent-accounts'), () =>
       HttpResponse.json({ items: [{ provider: 'chatgpt', status: 'none', models: {} }] }),
     ),
-    http.post(url('/agent-accounts/chatgpt/connect'), () =>
-      HttpResponse.json({ url: 'https://provider.test/approve' }),
-    ),
+    http.post(url('/agent-accounts/chatgpt/connect'), async () => {
+      await link.promise
+      return HttpResponse.json({ url: 'https://provider.test/approve' })
+    }),
   )
   await open(RoutePath.AGENT_ACCOUNTS)
   await click('Connect ChatGPT subscription')
+  await sees('Connect your ChatGPT')
+  expect(page()).not.toContain('Copy this code')
+  link.resolve()
   await sees('Open ChatGPT and approve.')
   expect(document.querySelector('a[href="https://provider.test/approve"]')).toBeTruthy()
   expect(page()).not.toContain('Copy this code')
@@ -1993,6 +2514,14 @@ it('has nothing to connect for a plan that the person signs in to inside the age
   expect(button('Remove Claude subscription')).toBeUndefined()
 })
 
+it('explains Codex CLI sign-in without offering to connect a second ChatGPT account', async () => {
+  await open(RoutePath.AGENT_ACCOUNTS)
+  await sees('You sign in inside each Codex CLI agent')
+  expect(button('Connect ' + standaloneCodex)).toBeUndefined()
+  expect(button('Remove ' + standaloneCodex)).toBeUndefined()
+  expect(button('Test ChatGPT subscription')).toBeTruthy()
+})
+
 it('lists subscriptions and API keys apart', async () => {
   await open(RoutePath.AGENT_ACCOUNTS)
   await sees('OpenRouter API key')
@@ -2003,6 +2532,7 @@ it('lists subscriptions and API keys apart', async () => {
     'Claude subscription',
     'Google subscription',
     'Muse subscription',
+    standaloneCodex,
     'GitHub Copilot subscription',
   ])
   expect(names('API keys')).toContain('Grok API key')
@@ -2222,12 +2752,219 @@ it('reports a switched key, quota and reconnect separately without replaying a t
   await open(AGENT)
   await sees('Switched to Build · Organization.')
   await sees('Quota reached. Continue here after')
+  expect(button('Switch and continue')).toBeUndefined()
   expect(page()).not.toContain('This agent can no longer use its account')
   status = 'expired'
   await act(() => client.refetchQueries({ queryKey: ['agent-session-key'] }))
   await sees('Key rejected.')
   expect(page()).not.toContain('Quota reached')
   expect(calls).toEqual([])
+})
+
+const quotaKey = {
+  label: 'My key',
+  scope: 'personal',
+  switched: false,
+  status: 'quota',
+  reset_at: '2026-12-30T08:00:00Z',
+  next: { label: 'Build', scope: 'organization', revision: 'offer-1' },
+}
+const switchedKey = { label: 'Build', scope: 'organization', switched: true, status: 'active' }
+const switchPath = '/agent-keys/boxes/b'
+
+it.each(['codex', 'opencode'])('switches a %s payer on quota and waits for a new message', async (provider) => {
+  const calls = serveAgent({ account: 'openai', status: 'failed', provider })
+  const reply = Promise.withResolvers<void>()
+  const switches: unknown[] = []
+  let switched = false
+  server.use(
+    http.get(url(switchPath), () => HttpResponse.json(switched ? switchedKey : quotaKey)),
+    http.post(url(switchPath + '/switch'), async ({ request }) => {
+      switches.push(await request.json())
+      await reply.promise
+      switched = true
+      return new HttpResponse(null, { status: 204 })
+    }),
+  )
+  await open(AGENT)
+  await sees('Quota reached')
+  expect(page()).toContain('Build · Organization')
+  expect(page()).toContain('whole Box')
+  expect(page()).toContain('after ')
+  await type('Message', 'Check the files first')
+  await click('Switch and continue')
+  await until(() => expect(switches).toEqual([{ revision: 'offer-1' }]))
+  expect(button('Send')).toHaveProperty('disabled', true)
+  await press('Enter')
+  await press('Enter', { altKey: true })
+  expect(field('Message')).toBe('Check the files first')
+  expect(calls).toEqual([])
+  reply.resolve()
+  await sees('Switched to Build · Organization.')
+  await until(() => expect(document.activeElement?.getAttribute('aria-label')).toBe('Message'))
+  expect(page()).toContain('Go')
+  expect(button('Switch and continue')).toBeUndefined()
+  expect(field('Message')).toBe('Check the files first')
+  expect(calls).toEqual([])
+  await click('Send')
+  await until(() => expect(calls).toEqual([['/agents/a/turns', { text: 'Check the files first' }]]))
+  expect(switches).toHaveLength(1)
+})
+
+it.each(['immediate', 'delayed'])(
+  'keeps Send available after %s quota switch confirmation and a failed poll',
+  async (confirmation) => {
+    const calls = serveAgent({ account: 'openai', status: 'failed' })
+    let switches = 0
+    let offline = confirmation === 'delayed'
+    server.use(
+      http.get(url(switchPath), () => {
+        if (!switches) return HttpResponse.json(quotaKey)
+        return offline ? HttpResponse.error() : HttpResponse.json(switchedKey)
+      }),
+      http.post(url(switchPath + '/switch'), () => {
+        switches++
+        return new HttpResponse(null, { status: 204 })
+      }),
+    )
+    const poll = () =>
+      act(async () => {
+        await client.refetchQueries({ queryKey: ['agent-session-key'] })
+        // Let the query notify the page before checking what stayed enabled.
+        await delay(0)
+      })
+    await open(AGENT)
+    await sees('Quota reached')
+    await type('Message', 'Check the files first')
+    await click('Switch and continue')
+    if (offline) {
+      await sees('Waiting for the Box to confirm')
+      expect(button('Send')).toHaveProperty('disabled', true)
+      await press('Enter')
+      expect(field('Message')).toBe('Check the files first')
+      offline = false
+      await poll()
+    }
+    await sees('Switched to Build · Organization.')
+    expect(button('Send')).toHaveProperty('disabled', false)
+    offline = true
+    await poll()
+    expect(button('Send')).toHaveProperty('disabled', false)
+    expect(page()).not.toContain('Waiting for the Box to confirm')
+    expect(field('Message')).toBe('Check the files first')
+    expect(calls).toEqual([])
+    await click('Send')
+    await until(() => expect(calls).toEqual([['/agents/a/turns', { text: 'Check the files first' }]]))
+    expect(switches).toBe(1)
+  },
+)
+
+it.each([409, 504])('refreshes the payer on a %s switch response without replaying', async (status) => {
+  const calls = serveAgent({ account: 'openai', status: 'failed' })
+  let switches = 0
+  server.use(
+    http.get(url(switchPath), () => HttpResponse.json(switches ? switchedKey : quotaKey)),
+    http.post(url(switchPath + '/switch'), () => {
+      switches++
+      return HttpResponse.json({}, { status })
+    }),
+  )
+  await open(AGENT)
+  await sees('Quota reached')
+  await type('Message', 'New turn')
+  await click('Switch and continue')
+  await sees('Switched to Build · Organization.')
+  await sees(status === 409 ? 'Payer choice changed' : 'Switch not confirmed')
+  expect(switches).toBe(1)
+  expect(button('Switch and continue')).toBeUndefined()
+  expect(field('Message')).toBe('New turn')
+  expect(calls).toEqual([])
+})
+
+it('requires confirmation to retry a quota switch after a lost reply with the same offer', async () => {
+  const calls = serveAgent({ account: 'openai', status: 'failed' })
+  const switches: unknown[] = []
+  let reads = 0
+  server.use(
+    http.get(url(switchPath), () => {
+      reads++
+      return HttpResponse.json(switches.length === 2 ? switchedKey : quotaKey)
+    }),
+    http.post(url(switchPath + '/switch'), async ({ request }) => {
+      switches.push(await request.json())
+      return switches.length === 1 ? HttpResponse.error() : new HttpResponse(null, { status: 204 })
+    }),
+  )
+  await open(AGENT)
+  await sees('Quota reached')
+  await type('Message', 'Review the changes')
+  const before = reads
+  await click('Switch and continue')
+  await sees('Switch not confirmed')
+  expect(reads).toBeGreaterThan(before)
+  expect(button('Switch and continue')).toBeUndefined()
+  expect(switches).toEqual([{ revision: 'offer-1' }])
+  expect(button('Send')).toHaveProperty('disabled', true)
+  expect(button('Confirm switch again')).toBeTruthy()
+  await click('Confirm switch again')
+  await sees('Switched to Build · Organization.')
+  expect(switches).toEqual([{ revision: 'offer-1' }, { revision: 'offer-1' }])
+  expect(button('Send')).toHaveProperty('disabled', false)
+  expect(field('Message')).toBe('Review the changes')
+  expect(calls).toEqual([])
+})
+
+it.each(['lost', 409, 504])('allows a follow-up after reset without repeating a %s quota switch', async (status) => {
+  const calls = serveAgent({ account: 'openai', status: 'failed' })
+  let switches = 0
+  server.use(
+    http.get(url(switchPath), () => HttpResponse.json({ ...quotaKey, reset_at: '2020-01-01T00:00:00Z' })),
+    http.post(url(switchPath + '/switch'), () => {
+      switches++
+      return status === 'lost' ? HttpResponse.error() : HttpResponse.json({}, { status: Number(status) })
+    }),
+  )
+  await open(AGENT)
+  await sees('Quota reached')
+  await type('Message', 'Continue after reset')
+  await click('Switch and continue')
+  await sees(status === 409 ? 'Payer choice changed' : 'Switch not confirmed')
+  expect(button('Send')).toHaveProperty('disabled', true)
+  expect(button('Back to message')).toBeTruthy()
+  await click('Back to message')
+  await until(() => expect(button('Send')).toHaveProperty('disabled', false))
+  expect(field('Message')).toBe('Continue after reset')
+  expect(page()).toContain('Using My key')
+  expect(calls).toEqual([])
+  await click('Send')
+  await until(() => expect(calls).toEqual([['/agents/a/turns', { text: 'Continue after reset' }]]))
+  expect(switches).toBe(1)
+})
+
+it('does not offer a quota switch on a failed turn when quota was not exhausted', async () => {
+  serveAgent({ account: 'openai', status: 'failed' })
+  server.use(http.get(url(switchPath), () => HttpResponse.json({ ...quotaKey, status: 'active' })))
+  await open(AGENT)
+  await sees('Using My key')
+  await sees('Go')
+  expect(button('Switch and continue')).toBeUndefined()
+})
+
+it('does not offer a quota switch with messages waiting after the failure', async () => {
+  serveAgent({ account: 'openai', status: 'failed', queue: [{ id: 'q', text: 'Review my draft' }] })
+  server.use(http.get(url(switchPath), () => HttpResponse.json(quotaKey)))
+  await open(AGENT)
+  await sees('Quota reached')
+  await sees('Review my draft')
+  expect(button('Switch and continue')).toBeUndefined()
+})
+
+it.each(['running', 'completed'])('does not offer a quota switch for a %s turn', async (status) => {
+  serveAgent({ account: 'openai', status })
+  server.use(http.get(url(switchPath), () => HttpResponse.json(quotaKey)))
+  await open(AGENT)
+  await sees('Quota reached')
+  expect(button('Switch and continue')).toBeUndefined()
 })
 
 it('keeps a terminal sign-in separate from a named key for the same agent', async () => {
@@ -2363,6 +3100,98 @@ it('hides fallback when no server eligibility list is available', async () => {
   expect(page()).not.toContain('Fallback')
 })
 
+it.each([
+  ['ChatGPT subscription', '/agent-accounts/chatgpt'],
+  ['Platform · Organization · Bedrock', '/agent-keys/team'],
+])('returns to the page while removal of %s waits for a connection', async (name, path) => {
+  let requests = 0
+  const items = [namedKey, { provider: 'chatgpt', status: 'connected', models: {} }]
+  server.use(
+    http.get(url('/agent-accounts'), () => HttpResponse.json({ items, can_manage: true })),
+    http.delete(url(path), () => {
+      requests++
+      return HttpResponse.json({})
+    }),
+  )
+  await open(RoutePath.AGENT_ACCOUNTS)
+  const action = 'Remove ' + name
+  await click(action)
+  const trigger = button(action)
+  onlineManager.setOnline(false)
+  try {
+    await click('Remove')
+    await until(() => expect(document.querySelector('[role="alertdialog"]')).toBeNull(), 800)
+    expect(trigger?.matches(':disabled')).toBe(true)
+    expect(requests).toBe(0)
+  } finally {
+    onlineManager.setOnline(true)
+  }
+  await until(() => expect(requests).toBe(1))
+  await until(() => expect(trigger?.matches(':disabled')).toBe(false))
+})
+
+it('keeps focus on the accounts page when the last named key disappears', async () => {
+  let items = [namedKey]
+  server.use(
+    http.get(url('/agent-accounts'), () => HttpResponse.json({ items, can_manage: true })),
+    http.delete(url('/agent-keys/team'), () => {
+      items = []
+      return HttpResponse.json({})
+    }),
+  )
+  await open(RoutePath.AGENT_ACCOUNTS)
+  const name = 'Remove Platform · Organization · Bedrock'
+  await until(() => expect(button(name)).toBeTruthy())
+  button(name)?.focus()
+  await click(name)
+  await click('Remove')
+  await until(() => expect(button(name)).toBeUndefined())
+  await until(() => expect(document.querySelector('main')?.contains(document.activeElement)).toBe(true), 800)
+})
+
+it('reports a named key validation error without blaming the password', async () => {
+  server.use(http.post(url('/agent-keys'), () => HttpResponse.json({ message: 'Unknown model' }, { status: 422 })))
+  await open(RoutePath.AGENT_ACCOUNTS)
+  await click('Add named key')
+  await enterValue('Key name', 'Team')
+  await enterValue('Allowed models', 'unknown')
+  await enterValue('API key', 'sample-test-key')
+  await click('Connect')
+  await until(() => expect(document.getElementById('agent-key-problem')?.textContent).toBeTruthy())
+  expect(inputFor('API key').getAttribute('aria-invalid')).not.toBe('true')
+})
+
+it('keeps the provider fixed while a named key is saving', async () => {
+  const save = Promise.withResolvers<void>()
+  server.use(
+    http.post(url('/agent-keys'), async () => {
+      await save.promise
+      return HttpResponse.json({}, { status: 422 })
+    }),
+  )
+  await open(RoutePath.AGENT_ACCOUNTS)
+  await click('Add named key')
+  await enterValue('Key name', 'Team')
+  await enterValue('API key', 'sample-test-key')
+  await click('Connect')
+  await sees('Checking…')
+  const provider = document.querySelector('[role="dialog"] select')
+  expect(provider?.matches(':disabled')).toBe(true)
+  save.resolve()
+  await until(() => expect(provider?.matches(':disabled')).toBe(false))
+})
+
+it.each(['OpenAI deployments', 'Claude deployments'])('accepts %s alone for Foundry', async (label) => {
+  await open(RoutePath.AGENT_ACCOUNTS)
+  await click('Connect Microsoft Foundry key')
+  await enterValue('Resource name', 'my-resource')
+  await enterValue('API key', 'sample-test-key')
+  await enterValue(label, '  , , ')
+  expect(button('Connect')).toHaveProperty('disabled', true)
+  await enterValue(label, 'my-deployment')
+  expect(button('Connect')).toHaveProperty('disabled', false)
+})
+
 it('replaces a named key by ID without changing its scope or allowed models', async () => {
   const body: unknown[] = []
   const items = [{ ...namedKey, allowed_models: ['sonnet'] }]
@@ -2378,6 +3207,8 @@ it('replaces a named key by ID without changing its scope or allowed models', as
   expect(inputFor('Key name').readOnly).toBe(true)
   expect(inputFor('Share with the organization').disabled).toBe(true)
   expect(inputFor('Allowed models').readOnly).toBe(true)
+  expect(page()).not.toContain('Separate provider model IDs')
+  expect(document.activeElement === inputFor('Key name')).toBe(false)
   await enterValue('Region', 'us-east-1')
   await enterValue('Bedrock API key', 'replacement')
   await click('Replace')

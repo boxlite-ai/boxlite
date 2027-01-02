@@ -1,7 +1,14 @@
 // Copyright 2026 BoxLite AI
 // SPDX-License-Identifier: AGPL-3.0
 
-import { BadRequestException, ConflictException, Injectable, Logger, ServiceUnavailableException } from '@nestjs/common'
+import {
+  BadRequestException,
+  ConflictException,
+  HttpException,
+  Injectable,
+  Logger,
+  ServiceUnavailableException,
+} from '@nestjs/common'
 import { Cron, CronExpression } from '@nestjs/schedule'
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import { DataSource, type EntityManager } from 'typeorm'
@@ -23,7 +30,19 @@ import {
   keyProvider,
   type KeyProviderId,
 } from './key-providers'
-import { CredentialRefused, FIRST_CLIENT_ID, OPENAI_API, OpenAiClient, type SignInAttempt } from './openai.client'
+import {
+  type Client,
+  CODEX_API,
+  CODEX_CLIENT,
+  CredentialRefused,
+  type DeviceCode,
+  FIRST_CLIENT_ID,
+  type Identity,
+  OPENAI_API,
+  OpenAiClient,
+  type SignInAttempt,
+  type Tokens,
+} from './openai.client'
 
 export type Person = { organizationId: string; userId: string }
 /** Accounts that are a key, and not a sign-in. */
@@ -36,8 +55,11 @@ const PLANNED = ['copilot', 'grok-build']
 const IN_THE_BOX = ['claude', 'google', 'muse-plan']
 export const isProvider = (value: string): value is Provider => PROVIDERS.includes(value as Provider)
 
-/** What a request to the provider needs. `api` is OpenAI's address, which its two accounts use. */
-export type Credential = { api: string; token: string; fields?: Fields }
+/**
+ * What a request to the provider needs. `api` is OpenAI's address, which its two accounts use. `chatgptAccount` is
+ * there for a ChatGPT account from a one-time code, which only Codex can use.
+ */
+export type Credential = { api: string; token: string; fields?: Fields; chatgptAccount?: string }
 
 export type AgentAccount = {
   provider: string
@@ -45,6 +67,8 @@ export type AgentAccount = {
   status: 'connected' | 'expired' | 'none' | 'in_box' | 'unavailable'
   /** Why an account that BoxLite offers cannot be used here. */
   message?: string
+  /** Why the last one-time code did not connect this account. */
+  sign_in_error?: string
   connected_at?: string
   expires_at?: string
   models: Record<string, string[]>
@@ -57,14 +81,23 @@ export class AccountNotConnected extends ConflictException {
   }
 }
 
+/** This server, or this organization, does not let the account be used now. Connecting it again would not help. */
+export class AccountUnavailable extends ConflictException {
+  constructor(message = 'This account is not available yet.') {
+    super(message)
+  }
+}
+
 /** Members share their Boxes, and OpenAI does not allow one person's plan to answer another person's requests. */
-export class PlanNotShared extends ConflictException {
+export class PlanNotShared extends AccountUnavailable {
   constructor() {
     super('A ChatGPT plan works only in an organization where you are the only member. Use an API key here.')
   }
 }
 
-type ChatGpt = { clientId: string; subject: string; idToken: string; access?: string; refresh?: string }
+type ChatGpt = Client & { subject: string; idToken: string; chatgptAccount?: string; access?: string; refresh?: string }
+/** A one-time code that waits for the person or is being finished, or why the last one failed. */
+type CodeAttempt = (DeviceCode & { nextPoll: number }) | { claimed: true } | { failed: string }
 type Row = {
   id: string
   credential: string
@@ -77,6 +110,7 @@ type Row = {
 const RENEW_EARLY_SECONDS = 5 * 60
 const REFRESH_TOKEN_DAYS = 30
 const MODELS_FRESH_MS = 5 * 60_000
+const CODES_OFF = 'ChatGPT sign-in with a one-time code is turned off on this server.'
 
 /** One person's own accounts in one organization. Their credentials never leave the server, except to the provider. */
 @Injectable()
@@ -95,17 +129,22 @@ export class AgentAccountsService {
     shared ??= await this.shared(who)
     const accounts = await Promise.all(
       PROVIDERS.map(async (provider): Promise<AgentAccount> => {
-        if (!this.available(provider)) return { provider, status: 'unavailable', models: {} }
+        const available = this.available(provider)
+        if (!available && provider !== 'chatgpt') return { provider, status: 'unavailable', models: {} }
         const row = await this.find(this.db, who, provider)
-        if (shared && provider === 'chatgpt')
+        const plan = row && provider === 'chatgpt' ? this.open<ChatGpt>(who, provider, row) : undefined
+        const codesOff = plan?.kind === 'codex' && !this.usesCodes()
+        if (!available || codesOff || (shared && provider === 'chatgpt'))
           return {
             provider,
             status: 'unavailable',
-            message: new PlanNotShared().message,
+            ...(codesOff ? { message: CODES_OFF } : available && { message: new PlanNotShared().message }),
+            // A saved account can still be removed.
             ...(row && { connected_at: row.connected_at.toISOString() }),
             models: {},
           }
-        if (!row) return { provider, status: 'none', models: {} }
+        const sign_in_error = provider === 'chatgpt' ? await this.codeError(who) : undefined
+        if (!row) return { provider, status: 'none', ...(sign_in_error && { sign_in_error }), models: {} }
         let status = row.status
         let models: string[] = []
         if (status === 'connected')
@@ -120,17 +159,20 @@ export class AgentAccountsService {
           status,
           connected_at: row.connected_at.toISOString(),
           ...(row.expires_at && { expires_at: row.expires_at.toISOString() }),
+          ...(sign_in_error && { sign_in_error }),
           models: agentModels(
             provider,
             models,
             isKeyProvider(provider) ? this.open<KeyCredential>(who, provider, row)?.fields : undefined,
             this.config.get('agentAccounts.pairs'),
+            plan?.kind === 'codex',
           ),
         }
       }),
     )
+    const types = this.config.get('agentAccounts.types')
     const plans = IN_THE_BOX.map((provider): AgentAccount => {
-      const offered = this.config.get('agentAccounts.types')?.includes(provider)
+      const offered = types?.includes(provider)
       if (shared && offered)
         return {
           provider,
@@ -141,6 +183,8 @@ export class AgentAccountsService {
         }
       return { provider, status: offered ? 'in_box' : 'unavailable', models: {} }
     })
+    // ChatGPT already has a separate account entry. Only show the CLI when it can open.
+    if (!shared && types?.includes('codex-cli')) plans.push({ provider: 'codex-cli', status: 'in_box', models: {} })
     return [
       ...accounts,
       ...plans,
@@ -165,7 +209,8 @@ export class AgentAccountsService {
     await this.requireAllowed(who, 'chatgpt')
     // An expired account keeps its client ID, so OpenAI treats this as the same installation.
     const row = await this.find(this.db, who, 'chatgpt')
-    const known = row && this.open<ChatGpt>(who, 'chatgpt', row)
+    const held = row && this.open<ChatGpt>(who, 'chatgpt', row)
+    const known = held?.kind ? undefined : held
     const attempt: SignInAttempt = {
       clientId: this.config.get('agentAccounts.openaiClientId') ?? known?.clientId ?? FIRST_CLIENT_ID,
       redirectUri: this.config.getOrThrow('agentAccounts.openaiRedirectUri'),
@@ -174,7 +219,7 @@ export class AgentAccountsService {
     }
     // The organization is part of `state`, so the page that gets the answer knows where to send it.
     const state = `${who.organizationId}.${randomBytes(32).toString('base64url')}`
-    await this.db.query('DELETE FROM agent_account_attempt WHERE expires_at <= now()')
+    await this.forgetOldAttempts()
     await this.db.query(
       `INSERT INTO agent_account_attempt (state_hash, org_id, user_id, attempt, expires_at)
        VALUES ($1, $2, $3, $4, now() + interval '15 minutes')`,
@@ -205,24 +250,168 @@ export class AgentAccountsService {
       if (!answer.clientId || answer.clientId === FIRST_CLIENT_ID) throw refused()
       attempt.clientId = answer.clientId
     } else if (answer.clientId && answer.clientId !== attempt.clientId) throw refused()
-    // From here on OpenAI has a session. Every way out that does not save it has to end it.
+    await this.connectPlan(who, { clientId: attempt.clientId }, () => this.openai.exchange(attempt, answer.code)).catch(
+      (error) => {
+        if (!(error instanceof CredentialRefused)) throw error
+        throw refused()
+      },
+    )
+  }
+
+  /** Whether ChatGPT is connected with a one-time code here, and not with the browser flow. */
+  usesCodes(): boolean {
+    return !!this.config.get('agentAccounts.encryptionKeys') && !!this.config.get('agentAccounts.openaiDeviceSignIn')
+  }
+
+  /** A code for the person to enter at OpenAI. {@link finishCode} notices when they did. Replaces an earlier code. */
+  async startCode(who: Person): Promise<{ url: string; code: string }> {
+    if (!this.usesCodes()) throw new AccountUnavailable()
+    await this.requireAllowed(who, 'chatgpt')
+    await this.forgetOldAttempts()
+    const device = await this.openai.deviceCode()
+    const attempt = { ...device, nextPoll: Date.now() + device.intervalSeconds * 1000 }
+    await this.db.query(
+      `INSERT INTO agent_account_attempt (state_hash, org_id, user_id, attempt, expires_at)
+       VALUES ($1, $2, $3, $4, now() + interval '15 minutes')
+       ON CONFLICT (state_hash) DO UPDATE SET attempt = EXCLUDED.attempt, expires_at = EXCLUDED.expires_at`,
+      [this.codeKey(who), who.organizationId, who.userId, this.sealCode(who, attempt)],
+    )
+    return { url: this.openai.devicePage, code: device.code }
+  }
+
+  /**
+   * Connects ChatGPT if the person has approved their code, and answers whether it did. The page asks often, so this
+   * asks OpenAI only when its interval has passed. It never throws: a failure waits in the list as `sign_in_error`.
+   */
+  async finishCode(who: Person): Promise<boolean> {
+    if (!this.usesCodes()) return false
+    let device: DeviceCode | undefined
+    let claim: string | undefined
+    try {
+      if (await this.shared(who)) return false
+      device = await this.takePoll(who)
+      const approved = device && (await this.openai.deviceApproval(device))
+      // Another instance may have seen the same approval, or the person may have asked for a new code meanwhile.
+      if (!device || !approved) return false
+      claim = await this.claimCode(who, device)
+      if (!claim) return false
+      await this.connectPlan(who, CODEX_CLIENT, () => this.openai.exchangeDevice(approved), claim)
+      return true
+    } catch (error) {
+      if (!(error instanceof HttpException || error instanceof CredentialRefused))
+        this.logger.error(`A one-time code sign-in failed: ${error}`)
+      const message = error instanceof HttpException ? error.message : 'This sign-in did not work. Get a new code.'
+      try {
+        // Without the claim this code is no longer the person's, so its end is not news to them.
+        claim ??= device && (await this.claimCode(who, device))
+        if (claim) await this.failCode(who, claim, message)
+      } catch (unsaved) {
+        this.logger.error(`Could not keep why a one-time code failed: ${unsaved}`)
+      }
+      return false
+    }
+  }
+
+  /** The code to ask OpenAI about now, if any. Moves the time of the next poll first, so other instances wait. */
+  private takePoll(who: Person): Promise<DeviceCode | undefined> {
+    return this.db.transaction(async (tx) => {
+      const [row] = await tx.query(
+        `SELECT attempt FROM agent_account_attempt
+         WHERE state_hash = $1 AND expires_at > now() FOR UPDATE SKIP LOCKED`,
+        [this.codeKey(who)],
+      )
+      const attempt = row && this.openCode(who, row.attempt)
+      if (!attempt || !('deviceId' in attempt) || attempt.nextPoll > Date.now()) return undefined
+      const nextPoll = Date.now() + attempt.intervalSeconds * 1000
+      await tx.query('UPDATE agent_account_attempt SET attempt = $2 WHERE state_hash = $1', [
+        this.codeKey(who),
+        this.sealCode(who, { ...attempt, nextPoll }),
+      ])
+      return attempt
+    })
+  }
+
+  /**
+   * Marks the attempt as being finished, if it is still about this code. Only one caller gets the mark. A removal or
+   * a newer code takes the mark away, and then the sign-in is not saved.
+   */
+  private claimCode(who: Person, { deviceId }: DeviceCode): Promise<string | undefined> {
+    return this.db.transaction(async (tx) => {
+      const [row] = await tx.query('SELECT attempt FROM agent_account_attempt WHERE state_hash = $1 FOR UPDATE', [
+        this.codeKey(who),
+      ])
+      const attempt = row && this.openCode(who, row.attempt)
+      if (!attempt || !('deviceId' in attempt) || attempt.deviceId !== deviceId) return undefined
+      const claim = this.sealCode(who, { claimed: true })
+      await tx.query('UPDATE agent_account_attempt SET attempt = $2 WHERE state_hash = $1', [this.codeKey(who), claim])
+      return claim
+    })
+  }
+
+  /** Keeps the reason for the page, unless the person has removed the account or has a newer code. */
+  private async failCode(who: Person, claim: string, failed: string): Promise<void> {
+    await this.db.query(
+      `UPDATE agent_account_attempt SET attempt = $3, expires_at = now() + interval '15 minutes'
+       WHERE state_hash = $1 AND attempt = $2`,
+      [this.codeKey(who), claim, this.sealCode(who, { failed })],
+    )
+  }
+
+  private async codeError(who: Person): Promise<string | undefined> {
+    if (!this.usesCodes()) return undefined
+    const [row] = await this.db.query(
+      'SELECT attempt, expires_at <= now() AS late FROM agent_account_attempt WHERE state_hash = $1',
+      [this.codeKey(who)],
+    )
+    const attempt = row && this.openCode(who, row.attempt)
+    if (attempt && 'failed' in attempt) return attempt.failed
+    return row?.late ? 'This code ran out. Get a new one.' : undefined
+  }
+
+  /** One row per person. The space keeps it apart from every `state`, which has none. */
+  private codeKey(who: Person): string {
+    return stateHash(`one-time code ${JSON.stringify([who.organizationId, who.userId])}`)
+  }
+  private sealCode(who: Person, attempt: CodeAttempt): string {
+    return this.keys().seal(JSON.stringify(attempt), this.binding(who, 'chatgpt', 'codex'))
+  }
+  private openCode(who: Person, sealed: string): CodeAttempt | undefined {
+    try {
+      return JSON.parse(this.keys().unseal(sealed, this.binding(who, 'chatgpt', 'codex')))
+    } catch {
+      return undefined
+    }
+  }
+
+  /** Keeps those that just ran out, so that the page can say so. */
+  private async forgetOldAttempts(): Promise<void> {
+    await this.db.query(`DELETE FROM agent_account_attempt WHERE expires_at <= now() - interval '1 hour'`)
+  }
+
+  /** Saves what `exchange` gets from OpenAI. From then on every way out that does not save the session ends it. */
+  private async connectPlan(
+    who: Person,
+    client: Client,
+    exchange: () => Promise<Tokens & Identity & { chatgptAccount?: string }>,
+    claim?: string,
+  ): Promise<void> {
     let session: string | undefined
     try {
-      const tokens = await this.openai.exchange(attempt, answer.code)
-      const { access, refresh, idToken, subject, expiresIn } = tokens
+      const { access, refresh, idToken, subject, chatgptAccount, expiresIn } = await exchange()
       session = refresh
       const row = await this.find(this.db, who, 'chatgpt')
       const current = row && this.open<ChatGpt>(who, 'chatgpt', row)
       if (current && current.subject !== subject)
         throw new ConflictException('This is a different ChatGPT account. Remove the current one first.')
-      const credential = { clientId: attempt.clientId, subject, idToken, access, refresh }
-      await this.save(who, 'chatgpt', credential, expiresIn, REFRESH_TOKEN_DAYS)
+      const credential = { ...client, subject, idToken, ...(chatgptAccount && { chatgptAccount }), access, refresh }
+      await this.save(who, 'chatgpt', credential, expiresIn, sessionDays(client), claim)
     } catch (error) {
-      if (error instanceof CredentialRefused) session = error.issued
-      if (session) await this.openai.revoke(attempt.clientId, session)
-      if (!(error instanceof CredentialRefused)) throw error
-      this.logger.warn(`ChatGPT sign-in refused: ${error.message}`)
-      throw refused()
+      if (error instanceof CredentialRefused) {
+        session = error.issued
+        this.logger.warn(`ChatGPT sign-in refused: ${error.message}`)
+      }
+      if (session) await this.openai.revoke(client, session)
+      throw error
     }
   }
 
@@ -234,10 +423,16 @@ export class AgentAccountsService {
 
   /** Deletes the account. Answers whether the provider confirmed that it ended the session too. */
   async remove(who: Person, provider: Provider): Promise<boolean> {
-    const [rows] = await this.db.query(
-      'DELETE FROM agent_account WHERE org_id = $1 AND user_id = $2 AND provider = $3 RETURNING *',
-      [who.organizationId, who.userId, provider],
-    )
+    const [rows] = await this.db.transaction(async (tx) => {
+      // First, so that a one-time code being finished now is either saved already or not saved at all.
+      if (provider === 'chatgpt')
+        await tx.query('DELETE FROM agent_account_attempt WHERE state_hash = $1', [this.codeKey(who)])
+      return tx.query('DELETE FROM agent_account WHERE org_id = $1 AND user_id = $2 AND provider = $3 RETURNING *', [
+        who.organizationId,
+        who.userId,
+        provider,
+      ])
+    })
     return rows.length ? this.endSession(who, provider, rows[0]) : true
   }
 
@@ -311,7 +506,9 @@ export class AgentAccountsService {
       await this.expire(this.db, who, provider, row, held)
       throw new AccountNotConnected()
     }
-    if (held.access && held.access !== refused && !isDue(row)) return { api, token: held.access }
+    if (held.kind === 'codex' && !this.usesCodes()) throw new AccountUnavailable(CODES_OFF)
+    const used = held.kind === 'codex' ? { api: this.codexApi(), chatgptAccount: held.chatgptAccount } : { api }
+    if (held.access && held.access !== refused && !isDue(row)) return { ...used, token: held.access }
     // One exchange, and one database connection, however many requests wait for it here.
     const id = this.binding(who, provider)
     let renewal = this.renewals.get(id)
@@ -319,7 +516,7 @@ export class AgentAccountsService {
       renewal = this.renew(who, provider, refused).finally(() => this.renewals.delete(id))
       this.renewals.set(id, renewal)
     }
-    return { api, token: await renewal }
+    return { ...used, token: await renewal }
   }
 
   async models(who: Person, provider: Provider, fresh = false): Promise<string[]> {
@@ -353,7 +550,7 @@ export class AgentAccountsService {
   /** The row stays locked during the exchange, because a refresh token works once. */
   private async renew(who: Person, provider: Provider, refused?: string): Promise<string> {
     // What OpenAI issued and no committed row holds yet.
-    let unsaved: { clientId: string; refresh: string } | undefined
+    let unsaved: { client: Client; refresh: string } | undefined
     const token = await this.db
       .transaction(async (tx) => {
         await tx.query("SET LOCAL lock_timeout = '12s'")
@@ -364,8 +561,9 @@ export class AgentAccountsService {
         // Another API instance renewed it while this one waited.
         if (held.access && held.access !== refused && !isDue(row)) return held.access
         try {
-          const tokens = await this.openai.refresh(held.clientId, held.refresh ?? '')
-          unsaved = { clientId: held.clientId, refresh: tokens.refresh }
+          const tokens = await this.openai.refresh(held, held.refresh ?? '')
+          // Without a new refresh token the saved row still holds this session.
+          if (tokens.refresh !== held.refresh) unsaved = { client: held, refresh: tokens.refresh }
           const next = {
             ...held,
             access: tokens.access,
@@ -381,25 +579,25 @@ export class AgentAccountsService {
               provider,
               this.close(who, provider, row.id, next),
               tokens.expiresIn - RENEW_EARLY_SECONDS,
-              REFRESH_TOKEN_DAYS,
+              sessionDays(held),
             ],
           )
           return tokens.access
         } catch (error) {
           if (!(error instanceof CredentialRefused)) throw error
-          if (error.issued) unsaved = { clientId: held.clientId, refresh: error.issued }
+          if (error.issued) unsaved = { client: held, refresh: error.issued }
           this.logger.warn(`Renewing a ${provider} account failed: ${error.message}`)
           await this.expire(tx, who, provider, row, held)
           return null
         }
       })
       .catch(async (error) => {
-        if (unsaved) await this.openai.revoke(unsaved.clientId, unsaved.refresh)
+        if (unsaved) await this.openai.revoke(unsaved.client, unsaved.refresh)
         if (error?.code === '55P03') throw new ServiceUnavailableException('The account is being renewed. Try again.')
         throw error
       })
     if (token) return token
-    if (unsaved) await this.openai.revoke(unsaved.clientId, unsaved.refresh)
+    if (unsaved) await this.openai.revoke(unsaved.client, unsaved.refresh)
     throw new AccountNotConnected()
   }
 
@@ -423,10 +621,23 @@ export class AgentAccountsService {
     credential: ChatGpt | KeyCredential,
     expiresIn: number | null,
     days: number | null,
+    claim?: string,
   ) {
     this.listed.delete(this.binding(who, provider))
     const id = randomUUID()
     await this.db.transaction(async (tx) => {
+      if (claim) {
+        // The same lock order as when a member is removed: membership, attempt, account.
+        await tx.query('SELECT 1 FROM organization_user WHERE "organizationId" = $1 AND "userId" = $2 FOR KEY SHARE', [
+          who.organizationId,
+          who.userId,
+        ])
+        const [, held] = await tx.query('DELETE FROM agent_account_attempt WHERE state_hash = $1 AND attempt = $2', [
+          this.codeKey(who),
+          claim,
+        ])
+        if (!held) throw new ConflictException('This sign-in was replaced or removed. Get a new code.')
+      }
       const [saved] = await tx.query(
         `INSERT INTO agent_account (id, org_id, user_id, provider, credential, status, renew_at, expires_at)
        SELECT $7, "organizationId", "userId", $3, $4, 'connected', now() + $5 * interval '1 second',
@@ -462,7 +673,7 @@ export class AgentAccountsService {
     row: Row,
     held: ChatGpt | KeyCredential,
   ): Promise<boolean> {
-    const rest = 'key' in held ? { key: '' } : { clientId: held.clientId, subject: held.subject, idToken: held.idToken }
+    const rest = 'key' in held ? { key: '' } : { ...held, access: undefined, refresh: undefined }
     const [, changed] = await db.query(
       `UPDATE agent_account SET status = 'expired', credential = $5, renew_at = NULL, expires_at = NULL
        WHERE org_id = $1 AND user_id = $2 AND provider = $3 AND credential = $4`,
@@ -476,12 +687,19 @@ export class AgentAccountsService {
     const held = this.open(who, provider, row)
     if (!held) return false
     if ('key' in held || !held.refresh) return true
-    return this.openai.revoke(held.clientId, held.refresh)
+    return this.openai.revoke(held, held.refresh)
   }
 
-  private askModels(provider: Provider, { token, fields }: Pick<Credential, 'token' | 'fields'>): Promise<string[]> {
+  private askModels(
+    provider: Provider,
+    { api = this.api(provider), token, fields, chatgptAccount }: Omit<Credential, 'api'> & { api?: string },
+  ): Promise<string[]> {
     const keyed = keyProvider(provider)
-    return keyed ? keyModels(keyed, { key: token, fields }) : this.openai.models(this.api(provider), token)
+    return keyed ? keyModels(keyed, { key: token, fields }) : this.openai.models(api, token, chatgptAccount)
+  }
+
+  private codexApi(): string {
+    return CODEX_API
   }
 
   /** Where OpenAI's own accounts are used. {@link KEY_PROVIDERS} names the address of any other. */
@@ -493,7 +711,7 @@ export class AgentAccountsService {
   private available(provider: Provider): boolean {
     if (!this.config.get('agentAccounts.encryptionKeys')) return false
     if (isKeyProvider(provider)) return this.config.get('agentAccounts.types')?.includes(provider) ?? false
-    if (provider === 'openai') return true
+    if (provider === 'openai' || this.usesCodes()) return true
     const redirect = this.config.get('agentAccounts.openaiRedirectUri')
     if (!redirect) return false
     // OpenAI lets an installation register itself only when the answer returns to the same computer.
@@ -501,7 +719,7 @@ export class AgentAccountsService {
   }
 
   private requireAvailable(provider: Provider) {
-    if (!this.available(provider)) throw new ConflictException('This account is not available yet.')
+    if (!this.available(provider)) throw new AccountUnavailable()
   }
 
   /** Asked each time, because someone may join after the plan was connected. */
@@ -522,28 +740,35 @@ export class AgentAccountsService {
   }
   /**
    * What an account's encryption is tied to. An API from before {@link KEY_PROVIDERS} sends every account it can
-   * decrypt to OpenAI, so after a rollback the extra word keeps it from reading another provider's key.
+   * decrypt to OpenAI, so after a rollback the extra word keeps it from reading another provider's key. One from
+   * before one-time codes would use their tokens with the wrong address, so `codex` adds a word too.
    */
-  private binding(who: Person, provider: Provider): string {
-    const own = provider in KEY_PROVIDERS ? ['own provider'] : []
+  private binding(who: Person, provider: Provider, kind?: Client['kind']): string {
+    const own = provider in KEY_PROVIDERS ? ['own provider'] : kind ? [kind] : []
     return JSON.stringify([who.organizationId, who.userId, provider, ...own])
   }
   private close(who: Person, provider: Provider, id: string, value: ChatGpt | KeyCredential): string {
     // Older readers understand the same credential fields under the same outer binding.
-    return this.keys().seal(JSON.stringify({ ...value, scope: 'personal', accountId: id }), this.binding(who, provider))
+    const binding = this.binding(who, provider, 'kind' in value ? value.kind : undefined)
+    return this.keys().seal(JSON.stringify({ ...value, scope: 'personal', accountId: id }), binding)
   }
   /** Nothing when its key is not in the list, so the person connects again. */
   private open<T extends ChatGpt | KeyCredential>(who: Person, provider: Provider, row: Row): T | null {
-    try {
-      const { scope, accountId, ...value } = JSON.parse(this.keys().unseal(row.credential, this.binding(who, provider)))
-      if ((scope !== undefined || accountId !== undefined) && (scope !== 'personal' || accountId !== row.id))
-        return null
-      return value
-    } catch {
-      return null
-    }
+    for (const kind of provider === 'chatgpt' ? ([undefined, 'codex'] as const) : [undefined])
+      try {
+        const sealed = this.keys().unseal(row.credential, this.binding(who, provider, kind))
+        const { scope, accountId, ...value } = JSON.parse(sealed)
+        if ((scope !== undefined || accountId !== undefined) && (scope !== 'personal' || accountId !== row.id))
+          return null
+        return value
+      } catch {
+        // Sealed for the other kind of sign-in, or with a key that is not in the list.
+      }
+    return null
   }
 }
 
+/** How long OpenAI's browser flow lasts. Nobody says how long a one-time code sign-in does. */
+const sessionDays = ({ kind }: Client) => (kind ? null : REFRESH_TOKEN_DAYS)
 const isDue = (row: Row) => !!row.renew_at && row.renew_at.getTime() <= Date.now()
 const stateHash = (state: string) => createHash('sha256').update(state).digest('hex')

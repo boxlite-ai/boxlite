@@ -182,6 +182,12 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
       if (box.outboundDenyNet?.length && policy.deny_net === undefined) {
         throw new ConflictException('Specify deny_net explicitly to replace an existing deny list')
       }
+      // The first binding and ordinary PUT share this row lock.
+      const pins = await manager.query(
+        `SELECT 1 FROM job WHERE "resourceType"='BOX' AND type='OUTBOUND_PROXY' AND "resourceId"=$1 LIMIT 1`,
+        [box.id],
+      )
+      if (box.outboundProxyId || pins.length) throw new ProxyCoordinationRequired()
       const previous: OutboundPolicy = {
         mode: box.outboundEnabled ? 'enabled' : 'disabled',
         allow_net: box.outboundAllowNet ?? [],
@@ -804,6 +810,23 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
         // of this write is the authoritative projection for the write-through.
         const stampedRow = result.raw?.[0] as Partial<Box> | undefined
         if (stampedRow) Object.assign(box, stampedRow)
+        if (updateData.state === BoxState.DESTROYED && previousBox.runnerId) {
+          const [released] = await entityManager.query(
+            `WITH released AS (
+              DELETE FROM job j WHERE j."resourceType"='BOX' AND j.type='OUTBOUND_PROXY' AND j."resourceId"=$1 AND j."runnerId"=$2
+              AND j."completedAt" IS NOT NULL AND j."resultMetadata"::jsonb->>'phase'='stopped'
+              AND NOT EXISTS (SELECT 1 FROM job p WHERE p."resourceType"='BOX' AND p.type='OUTBOUND_PROXY'
+                 AND p."resourceId"=$1 AND p."completedAt" IS NULL)
+              RETURNING j.payload::jsonb->>'pin' AS pin
+            ), cleared AS (
+              UPDATE box SET "outboundProxyId"=NULL,"outboundProxyUdp"=false FROM released
+              WHERE id=$1 AND "outboundProxyId"::text=released.pin RETURNING id
+            ) SELECT id FROM cleared`,
+            [id, previousBox.runnerId],
+          )
+          if (released) Object.assign(box, { outboundProxyId: null, outboundProxyUdp: false })
+          else if (previousBox.outboundProxyId) throw new BoxConflictError()
+        }
 
         if (activityChanged) {
           await this.upsertLastActivity(entityManager, id, box.updatedAt)
@@ -820,11 +843,18 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
       void this.creationQuota.trackCommitted(box.organizationId, box.id)
     }
 
-    await this.invalidateLookupCacheOnUpdate(box, previousBox)
-    this.emitUpdateEvents(box, previousBox, params.cause)
-    await this.afterBoxWrite(box, previousBox)
-
+    await this.publishCommittedUpdate(box, previousBox, params.cause)
     return box
+  }
+
+  async publishCommittedUpdate(
+    box: Box,
+    previousBox: OrganizationActivitySource & Pick<Box, 'name' | 'authToken' | 'inboundEnabled'>,
+    cause?: BoxStateCause,
+  ): Promise<void> {
+    await this.invalidateLookupCacheOnUpdate(box, previousBox)
+    this.emitUpdateEvents(box, previousBox, cause)
+    await this.afterBoxWrite(box, previousBox)
   }
 
   private async withCreationAdmission(
@@ -1601,6 +1631,64 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
     return box
   }
 
+  /** Reconciles an admitted ERROR box to STARTED or STOPPED, refreshing updatedAt/activity, cache, events, and org activity in order. */
+  async reconcileFromError(
+    boxId: string,
+    expectedDesiredState: BoxDesiredState,
+    runnerId: string,
+    targetState: BoxState.STARTED | BoxState.STOPPED,
+  ): Promise<Box | null> {
+    if (expectedDesiredState === BoxDesiredState.DESTROYED) return null
+    const targetDesiredState = targetState === BoxState.STARTED ? BoxDesiredState.STARTED : BoxDesiredState.STOPPED
+    const [updateStatement, parameters] = this.manager
+      .createQueryBuilder()
+      .update(Box)
+      .set({
+        state: targetState,
+        desiredState: targetDesiredState,
+        pending: false,
+        errorReason: null,
+        failureCode: null,
+        recoverable: false,
+        runnerReported: false,
+        updatedAt: () => BOX_MONOTONIC_UPDATED_AT_SQL,
+      } as never)
+      .where({
+        id: boxId,
+        state: BoxState.ERROR,
+        desiredState: expectedDesiredState,
+        pending: false,
+        runnerId,
+        creationAdmission: BoxCreationAdmission.ADMITTED,
+      })
+      .returning('*')
+      .getQueryAndParameters()
+    const rows: Array<Partial<Box>> = await this.manager.query(
+      `WITH updated_box AS (${updateStatement}), activity AS (
+         INSERT INTO box_last_activity ("boxId", "lastActivityAt")
+         SELECT id, "updatedAt" FROM updated_box
+         ON CONFLICT ("boxId") DO UPDATE SET "lastActivityAt" = EXCLUDED."lastActivityAt"
+         RETURNING "boxId"
+       )
+       SELECT updated_box.* FROM updated_box`,
+      parameters,
+    )
+    if (rows.length === 0) return null
+
+    const returned = this.mapRenamedReturningColumns(rows[0] as Record<string, unknown>)
+    const box = this.manager.create(Box, returned)
+    const previousBox = this.manager.create(Box, {
+      ...returned,
+      state: BoxState.ERROR,
+      desiredState: expectedDesiredState,
+      pending: false,
+    })
+    await this.invalidateLookupCacheOnUpdate(box, previousBox)
+    this.emitUpdateEvents(box, previousBox)
+    await this.afterBoxWrite(box, previousBox)
+    return box
+  }
+
   /** Copy a RETURNING row with the box table's renamed columns (see
    * RETURNING_COLUMN_RENAMES) mapped back to their property names, so entity
    * hydration cannot silently drop them. */
@@ -1974,5 +2062,11 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
         new BoxOrganizationUpdatedEvent(updatedBox, previousBox.organizationId, updatedBox.organizationId),
       )
     }
+  }
+}
+
+export class ProxyCoordinationRequired extends ConflictException {
+  constructor() {
+    super('An outbound proxy owns this Box')
   }
 }

@@ -6,7 +6,7 @@ mod inventory;
 mod simple;
 mod sync;
 
-pub use command::BoxliteCommand;
+pub use command::{BoxliteCommand, CExecOptions};
 pub use execution::*;
 pub use inventory::*;
 pub use simple::*;

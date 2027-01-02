@@ -162,7 +162,7 @@ static void on_sync_exec(CSyncExecResult *result, CBoxliteError *error,
     }
     boxlite_free_sync_exec_result(result);
   }
-  seen->done = 1;
+  seen->done++;
 }
 
 static void write_all(int fd, const char *data, size_t len) {
@@ -322,50 +322,65 @@ static CBoxliteRuntime *create_rest_runtime(uint16_t port) {
   return runtime;
 }
 
-static void test_argument_validation(CBoxHandle *box) {
+static const CExecOptions SYNC = {.sync = 1};
+
+static void expect_exec_rejected(CBoxHandle *box, const BoxliteCommand *cmd,
+                                 const CExecOptions *options,
+                                 BoxliteErrorCode expected) {
   CBoxliteError error = {0};
-  BoxliteCommand cmd = {.command = "echo"};
+  CExecutionHandle *execution = NULL;
+  CHECK(boxlite_box_exec_with_options(box, cmd, options, &execution, &error) ==
+        expected);
+  CHECK(execution == NULL);
+  boxlite_error_free(&error);
+}
 
-  // NULL handle
-  CHECK(boxlite_box_exec_sync(NULL, &cmd, 0, on_sync_exec, NULL, &error) ==
+static CExecutionHandle *start_sync(CBoxHandle *box, const BoxliteCommand *cmd,
+                                    const CExecOptions *options) {
+  CBoxliteError error = {0};
+  CExecutionHandle *execution = NULL;
+  CHECK(boxlite_box_exec_with_options(box, cmd, options, &execution, &error) ==
+        Ok);
+  CHECK(execution != NULL);
+  return execution;
+}
+
+// Registers the callback, then frees the handle without waiting for the reply.
+static void run_sync(CBoxHandle *box, const BoxliteCommand *cmd,
+                     const CExecOptions *options, SyncSeen *seen) {
+  CBoxliteError error = {0};
+  CExecutionHandle *execution = start_sync(box, cmd, options);
+  CHECK(boxlite_execution_on_result(execution, on_sync_exec, seen, &error) ==
+        Ok);
+  boxlite_execution_free(execution);
+}
+
+static void test_argument_validation(CBoxHandle *box) {
+  const size_t mib = (size_t)1024 * 1024;
+  const BoxliteCommand echo = {.command = "echo"};
+  expect_exec_rejected(NULL, &echo, &SYNC, InvalidArgument);
+  expect_exec_rejected(box, NULL, &SYNC, InvalidArgument);
+
+  const struct {
+    BoxliteCommand cmd;
+    CExecOptions options;
+  } rejected[] = {
+      {{.command = NULL}, {.sync = 1}},
+      {{.command = "echo", .tty = 1}, {.sync = 1}},
+      {{.command = "echo", .timeout_secs = 301.0}, {.sync = 1}},
+      {{.command = "echo"}, {.sync = 1, .max_output_bytes = 512}},
+      {{.command = "echo"}, {.sync = 1, .max_output_bytes = 11 * mib}},
+      // The limit has no meaning without sync.
+      {{.command = "echo"}, {.max_output_bytes = 4096}},
+  };
+  for (size_t i = 0; i < sizeof(rejected) / sizeof(rejected[0]); i++) {
+    expect_exec_rejected(box, &rejected[i].cmd, &rejected[i].options,
+                         InvalidArgument);
+  }
+
+  CBoxliteError error = {0};
+  CHECK(boxlite_execution_on_result(NULL, on_sync_exec, NULL, &error) ==
         InvalidArgument);
-  boxlite_error_free(&error);
-
-  // NULL cmd
-  CHECK(boxlite_box_exec_sync(box, NULL, 0, on_sync_exec, NULL, &error) ==
-        InvalidArgument);
-  boxlite_error_free(&error);
-
-  // NULL cmd->command
-  BoxliteCommand null_cmd = {.command = NULL};
-  CHECK(boxlite_box_exec_sync(box, &null_cmd, 0, on_sync_exec, NULL, &error) ==
-        InvalidArgument);
-  boxlite_error_free(&error);
-
-  // NULL callback
-  CHECK(boxlite_box_exec_sync(box, &cmd, 0, NULL, NULL, &error) ==
-        InvalidArgument);
-  boxlite_error_free(&error);
-
-  // tty != 0
-  BoxliteCommand tty_cmd = {.command = "echo", .tty = 1};
-  CHECK(boxlite_box_exec_sync(box, &tty_cmd, 0, on_sync_exec, NULL, &error) ==
-        InvalidArgument);
-  boxlite_error_free(&error);
-
-  // Out-of-bounds max_output_bytes
-  CHECK(boxlite_box_exec_sync(box, &cmd, 512, on_sync_exec, NULL, &error) ==
-        InvalidArgument);
-  boxlite_error_free(&error);
-
-  CHECK(boxlite_box_exec_sync(box, &cmd, (size_t)11 * 1024 * 1024, on_sync_exec,
-                              NULL, &error) == InvalidArgument);
-  boxlite_error_free(&error);
-
-  // Out-of-bounds timeout_secs
-  BoxliteCommand bad_timeout = {.command = "echo", .timeout_secs = 301.0};
-  CHECK(boxlite_box_exec_sync(box, &bad_timeout, 0, on_sync_exec, NULL,
-                              &error) == InvalidArgument);
   boxlite_error_free(&error);
 
   boxlite_free_sync_exec_result(NULL);
@@ -401,9 +416,9 @@ static void test_rest_enabled_flows(void) {
       .user = "alice",
       .timeout_secs = 5.0,
   };
+  const CExecOptions options1 = {.sync = 1, .max_output_bytes = 2048};
   SyncSeen seen1 = {0};
-  CHECK(boxlite_box_exec_sync(box_seen.box, &cmd1, 2048, on_sync_exec, &seen1,
-                              &error) == Ok);
+  run_sync(box_seen.box, &cmd1, &options1, &seen1);
   drain_until_done(runtime, &seen1.done);
   CHECK(seen1.code == Ok);
   CHECK(seen1.has_result == 1);
@@ -418,10 +433,15 @@ static void test_rest_enabled_flows(void) {
 
   BoxliteCommand cmd = {.command = "echo", .timeout_secs = 5.0};
 
-  // 2. Truncated output + error_message
+  // 2. Truncated output + error_message, registered after the reply arrives
   SyncSeen seen2 = {0};
-  CHECK(boxlite_box_exec_sync(box_seen.box, &cmd, 4096, on_sync_exec, &seen2,
-                              &error) == Ok);
+  CExecutionHandle *late = start_sync(box_seen.box, &cmd, &SYNC);
+  CHECK(boxlite_execution_id(late) == NULL);
+  CHECK(poll(NULL, 0, 500) == 0);
+  CHECK(boxlite_execution_on_result(late, on_sync_exec, &seen2, &error) == Ok);
+  CHECK(boxlite_execution_on_result(late, on_sync_exec, &seen2, &error) ==
+        InvalidState);
+  boxlite_error_free(&error);
   drain_until_done(runtime, &seen2.done);
   CHECK(seen2.code == Ok);
   CHECK(seen2.has_result == 1);
@@ -432,23 +452,27 @@ static void test_rest_enabled_flows(void) {
   CHECK(seen2.stderr_truncated);
   CHECK(seen2.has_error_message);
   CHECK(strcmp(seen2.error_message, "output truncated") == 0);
+  boxlite_execution_free(late);
 
   // 3. HTTP 408 Request Timeout
   SyncSeen seen3 = {0};
-  CHECK(boxlite_box_exec_sync(box_seen.box, &cmd, 0, on_sync_exec, &seen3,
-                              &error) == Ok);
+  run_sync(box_seen.box, &cmd, &SYNC, &seen3);
   drain_until_done(runtime, &seen3.done);
   CHECK(seen3.code == Internal);
   CHECK(!seen3.has_result);
 
   // 4. HTTP 201 Created (legacy server fallback rejected)
   SyncSeen seen4 = {0};
-  CHECK(boxlite_box_exec_sync(box_seen.box, &cmd, 0, on_sync_exec, &seen4,
-                              &error) == Ok);
+  run_sync(box_seen.box, &cmd, &SYNC, &seen4);
   drain_until_done(runtime, &seen4.done);
   CHECK(seen4.code == Internal);
   CHECK(!seen4.has_result);
   CHECK(strstr(seen4.message, "201 Created") != NULL);
+
+  // Each callback fires once, whenever it was registered or freed.
+  CHECK(boxlite_runtime_drain(runtime, 200, &error) == 0);
+  CHECK(seen1.done == 1 && seen2.done == 1 && seen3.done == 1 &&
+        seen4.done == 1);
 
   boxlite_box_free(box_seen.box);
   boxlite_runtime_free(runtime);
@@ -475,8 +499,7 @@ static void test_rest_capability_disabled(void) {
 
   BoxliteCommand cmd = {.command = "echo"};
   SyncSeen seen = {0};
-  CHECK(boxlite_box_exec_sync(box_seen.box, &cmd, 0, on_sync_exec, &seen,
-                              &error) == Ok);
+  run_sync(box_seen.box, &cmd, &SYNC, &seen);
   drain_until_done(runtime, &seen.done);
   CHECK(seen.code == Unsupported);
   CHECK(!seen.has_result);
@@ -533,11 +556,7 @@ static void test_rest_stopped_runtime(void) {
   boxlite_runtime_free(runtime);
 
   BoxliteCommand cmd = {.command = "echo"};
-  SyncSeen seen = {0};
-  BoxliteErrorCode code =
-      boxlite_box_exec_sync(box_seen.box, &cmd, 0, on_sync_exec, &seen, &error);
-  CHECK(code == Stopped);
-  boxlite_error_free(&error);
+  expect_exec_rejected(box_seen.box, &cmd, &SYNC, Stopped);
   boxlite_box_free(box_seen.box);
 
   int status = 0;

@@ -55,6 +55,7 @@ async function click(label: string) {
 }
 it('switches between SDK, console and agent prompt without reopening the old modal', async () => {
   await mount()
+  expect(document.title).toBe('Create your first Box · BoxLite')
   expect(
     host.querySelector('[data-replay-label="Deploy from SDK / CLI"]')?.closest('button')?.getAttribute('aria-pressed'),
   ).toBe('true')

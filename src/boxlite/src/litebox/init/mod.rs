@@ -39,7 +39,7 @@
 //!
 //! `CleanupGuard` cleans up failed starts; reconnect failures leave the live VM intact.
 
-mod tasks;
+pub(crate) mod tasks;
 mod types;
 pub(super) use tasks::build_network_backend;
 
@@ -70,6 +70,9 @@ pub(crate) struct BuiltBox {
     pub(crate) resolved_image: Option<crate::images::ResolvedImage>,
     /// The directory mounts a new VM confirmed at start.
     pub(crate) mounts: std::collections::BTreeMap<String, crate::litebox::mounts::MountProgress>,
+    /// Restored container ID overriding `config.container.id` for app-level
+    /// snapshot boxes and their reattached handles.
+    pub(crate) container_id_override: Option<crate::runtime::types::ContainerID>,
 }
 
 impl BuiltBox {
@@ -131,6 +134,7 @@ impl BuiltBox {
             container_started,
             resolved_image: ctx.resolved_image.take(),
             mounts: std::mem::take(&mut ctx.confirmed),
+            container_id_override: ctx.app_snapshot_container_id.take(),
         })
     }
 
@@ -180,7 +184,8 @@ impl BuiltBox {
             self.guest_disk,
             #[cfg(target_os = "linux")]
             bind_mount,
-        );
+        )
+        .with_container_id_override(self.container_id_override);
         if let Some(disks) = self.guard.checkpoint_disks.take() {
             let _ = live_state.checkpoint_disks.set(Arc::new(disks));
         }
@@ -211,6 +216,67 @@ use tasks::{
 pub(super) use tasks::{ContainerRootfsTask, GuestInitTask, VmmSpawnTask};
 pub(crate) use types::InitPipelineContext;
 
+/// The Cloud owner supplies the previous operation for a stopped restart.
+/// No address or credential is written into the Box options or state.
+pub(crate) struct ProxyBoot {
+    pub(crate) launch: crate::vmm::shim_launch::Launch,
+    pub(crate) organization: String,
+    pub(crate) runner: String,
+    pub(crate) previous: Option<String>,
+}
+
+fn reserve_boot(ctx: &InitPipelineContext) -> BoxliteResult<Option<crate::db::proxy::Pin>> {
+    use crate::vmm::shim_launch::Launch;
+    let store = ctx.runtime.box_manager.store();
+    let id = ctx.config.id.as_str();
+    let existing = store.proxy_pin(id)?;
+    let reject =
+        || BoxliteError::InvalidState("A fresh proxy grant is required before boot".into());
+    let Some(boot) = ctx.proxy_boot.as_deref() else {
+        return if existing.is_none() {
+            Ok(None)
+        } else {
+            Err(reject())
+        };
+    };
+    let Launch::Bound {
+        route,
+        recovery_gate,
+        udp,
+    } = &boot.launch
+    else {
+        return if existing.is_none() && boot.previous.is_none() {
+            Ok(None)
+        } else {
+            Err(reject())
+        };
+    };
+    if ctx.checkpoint_restore
+        || boot.previous.as_ref() != existing.as_ref().map(|p| &p.operation().attempt)
+    {
+        return Err(reject());
+    }
+    let op = crate::db::proxy::Operation {
+        organization: boot.organization.clone(),
+        runner: boot.runner.clone(),
+        gate: recovery_gate.clone(),
+        attempt: recovery_gate.generation.clone(),
+        binding: Some(route.binding.clone()),
+        udp: Some(*udp),
+    };
+    store
+        .begin_proxy(
+            id,
+            existing.as_ref(),
+            op,
+            boot.previous.clone(),
+            ctx.outbound_policy
+                .clone()
+                .unwrap_or_else(|| ctx.config.options.outbound_config()),
+        )
+        .map(Some)
+}
+
 /// A canceled waiter can discard a successful result on an async thread.
 /// `ctx.guard` owns the box's lifecycle lock, so dropping `ctx` runs the
 /// non-blocking rollback task while retaining lifecycle admission until
@@ -225,11 +291,22 @@ impl ColdStart {
         let executor = tokio::runtime::Handle::current();
         let result = tokio::task::spawn_blocking(move || {
             let store = ctx.runtime.box_manager.store();
-            match store.prepare_outbound(ctx.config.id.as_str(), true) {
-                Ok(_) => Ok(Self {
-                    ready: Some(ctx),
-                    executor,
-                }),
+            match store
+                .prepare_outbound(ctx.config.id.as_str(), true)
+                .and_then(|_| reserve_boot(&ctx))
+            {
+                Ok(pin) => {
+                    // A full memory restore reuses guest networking. Only a
+                    // direct request with no durable proxy pin can reach it.
+                    if ctx.checkpoint_restore {
+                        ctx.proxy_boot = None;
+                    }
+                    ctx.proxy_pin = pin;
+                    Ok(Self {
+                        ready: Some(ctx),
+                        executor,
+                    })
+                }
                 Err(error) => {
                     ctx.guard.set_last_error(&error);
                     Err(Box::new((ctx, error)))
@@ -382,11 +459,13 @@ fn box_metrics_from_pipeline(pipeline_metrics: &PipelineMetrics) -> BoxMetricsSt
 ///     .await?;
 /// ```
 pub(crate) struct BoxBuilder {
+    pub(crate) proxy_boot: Option<Box<ProxyBoot>>,
     runtime: SharedRuntimeImpl,
     config: BoxConfig,
     state: BoxState,
     box_state: Option<Arc<parking_lot::RwLock<BoxState>>>,
     operation_lock: Option<crate::lock::OwnedLockGuard>,
+    skip_app_snapshot: bool,
 }
 
 fn validate_persisted_options(
@@ -462,7 +541,15 @@ impl BoxBuilder {
             state,
             box_state,
             operation_lock: None,
+            proxy_boot: None,
+            skip_app_snapshot: false,
         })
+    }
+
+    /// Skip app-level snapshot template lookup and fast restore for this build.
+    pub(crate) fn with_skip_app_snapshot(mut self, skip: bool) -> Self {
+        self.skip_app_snapshot = skip;
+        self
     }
 
     /// Transfer ownership of the box's exclusive lifecycle lock into this
@@ -476,19 +563,30 @@ impl BoxBuilder {
     fn resolve_init_flags(state: &BoxState, disk_exists: bool) -> (bool, bool, bool) {
         let status = state.status;
         let checkpoint_restore = status != BoxStatus::Running && state.pending_memory_restore;
-        let reuse_rootfs = status == BoxStatus::Stopped
+        let uncommitted_app_restore =
+            status != BoxStatus::Running && state.pending_app_restore && state.started_at.is_none();
+        let reuse_rootfs = (status == BoxStatus::Stopped && !uncommitted_app_restore)
             || (status == BoxStatus::Configured
                 && !checkpoint_restore
+                && !uncommitted_app_restore
                 && disk_exists
                 && state.rootfs_initialized == Some(true))
             || (status == BoxStatus::Failed
                 && !checkpoint_restore
+                && !uncommitted_app_restore
                 && disk_exists
                 && (state.rootfs_initialized.unwrap_or(true)
                     || state.started_at.is_some()
                     || state.resolved_image.is_some()));
         let skip_guest_wait = status == BoxStatus::Running;
         (reuse_rootfs, skip_guest_wait, checkpoint_restore)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn prepare_context_for_test(
+        self,
+    ) -> BoxliteResult<(BoxStatus, InitPipelineContext)> {
+        self.prepare_context()
     }
 
     /// Prepare the initialization pipeline context from persisted config and state.
@@ -499,6 +597,8 @@ impl BoxBuilder {
             state,
             box_state,
             operation_lock,
+            proxy_boot,
+            skip_app_snapshot,
         } = self;
 
         // Pure DB + PID-file precheck: never arm a fresh cleanup guard over an
@@ -509,6 +609,11 @@ impl BoxBuilder {
         {
             return Err(BoxliteError::InvalidState(
                 "unresolved checkpoint restore".into(),
+            ));
+        }
+        if status != BoxStatus::Running && state.pending_app_restore {
+            return Err(BoxliteError::InvalidState(
+                "unresolved app snapshot restore; stop box first".into(),
             ));
         }
         let pid_reader = crate::util::PidFileReader::at(config.box_home.join("shim.pid"));
@@ -584,15 +689,18 @@ impl BoxBuilder {
             skip_guest_wait,
             state.resolved_image.clone(),
         );
-        if status == BoxStatus::Running
-            && let Some(run) = crate::litebox::box_impl::BoxRun::from_state(&state)
-        {
-            ctx.verified_shim = runtime.watchers.verified_shim(&ctx.config.id, run);
+        if status == BoxStatus::Running {
+            ctx.app_snapshot_container_id = state.container_id.clone();
+            if let Some(run) = crate::litebox::box_impl::BoxRun::from_state(&state) {
+                ctx.verified_shim = runtime.watchers.verified_shim(&ctx.config.id, run);
+            }
         }
         ctx.never_started = state.started_at.is_none();
         ctx.persisted_disk_resized = state.disk_size_gb.is_some();
+        ctx.skip_app_snapshot = skip_app_snapshot;
         ctx.declared = declared;
         ctx.outbound_policy = state.outbound_policy.clone();
+        ctx.proxy_boot = proxy_boot;
         ctx.checkpoint_restore = checkpoint_restore;
         ctx.checkpoint_restore_guest_rootfs = if checkpoint_restore {
             state.pending_memory_restore_guest_rootfs
@@ -645,7 +753,8 @@ impl BoxBuilder {
             )));
         }
 
-        let (status, ctx) = self.prepare_context()?;
+        let (status, mut ctx) = self.prepare_context()?;
+        ctx.auto_start = auto_start;
         let checkpoint_restore = ctx.checkpoint_restore;
         let runtime = ctx.runtime.clone();
         let cancel_handoff = Arc::clone(&ctx.cancel_handoff);
@@ -1080,3 +1189,7 @@ mod checkpoint_tests;
 #[cfg(test)]
 #[path = "tests/build_rollback.rs"]
 mod build_rollback_tests;
+
+#[cfg(test)]
+#[path = "tests/rate_limit_guard.rs"]
+mod rate_limit_guard_tests;

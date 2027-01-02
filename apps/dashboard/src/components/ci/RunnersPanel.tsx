@@ -18,6 +18,7 @@ import { RoutePath } from '@/enums/RoutePath'
 import { useApi } from '@/hooks/useApi'
 import { useSelectedOrganization } from '@/hooks/useSelectedOrganization'
 import { useNotificationSocket } from '@/hooks/useNotificationSocket'
+import { useRetryAfter } from '@/hooks/useRetryAfter'
 import { timeAgo } from '@/lib/format'
 import { isTransitioning } from '@/lib/utils/box'
 import { CiRunnerEmptyState } from './CiRunnerEmptyState'
@@ -32,9 +33,11 @@ export function RunnersPanel() {
   const [page, setPage] = useState(1)
   const [filter, setFilter] = useState('')
   const name = filter.trim()
+  const { waiting, run } = useRetryAfter('ci-runners', organization)
   const runners = useQuery({
     queryKey: ['ci-runners', organization, name, page],
-    queryFn: () => (name ? api.getCiRunners(organization, page, 25, name) : api.getCiRunners(organization, page, 25)),
+    queryFn: ({ signal }) => run(() => api.getCiRunners(organization, page, 25, name || undefined, signal)),
+    enabled: !waiting,
     placeholderData: keepPreviousData,
     retry: false,
     staleTime: 10000,
@@ -45,12 +48,31 @@ export function RunnersPanel() {
   })
   useEffect(() => {
     if (!notificationSocket) return
+    const queryKey = ['ci-runners', organization]
+    let timer: ReturnType<typeof setTimeout> | undefined
+    let reading = false
+    let again = false
+    let disposed = false
     const refresh = () => {
-      void cache.invalidateQueries({ queryKey: ['ci-runners', organization] })
+      if (reading) again = true
+      else timer ??= setTimeout(read, 500)
+    }
+    const read = async () => {
+      timer = undefined
+      reading = true
+      // A poll that started before the event can miss the change. Join it and queue one more read.
+      again = cache.isFetching({ queryKey }) > 0
+      await cache.invalidateQueries({ queryKey }, { cancelRefetch: false })
+      reading = false
+      if (again && !disposed) refresh()
     }
     const events = ['box.created', 'box.state.updated', 'box.desired-state.updated', 'connect', 'disconnect']
     events.forEach((event) => notificationSocket.on(event, refresh))
     return () => {
+      disposed = true
+      clearTimeout(timer)
+      // Canceling a poll can restore a cached result that predates the event.
+      if (timer !== undefined || reading) void cache.invalidateQueries({ queryKey, refetchType: 'none' })
       events.forEach((event) => notificationSocket.off(event, refresh))
     }
   }, [notificationSocket, cache, organization])
@@ -75,16 +97,17 @@ export function RunnersPanel() {
             setPage(1)
           }}
           maxLength={128}
-          disabled={runners.isPending}
+          disabled={runners.isPending && !waiting}
           count={runners.isPending || runners.isPlaceholderData ? '…' : (runners.data?.total ?? '—')}
         />
         {runners.data?.capacity && <CapacitySummary capacity={runners.data.capacity} />}
       </div>
       <div className="resource-content scroll-edge mt-[14px]" aria-busy={runners.isFetching}>
-        {runners.isError && hasInventory && (
+        {(runners.isError || waiting) && hasInventory && (
           <ResourceErrorNotice
             title="Unable to refresh runners. Showing previously loaded data. Retrying automatically…"
             retrying={runners.isFetching}
+            waiting={waiting}
             onRetry={() => void runners.refetch()}
           />
         )}
@@ -171,10 +194,11 @@ export function RunnersPanel() {
           </table>
         )}
         {!hasInventory &&
-          (runners.isError ? (
+          (runners.isError || waiting ? (
             <ResourceErrorState
               title="Runners could not be loaded"
               retrying={runners.isFetching}
+              waiting={waiting}
               onRetry={() => void runners.refetch()}
             />
           ) : (

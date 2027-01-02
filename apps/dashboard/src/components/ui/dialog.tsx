@@ -11,6 +11,7 @@ import { XIcon } from '@/components/ui/icon'
 import * as React from 'react'
 
 import { cn } from '@/lib/utils'
+import { useDialogFocus } from '@/hooks/useDialogFocus'
 import { dialogClose, dialogOverlay, dialogSurface } from './surface-styles'
 
 function Dialog({ ...props }: React.ComponentProps<typeof DialogPrimitive.Root>) {
@@ -43,13 +44,21 @@ function DialogContent({
   showCloseButton?: boolean
   overlay?: React.ReactNode
 }) {
+  const focus = useDialogFocus(props)
   return (
     <DialogPortal data-slot="dialog-portal">
       {overlay !== null ? overlay || <DialogOverlay /> : null}
       <DialogPrimitive.Content
         data-slot="dialog-content"
-        className={cn(dialogSurface, 'flex max-h-[80vh] flex-col sm:max-w-lg [&>*]:min-w-0', className)}
+        className={cn(
+          dialogSurface,
+          'flex max-h-[80vh] flex-col overflow-y-auto sm:max-w-lg [&>*]:min-w-0',
+          // Scroll the entire dialog when the header and footer leave too little room for fields.
+          '[@media(max-height:480px)]:max-h-[calc(100dvh-1rem)] [@media(max-height:480px)]:overflow-y-auto [@media(max-height:480px)]:[&>*]:flex-none',
+          className,
+        )}
         {...props}
+        {...focus}
       >
         {children}
         {showCloseButton && (

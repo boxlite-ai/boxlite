@@ -21,6 +21,9 @@ describe('agent account routes', () => {
   const accounts = {
     shared: jest.fn().mockResolvedValue(true),
     list: jest.fn().mockResolvedValue([]),
+    usesCodes: jest.fn().mockReturnValue(false),
+    startCode: jest.fn().mockResolvedValue({ url: 'https://auth.openai.com/codex/device', code: 'AB-12' }),
+    finishCode: jest.fn().mockResolvedValue(false),
     startSignIn: jest.fn().mockResolvedValue('https://auth.openai.com/x'),
     completeSignIn: jest.fn(),
     connectKey: jest.fn(),
@@ -170,6 +173,40 @@ describe('agent account routes', () => {
     ])
     expect(audit.updateLog.mock.calls.map(([, result]) => result.statusCode)).toEqual([503, 204, 200])
     expect(JSON.stringify([audit.createLog.mock.calls, audit.updateLog.mock.calls])).not.toContain('secret')
+  })
+
+  it('gives a one-time code where the server uses them, but to no API key', async () => {
+    accounts.usesCodes.mockReturnValueOnce(true)
+    expect(await call('POST', '/chatgpt/connect')).toEqual({
+      status: 200,
+      body: { url: 'https://auth.openai.com/codex/device', code: 'AB-12' },
+    })
+    expect(accounts.startSignIn).not.toHaveBeenCalled()
+    apiKey = { permissions: ['write:boxes'] }
+    expect(await call('POST', '/chatgpt/connect')).toMatchObject({ status: 403 })
+    await call('GET', '')
+    expect(accounts.startCode).toHaveBeenCalledTimes(1)
+    expect(accounts.finishCode).not.toHaveBeenCalled()
+  })
+
+  it('records the listing that ended a one-time code sign-in, and lists even when it cannot', async () => {
+    accounts.finishCode.mockResolvedValueOnce(true)
+    expect((await call('GET', '')).status).toBe(200)
+    await call('GET', '')
+    expect(audit.createLog).toHaveBeenCalledTimes(1)
+    expect(audit.createLog).toHaveBeenCalledWith(
+      expect.objectContaining({
+        actorId: 'ana',
+        organizationId: 'org',
+        action: 'create',
+        targetType: 'agent_account',
+        targetId: 'chatgpt',
+        statusCode: 204,
+      }),
+    )
+    accounts.finishCode.mockResolvedValueOnce(true)
+    audit.createLog.mockRejectedValueOnce(new Error('no database'))
+    expect((await call('GET', '')).status).toBe(200)
   })
 
   it('passes a provider failure on', async () => {

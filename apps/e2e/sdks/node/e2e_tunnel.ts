@@ -15,20 +15,27 @@ const SERVICES = [
 ] as const
 const SERVER = readFileSync(resolve(__dirname, '../../fixtures/service_in_box_server.py')).toString('base64')
 const EGRESS = readFileSync(resolve(__dirname, '../../fixtures/egress_probe.py'), 'utf8')
-const GET = Buffer.from('GET / HTTP/1.0\r\nHost: tunnel.test\r\n\r\n')
 
 function env(name: string, fallback: string): string {
   return process.env[name] || fallback
 }
 
-async function request(box: SimpleBox, port: number, bytes: Buffer = GET, readDelay = 0): Promise<Buffer> {
+type HttpProbe = { request: string; expectedBody: Buffer; body?: Buffer; readDelay?: number }
+
+function requestBytes({ request, body }: HttpProbe): Buffer {
+  const length = body ? `Content-Length: ${body.length}\r\n` : ''
+  const headers = Buffer.from(`${request} HTTP/1.0\r\nHost: tunnel.test\r\n${length}\r\n`)
+  return body ? Buffer.concat([headers, body]) : headers
+}
+
+async function request(box: SimpleBox, port: number, probe: HttpProbe): Promise<Buffer> {
   const tunnel = await box.network.tunnel(new SocketAddress({ port }))
   assert(tunnel.uri(), 'REST prepare must return a URI')
   const socket = await tunnel.connect()
   try {
-    await socket.write(bytes)
-    if (readDelay) await delay(readDelay)
-    return await readHttp(socket)
+    await socket.write(requestBytes(probe))
+    if (probe.readDelay) await delay(probe.readDelay)
+    return await readHttp(socket, probe)
   } finally {
     await socket.close()
   }
@@ -59,10 +66,9 @@ async function ready(box: SimpleBox, port: number, marker: string): Promise<Buff
   const deadline = Date.now() + 30_000
   for (;;) {
     try {
-      const response = await request(box, port)
-      assert(response.includes(marker), 'wrong guest response')
-      return response
+      return await request(box, port, { request: 'GET /', expectedBody: Buffer.from(marker) })
     } catch (error) {
+      if (error instanceof Error && error.cause instanceof assert.AssertionError) throw error
       if (Date.now() >= deadline) throw error
       await delay(250)
     }
@@ -116,6 +122,7 @@ async function main(): Promise<void> {
   try {
     await box.exec('true')
     const { port, marker } = SERVICES[0]
+    const get = { request: 'GET /', expectedBody: Buffer.from(marker) }
     const pid = await startService(box, port, marker)
     const address = new SocketAddress({ port })
     if (scenario === 'private') {
@@ -125,8 +132,8 @@ async function main(): Promise<void> {
       const unopened = await box.network.tunnel(address, { isPublic: false })
       const socket = await tunnel.connect()
       try {
-        await socket.write(GET)
-        assert((await readHttp(socket)).includes(marker))
+        await socket.write(requestBytes(get))
+        await readHttp(socket, get)
       } finally {
         await socket.close()
       }
@@ -172,32 +179,36 @@ async function main(): Promise<void> {
           await delay(200)
         }
         await assert.rejects(() => box.network.tunnel(address), /not running/i)
-        await assert.rejects(() => tunnel.connect(), (error: unknown) => errorCode(error) === 'stopped')
+        await assert.rejects(
+          () => tunnel.connect(),
+          (error: unknown) => errorCode(error) === 'stopped',
+        )
         assert.equal((await runtime.getInfo(box.id))?.state.status, 'stopped')
       } else if (scenario === 'tls-shutdown' || scenario === 'half-close') {
         const socket = await tunnel.connect()
         try {
-          await socket.write(GET)
+          await socket.write(requestBytes(get))
           if (scenario === 'half-close') await socket.shutdownWrite()
-          let response: Buffer
           try {
-            response = await readHttp(socket)
+            await readHttp(socket, get)
           } catch (error) {
             if (
               scenario === 'half-close' &&
               /closed before the complete HTTP response|without sending TLS close_notify/.test(String(error))
             ) {
-              throw new Error('KNOWN_HALF_CLOSE_RESPONSE_LOST')
+              throw new Error('KNOWN_HALF_CLOSE_RESPONSE_LOST', { cause: error })
             }
             throw error
           }
-          assert(response.includes(marker), 'guest response missing')
           if (scenario === 'tls-shutdown') {
             try {
               assert.equal((await read(socket, 1)).length, 0)
-            } catch (error) {
-              if (/without sending TLS close_notify/.test(String(error))) throw new Error('KNOWN_TLS_SHUTDOWN_EOF')
-              throw error
+            } catch (cause) {
+              if (/without sending TLS close_notify/.test(String(cause))) {
+                throw new Error('KNOWN_TLS_SHUTDOWN_EOF', { cause })
+              }
+              const size = get.expectedBody.length
+              throw new Error(`${get.request}: declared=${size} received=${size}: TLS shutdown failed`, { cause })
             }
           }
         } finally {
@@ -218,23 +229,18 @@ async function main(): Promise<void> {
           await socket.close()
         }
         const body = Buffer.alloc(256 * 1024, 'n')
-        const post = await request(
-          box,
-          port,
-          Buffer.concat([
-            Buffer.from(`POST / HTTP/1.0\r\nHost: tunnel.test\r\nContent-Length: ${body.length}\r\n\r\n`),
-            body,
-          ]),
-        )
-        assert(post.includes(createHash('sha256').update(body).digest('hex')), 'POST digest mismatch')
+        await request(box, port, {
+          request: 'POST /',
+          body,
+          expectedBody: Buffer.from(`${marker}:${createHash('sha256').update(body).digest('hex')}`),
+        })
+        const largeBody = Buffer.concat([Buffer.from(`${marker}:`), Buffer.alloc(2 * 1024 * 1024, 'x')])
         for (const path of ['large', 'slow']) {
-          const response = await request(
-            box,
-            port,
-            Buffer.from(`GET /${path} HTTP/1.0\r\nHost: tunnel.test\r\n\r\n`),
-            path === 'slow' ? 1000 : 0,
-          )
-          assert(response.length > 2 * 1024 * 1024, 'large response was truncated')
+          await request(box, port, {
+            request: `GET /${path}`,
+            expectedBody: largeBody,
+            readDelay: path === 'slow' ? 1000 : 0,
+          })
         }
         const cancelled = await (await box.network.tunnel(address)).connect()
         await cancelled.close()

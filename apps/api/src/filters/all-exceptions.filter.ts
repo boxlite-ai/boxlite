@@ -65,10 +65,11 @@ export class AllExceptionsFilter implements ExceptionFilter {
 
     // A NotFoundException outside the API serves the dashboard, which routes on
     // the client. `/.well-known/` documents are machine-read (RFC 9728 metadata,
-    // for one), so a missing one stays a 404 rather than a 200 HTML page. Express
+    // for one), so a missing one stays a 404 rather than a 200 HTML page. So does a
+    // page file under `/assets/`: a browser cannot run HTML as a script. Express
     // routes ignore case, so the check does too.
     const path = request.path.toLowerCase()
-    const servesDashboard = !path.startsWith('/api/') && !path.startsWith('/.well-known/')
+    const servesDashboard = !['/api/', '/.well-known/', '/assets/'].some((prefix) => path.startsWith(prefix))
     if (exception instanceof NotFoundException && servesDashboard && !isAdminApi && !isAgentApi) {
       response.sendFile(join(__dirname, '..', 'dashboard', 'index.html'))
       return

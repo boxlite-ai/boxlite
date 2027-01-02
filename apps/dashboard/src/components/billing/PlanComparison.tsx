@@ -16,21 +16,21 @@ import {
   Wallet,
 } from '@/components/ui/icon'
 import { planCardCta } from '@/components/billing/planChange'
-import { isLegacyStarter, PLAN_BENEFITS, PLAN_PRESENTATION, planTierIndex } from '@/components/billing/planBenefits'
+import {
+  benefitValue,
+  isLegacyStarter,
+  PLAN_BENEFITS,
+  PLAN_PRESENTATION,
+  planTierIndex,
+} from '@/components/billing/planBenefits'
 import { BOXLITE_CONTACT_URL, BOXLITE_SUBSCRIPTION_DOCS_URL } from '@/constants/ExternalLinks'
 import { RoutePath } from '@/enums/RoutePath'
 import { generatePath, useNavigate } from 'react-router-dom'
 import './PlanComparison.css'
 import { subscriptionValue, formatUsageMultiple } from '@/lib/subscription-value'
 import { trialDuration } from '@/lib/trial-offer'
+import { formatPlanAmount } from '@/lib/utils'
 
-const currency = (cents: number) =>
-  new Intl.NumberFormat('en-US', {
-    style: 'currency',
-    currency: 'USD',
-    minimumFractionDigits: 0,
-    maximumFractionDigits: 2,
-  }).format(cents / 100)
 const CELL = 'border-b border-border px-3 py-2.5 text-left align-middle'
 const LABEL = `${CELL} sticky left-0 z-10 bg-background font-normal text-muted-foreground`
 const PLAN_ICONS = [Wallet, Layers, Users]
@@ -144,7 +144,7 @@ function UsageFunding({ plan }: { plan: Plan }) {
   const cents = plan.includedQuotaCents
   if (cents === null) return 'Unlimited'
   if (!Number.isSafeInteger(cents) || cents < 0) return <UnspecifiedValue />
-  return `${currency(cents)} included quota, then wallet`
+  return `${formatPlanAmount(cents)} included quota, then wallet`
 }
 
 function ComparisonRow({ label, children }: { label: string; children: ReactNode }) {
@@ -193,7 +193,8 @@ export function PlanComparison({
         Custom
       </div>
       <div className="plan-price text-em">By agreement</div>
-      <Button asChild variant="outline">
+      <p className="mb-3 text-meta text-muted-foreground">Tailored limits</p>
+      <Button asChild variant="outline" className="w-full">
         <a href={BOXLITE_CONTACT_URL} target="_blank" rel="noopener noreferrer" aria-label="Book a call about Custom">
           Book a call ↗
         </a>
@@ -292,11 +293,19 @@ export function PlanComparison({
                         'Custom'
                       ) : (
                         <>
-                          <span className="text-page font-semibold">{currency(plan.priceMonthlyCents)}</span>
+                          <span className="text-page font-semibold">{formatPlanAmount(plan.priceMonthlyCents)}</span>
                           <span className="text-body text-muted-foreground">/mo</span>
                         </>
                       )}
                     </div>
+                    <p className="mb-3 min-h-[18px] text-meta font-medium text-primary">
+                      {index === 0 && 'Wallet funded'}
+                      {!legacy &&
+                        index > 0 &&
+                        plan.includedQuotaCents != null &&
+                        plan.includedQuotaCents > 0 &&
+                        `${formatPlanAmount(plan.includedQuotaCents)} included usage`}
+                    </p>
                     <div className="flex flex-wrap items-center gap-1">
                       {cta.kind === 'retired' ? null : !priceMatches && canManage && !cta.disabled ? (
                         <Button asChild variant="outline" className="px-2">
@@ -319,7 +328,7 @@ export function PlanComparison({
                           className={
                             cta.kind === 'current'
                               ? 'px-0 disabled:opacity-100 disabled:text-primary'
-                              : 'px-2 disabled:opacity-100'
+                              : 'w-full px-2 disabled:opacity-100'
                           }
                           variant={
                             !canManage || cta.disabled ? 'quiet' : cta.kind === 'upgrade' ? 'primary' : 'secondary'
@@ -366,7 +375,7 @@ export function PlanComparison({
                     {includedCents === null ? (
                       'Unlimited'
                     ) : includedCents != null ? (
-                      currency(includedCents)
+                      formatPlanAmount(includedCents)
                     ) : (
                       <UnspecifiedValue />
                     )}
@@ -405,8 +414,7 @@ export function PlanComparison({
                   <ComparisonRow key={row.label} label={row.label}>
                     {columns.map((plan) => {
                       if (!plan) return custom
-                      const value =
-                        isLegacyStarter(plan) && row.legacy ? row.legacy : row.values[planTierIndex(plan.name)]
+                      const value = benefitValue(row, plan)
                       return (
                         <td key={plan.id} className={CELL}>
                           {value === 'Included' && (

@@ -10,11 +10,12 @@ import { ArrowRightIcon, Layers } from '@/components/ui/icon'
 import { Spinner } from '@/components/ui/spinner'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
 import { useKeepPlanMutation } from '@/hooks/mutations/useKeepPlanMutation'
+import { useBillingWritePending } from '@/hooks/queries/billingQueries'
 import { useUsagePricesQuery } from '@/hooks/queries/useUsagePricesQuery'
 import { useIsMobile } from '@/hooks/use-mobile'
 import { formatPriceCents } from '@/lib/box-price'
 import { handleApiError } from '@/lib/error-handling'
-import { formatAmount, formatWholeDollars } from '@/lib/utils'
+import { formatAmount, formatPlanAmount } from '@/lib/utils'
 import { differenceInCalendarDays, format, fromUnixTime } from 'date-fns'
 import { toast } from 'sonner'
 import { SubscriptionCancellationAction } from './SubscriptionCancellation'
@@ -63,7 +64,7 @@ export function CycleOverview({
               </span>
               {plan && catalogPlan?.priceMonthlyCents != null && (
                 <span className="font-mono text-em tabular-nums text-muted-foreground">
-                  {formatWholeDollars(catalogPlan.priceMonthlyCents)}/mo
+                  {formatPlanAmount(catalogPlan.priceMonthlyCents)}/mo
                 </span>
               )}
               {activeTrial && (
@@ -94,7 +95,7 @@ export function CycleOverview({
           </div>
         </div>
         <div className="flex flex-wrap items-center justify-between gap-4 p-4 sm:p-5">
-          <Metric label="Credit Balance" value={formatAmount(wallet.balanceCents)} />
+          <Metric label="Settled credit balance" value={formatAmount(wallet.balanceCents)} />
           {onViewWallet && (
             <AsciiButton size="sm" onClick={onViewWallet}>
               View wallet <ArrowRightIcon aria-hidden="true" />
@@ -235,6 +236,7 @@ function KeepPlanButton({
   planId: string
 }) {
   const keepPlan = useKeepPlanMutation()
+  const planWritePending = useBillingWritePending('plan', organizationId)
 
   const handleKeep = async () => {
     try {
@@ -253,7 +255,7 @@ function KeepPlanButton({
     <AsciiButton
       size="sm"
       className="h-auto min-h-7 max-w-full whitespace-normal"
-      disabled={keepPlan.isPending}
+      disabled={keepPlan.isPending || planWritePending}
       onClick={handleKeep}
     >
       {keepPlan.isPending && <Spinner className="size-3.5" />}

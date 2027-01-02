@@ -63,20 +63,18 @@ impl BoxImpl {
         network.ok_or_else(|| BoxliteError::Unsupported("box networking is disabled".into()))
     }
 
-    pub(super) async fn apply_outbound(&self, policy: OutboundNetworkConfig) -> BoxliteResult<()> {
-        policy.validate_write()?;
-        let lock_id = self.state.read().lock_id.ok_or_else(|| {
-            BoxliteError::Internal(format!("box {} is missing lock_id", self.id()))
-        })?;
-        let guard = OwnedLockGuard::new_async(self.runtime.lock_manager.retrieve(lock_id)?).await;
+    pub(super) async fn running_outbound(
+        &self,
+    ) -> BoxliteResult<(OwnedLockGuard, BoxState, Option<String>)> {
+        let guard = self.acquire_operation_lock().await?;
         let store = self.runtime.box_manager.store().clone();
         let id = self.id().to_string();
         let origin = self.origin;
         let pid_file = self.layout.pid_file_path();
-        let (store, id, current, control) = tokio::task::spawn_blocking(move || {
+        let (current, control) = tokio::task::spawn_blocking(move || {
             let (current, control) = store.prepare_outbound(&id, false)?;
             origin.check(&current, &pid_file)?;
-            Ok::<_, BoxliteError>((store, id, current, control))
+            Ok::<_, BoxliteError>((current, control))
         })
         .await
         .map_err(|error| BoxliteError::Database(format!("outbound preflight failed: {error}")))??;
@@ -94,8 +92,29 @@ impl BoxImpl {
                 "outbound policy updates require a running box".into(),
             ));
         }
-        let backend = self.outbound_backend(&effective)?;
-        if matches!(origin, HandleOrigin::Recovered(..)) {
+        Ok((guard, effective, control))
+    }
+
+    pub(super) async fn apply_outbound(&self, policy: OutboundNetworkConfig) -> BoxliteResult<()> {
+        policy.validate_write()?;
+        let (guard, current, control) = self.running_outbound().await?;
+        self.replace_outbound_locked(guard, current, control, policy)
+            .await
+            .map(drop)
+    }
+
+    // A retried unbind must keep the same boot locked through the final bridge read.
+    pub(super) async fn replace_outbound_locked(
+        &self,
+        guard: OwnedLockGuard,
+        current: BoxState,
+        control: Option<String>,
+        policy: OutboundNetworkConfig,
+    ) -> BoxliteResult<OwnedLockGuard> {
+        let store = self.runtime.box_manager.store().clone();
+        let id = self.id().to_string();
+        let backend = self.outbound_backend(&current)?;
+        if matches!(self.origin, HandleOrigin::Recovered(..)) {
             crate::net::gvproxy::link::verify_recovered(
                 &self.layout.net_backend_socket_path(),
                 &id,
@@ -150,7 +169,7 @@ impl BoxImpl {
                 barrier.wait().await;
                 barrier.wait().await;
             }
-            let (result, policy, _ownership) = tokio::task::spawn_blocking(move || {
+            let (result, policy, (guard, _runtime)) = tokio::task::spawn_blocking(move || {
                 let result = store.persist_outbound(&id, &policy, &current, control.as_deref());
                 (result, policy, ownership)
             })
@@ -161,7 +180,7 @@ impl BoxImpl {
             match result {
                 Ok(()) => {
                     state.write().outbound_policy = Some(policy);
-                    Ok(())
+                    Ok(guard)
                 }
                 Err(SaveError::NotApplied(error)) => {
                     Err(

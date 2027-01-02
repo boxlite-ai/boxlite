@@ -127,12 +127,8 @@ impl FilesInterface {
         let dest = dest_path.to_string();
         let cid = container_id.unwrap_or_default().to_string();
 
-        // tonic client-streaming yields the message directly (no per-item
-        // `Result`); a mid-stream error is signalled by ending the stream, and
-        // the guest reports the failure in `UploadResponse`. The generator
-        // parks the first source-stream error in a shared slot: the guest may
-        // still report success on the truncated archive it received, and the
-        // caller must not see that as a successful copy.
+        // Tonic's request stream cannot yield an error. Signal abort explicitly
+        // and retain the local cause even when an older guest ignores the flag.
         let stream_err: std::sync::Arc<tokio::sync::Mutex<Option<std::io::Error>>> =
             std::sync::Arc::new(tokio::sync::Mutex::new(None));
         let stream_err_slot = stream_err.clone();
@@ -148,23 +144,20 @@ impl FilesInterface {
                             data,
                             mkdir_parents,
                             overwrite,
+                            aborted: false,
                         };
                         first = false;
                     }
                     Err(e) => {
                         *stream_err_slot.lock().await = Some(e);
+                        yield UploadChunk { aborted: true, ..Default::default() };
                         break;
                     }
                 }
             }
         };
 
-        let response = self
-            .client
-            .upload(chunks)
-            .await
-            .map_err(map_tonic_err)?
-            .into_inner();
+        let response = self.client.upload(chunks).await;
 
         // Prefer the source-stream failure over the guest's verdict: a pack or
         // read failure (or an explicit abort) must never surface as a
@@ -175,6 +168,7 @@ impl FilesInterface {
             )));
         }
 
+        let response = response.map_err(map_tonic_err)?.into_inner();
         if response.success {
             Ok(())
         } else {
@@ -269,7 +263,7 @@ fn map_tonic_err(err: tonic::Status) -> BoxliteError {
         tonic::Code::NotFound => BoxliteError::NotFound(message),
         tonic::Code::AlreadyExists => BoxliteError::AlreadyExists(message),
         tonic::Code::ResourceExhausted => BoxliteError::ResourceExhausted(message),
-        _ => BoxliteError::Internal(err.to_string()),
+        _ => BoxliteError::Internal(message),
     }
 }
 
@@ -345,13 +339,18 @@ mod tests {
         assert_eq!(error.http().0, 429);
     }
 
-    /// Anything the guest did not classify stays a server fault, and keeps the
-    /// full status text so the code is not lost.
+    /// Preserve the server failure without reflecting internal transport headers.
     #[test]
     fn unclassified_status_stays_internal() {
-        let error = map_tonic_err(Status::internal("failed to create temp file"));
+        let mut status = Status::internal("failed to create temp file");
+        status
+            .metadata_mut()
+            .insert("x-private", "hidden".parse().unwrap());
+        let error = map_tonic_err(status);
 
-        assert!(matches!(error, BoxliteError::Internal(_)));
+        assert!(
+            matches!(&error, BoxliteError::Internal(message) if message == "failed to create temp file")
+        );
         assert_eq!(error.http().0, 500);
     }
 

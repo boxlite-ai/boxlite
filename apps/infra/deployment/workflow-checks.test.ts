@@ -83,6 +83,8 @@ for (const [name, job, runner] of [
   ['test.yml', 'nix', 'boxlite-4vcpu-16gbmem-64gbdisk'],
   ['test.yml', 'serve-rest-e2e', 'boxlite-4vcpu-16gbmem-64gbdisk'],
   ['build-box-images.yml', 'build', 'boxlite-4vcpu-16gbmem-64gbdisk'],
+  ['perf-cloud.yml', 'tti', 'boxlite-4vcpu-8gbmem-30gbdisk'],
+  ['perf-blbench.yml', 'blbench', 'boxlite-4vcpu-8gbmem-30gbdisk'],
 ] as const) {
   test(`${name}/${job} can switch its qualified BoxLite runner to hosted Ubuntu`, () => {
     assertRunner(workflow(name).jobs[job]['runs-on'], runner)
@@ -129,28 +131,18 @@ for (const [name, job, downloads] of [
   })
 }
 
-test('hosted Lighthouse keeps common Chrome flags and enables the system sandbox helper', t => {
+test('only GitHub-hosted Lighthouse selects system Chrome and leaves sandbox flags alone', () => {
   const step = workflow('test.yml').jobs.dashboard.steps.find((step: any) => step.id === 'quality')
-  const root = mkdtempSync(join(tmpdir(), 'dashboard-launcher-'))
-  t.after(() => rmSync(root, { recursive: true, force: true }))
-  const launcher = join(root, 'apps/node_modules/chrome-launcher')
-  mkdirSync(launcher, { recursive: true })
-  writeFileSync(join(launcher, 'index.js'), 'exports.Launcher = { defaultFlags: () => ["--mute-audio", "--no-first-run"] }')
   const record = `make() {
     printf '%s\\n' "$@"
     env | grep -E '^(CHROME_DEVEL_SANDBOX|LHCI_)' | sort
   }`
-  const hosted = [
-    'CHROME_DEVEL_SANDBOX=/opt/google/chrome/chrome-sandbox',
-    'LHCI_SETTINGS__CHROME_FLAGS=--mute-audio --no-first-run --disable-dev-shm-usage',
-    'LHCI_SETTINGS__CHROME_IGNORE_DEFAULT_FLAGS=true',
-  ]
   for (const runner of ['github-hosted', 'self-hosted']) {
     const result = spawnSync('bash', ['-e', '-c', record + '\n' + step.run], {
-      cwd: root, env: { PATH: process.env.PATH, RUNNER_ENVIRONMENT: runner }, encoding: 'utf8', timeout: 5000,
+      cwd: REPO_ROOT, env: { PATH: process.env.PATH, RUNNER_ENVIRONMENT: runner }, encoding: 'utf8', timeout: 5000,
     })
     assert.equal(result.status, 0, result.stderr)
-    const expected = runner === 'github-hosted' ? hosted : []
+    const expected = runner === 'github-hosted' ? ['LHCI_CHROME_PATH=/usr/bin/google-chrome'] : []
     assert.deepEqual(result.stdout.trim().split('\n'), ['test:apps:dashboard:quality', ...expected], runner)
   }
 })

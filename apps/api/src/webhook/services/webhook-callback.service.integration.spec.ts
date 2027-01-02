@@ -43,6 +43,7 @@ integration('Organization callback with PostgreSQL, Redis and the Svix SDK', () 
   let endpoints: { id: string; url: string; uid?: string; filterTypes?: string[] }[]
   let sensitive: string[]
   let failure: number
+  let sendFailure: number
   let attempt: MessageStatus | undefined
   let messages: unknown[]
   const calls: { route: string; body: unknown; query: URLSearchParams; key?: string }[] = []
@@ -77,6 +78,7 @@ integration('Organization callback with PostgreSQL, Redis and the Svix SDK', () 
       case 'GET /endpoint/ep_1/secret':
         return reply({ key: 'whsec_test' })
       case 'POST /endpoint/ep_1/send-example':
+        if (sendFailure) return reply({ detail: 'private upstream detail' }, sendFailure)
         return reply({ id: 'msg_test', eventType: body.eventType }, 202)
       case 'GET /endpoint/ep_1/msg':
         if (failure) return reply({ detail: 'private upstream detail' }, failure)
@@ -139,6 +141,7 @@ integration('Organization callback with PostgreSQL, Redis and the Svix SDK', () 
     endpoints = []
     sensitive = []
     failure = 0
+    sendFailure = 0
     attempt = undefined
     messages = []
     calls.length = 0
@@ -146,6 +149,8 @@ integration('Organization callback with PostgreSQL, Redis and the Svix SDK', () 
     await db.query('DELETE FROM organization')
     await db.query('INSERT INTO organization VALUES ($1)', [org.id])
   })
+
+  afterEach(() => jest.restoreAllMocks())
 
   afterAll(async () => {
     if (server.listening) await new Promise<void>((resolve) => server.close(() => resolve()))
@@ -284,28 +289,115 @@ integration('Organization callback with PostgreSQL, Redis and the Svix SDK', () 
     await expect(result()).rejects.toMatchObject({ status: 404 })
   })
 
-  it.each([401, 403, 404, 422, 429, 503])(
-    'rechecks only the original message after Svix returns HTTP %i',
-    async (code) => {
-      await service.save(org, first)
-      const test = await service.test(org)
-      const result = () => service.result(org.id, test.testId)
-      failure = code
-      const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined)
-      try {
-        await expect(result()).rejects.toMatchObject({ status: 503 })
-        expect(warn).toHaveBeenCalledWith(expect.stringContaining(`HTTP ${code}`))
-        expect(JSON.stringify(warn.mock.calls)).not.toMatch(/private|https:|whsec_/)
-      } finally {
-        warn.mockRestore()
-      }
-      failure = 0
-      attempt = MessageStatus.Success
-      await expect(result()).resolves.toEqual({ ...test, status: 'success', httpStatus: 204, durationMs: 15 })
-      expect(calls.some((c) => c.route.startsWith('GET /attempt/endpoint/'))).toBe(false)
-      expect(calls.filter((c) => c.route.endsWith('/send-example'))).toHaveLength(1)
-    },
-  )
+  it.each([401, 403, 422, 429, 503])('rechecks only the original message after Svix returns HTTP %i', async (code) => {
+    await service.save(org, first)
+    const test = await service.test(org)
+    const result = () => service.result(org.id, test.testId)
+    failure = code
+    const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined)
+    try {
+      await expect(result()).rejects.toMatchObject({ status: 503 })
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining(`HTTP ${code}`))
+      expect(JSON.stringify(warn.mock.calls)).not.toMatch(/private|https:|whsec_/)
+    } finally {
+      warn.mockRestore()
+    }
+    failure = 0
+    attempt = MessageStatus.Success
+    await expect(result()).resolves.toEqual({ ...test, status: 'success', httpStatus: 204, durationMs: 15 })
+    expect(calls.some((c) => c.route.startsWith('GET /attempt/endpoint/'))).toBe(false)
+    expect(calls.filter((c) => c.route.endsWith('/send-example'))).toHaveLength(1)
+  })
+
+  it('keeps a fresh test pending while Svix cannot yet see its message', async () => {
+    await service.save(org, first)
+    const sent = Date.now()
+    let now = sent
+    jest.spyOn(Date, 'now').mockImplementation(() => now)
+    const test = await service.test(org)
+    const result = () => service.result(org.id, test.testId)
+    // Three misses before the first attempt becomes visible.
+    for (const offset of [2_100, 4_000, 6_100]) {
+      now = sent + offset
+      failure = 404
+      expect(await result()).toEqual(test)
+    }
+    failure = 0
+    attempt = MessageStatus.Pending
+    now = sent + 8_500
+    expect(await result()).toEqual(test)
+    attempt = MessageStatus.Success
+    now = sent + 10_600
+    expect(await result()).toEqual({ ...test, status: 'success', httpStatus: 204, durationMs: 15 })
+    expect(calls.filter((c) => c.route.endsWith('/send-example'))).toHaveLength(1)
+  })
+
+  it('ends the wait at the grace boundary and never extends it by polling', async () => {
+    await service.save(org, first)
+    const sent = Date.now()
+    let now = sent
+    jest.spyOn(Date, 'now').mockImplementation(() => now)
+    const test = await service.test(org)
+    const result = () => service.result(org.id, test.testId)
+    const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined)
+    failure = 404
+    for (const offset of [5_000, 10_000, 14_999]) {
+      now = sent + offset
+      expect(await result()).toEqual(test)
+    }
+    now = sent + 15_000
+    await expect(result()).rejects.toMatchObject({ status: 404, message: 'Svix has no record of this webhook test.' })
+    now = sent + 40_000
+    await expect(result()).rejects.toMatchObject({ status: 404 })
+    expect(warn.mock.calls.map((call) => call[0])).toEqual([
+      expect.stringMatching(/HTTP 404 after \d+ms, sent 15000ms ago$/),
+      expect.stringMatching(/HTTP 404 after \d+ms, sent 40000ms ago$/),
+    ])
+    // A test record that predates stored send times gets no grace.
+    jest.spyOn(Date, 'now').mockRestore()
+    const [key] = await redis.keys(`webhook:test:${org.id}:*:${test.testId}`)
+    expect(await redis.get(key)).toBe('msg_test')
+    await redis.del(`${key}:sentAt`)
+    failure = 404
+    await expect(result()).rejects.toMatchObject({ status: 404, message: 'Svix has no record of this webhook test.' })
+  })
+
+  it('does not turn an upstream outage during the grace into pending', async () => {
+    await service.save(org, first)
+    const now = Date.now() + 3_000
+    jest.spyOn(Date, 'now').mockImplementation(() => now)
+    const test = await service.test(org)
+    failure = 503
+    const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined)
+    await expect(service.result(org.id, test.testId)).rejects.toMatchObject({ status: 503 })
+    expect(warn).toHaveBeenCalledWith(expect.stringMatching(/HTTP 503\) after \d+ms$/))
+    failure = 404
+    await expect(service.result(org.id, test.testId)).resolves.toEqual(test)
+  })
+
+  it('answers a configuration mismatch with a local 404 during the grace', async () => {
+    await service.save(org, first)
+    const test = await service.test(org)
+    failure = 404
+    expect(await service.result(org.id, test.testId)).toEqual(test)
+    await service.save(org, second)
+    calls.length = 0
+    await expect(service.result(org.id, test.testId)).rejects.toMatchObject({ status: 404 })
+    await expect(service.result(randomUUID(), test.testId)).rejects.toMatchObject({ status: 404 })
+    await expect(service.result(org.id, randomUUID())).rejects.toMatchObject({ status: 404 })
+    expect(calls).toEqual([])
+  })
+
+  it('logs a failed test send without exposing upstream details', async () => {
+    await service.save(org, first)
+    sendFailure = 503
+    const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined)
+    await expect(service.test(org)).rejects.toMatchObject({ status: 503 })
+    expect(warn).toHaveBeenCalledTimes(1)
+    expect(warn.mock.calls[0][0]).toMatch(/test send failed for webhook test .* \(HTTP 503\) after \d+ms$/)
+    expect(JSON.stringify(warn.mock.calls)).not.toMatch(/private|https:|whsec_/)
+    expect(await redis.keys('webhook:test:' + org.id + ':*')).toEqual([])
+  })
 
   it('imports an existing simple endpoint without issuing writes and preserves its ID', async () => {
     endpoints = [{ id: 'ep_1', url: first }]

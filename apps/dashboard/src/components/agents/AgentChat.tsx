@@ -1,5 +1,5 @@
 // Copyright 2026 BoxLite AI · SPDX-License-Identifier: AGPL-3.0
-import { useRef, useState, type FormEvent, type KeyboardEvent, type ReactNode } from 'react'
+import { useRef, useState, type FormEvent, type KeyboardEvent, type ReactNode, type RefObject } from 'react'
 import {
   AssistantRuntimeProvider,
   ComposerPrimitive,
@@ -19,7 +19,7 @@ import {
   DropdownMenuRadioItem,
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu'
-import { ArrowDown, ChevronDown, Paperclip, Pencil, X } from '@/components/ui/icon'
+import { ArrowDown, ArrowUp, ChevronDown, Paperclip, Pencil, X } from '@/components/ui/icon'
 import { LocalStorageKey } from '@/enums/LocalStorageKey'
 import { getLocalStorageItem, setLocalStorageItem } from '@/lib/local-storage'
 import { messageComponents } from './AgentBlocks'
@@ -72,6 +72,7 @@ function QueuedMessages({
   actions: ChatActions
   takeBack: (item: QueuedMessage, edit: boolean) => Promise<void>
 }) {
+  const sendDisabled = useAuiState((state) => state.thread.isSendDisabled)
   const [taking, setTaking] = useState(false)
   const take = async (item: QueuedMessage, edit: boolean) => {
     setTaking(true)
@@ -81,22 +82,24 @@ function QueuedMessages({
   return (
     <ul
       aria-label="Queued messages"
-      className="mx-3 divide-y divide-border rounded-t-control border border-b-0 border-border bg-muted text-meta"
+      className="mx-2 max-h-[16dvh] min-h-10 shrink-[3] divide-y divide-border overflow-y-auto rounded-t-control border border-b-0 border-border bg-muted text-meta"
     >
       {queue.map((item) => {
-        const unsent = item.id === 'sending'
+        const disabled = sendDisabled || taking || item.id === 'sending'
         return (
-          <li key={item.id} className="flex items-center gap-1 px-3 py-1.5">
+          <li key={item.id} className="flex items-center gap-1 px-2 py-1.5 sm:px-3">
             <span className="mr-1 shrink-0 text-muted-foreground">
               {waiting ? 'Waiting' : item.steering ? 'At the next step' : 'Next'}
             </span>
-            <span className="min-w-0 flex-1 truncate py-1">{item.text}</span>
+            <span className="min-w-0 flex-1 truncate py-1" title={item.text}>
+              {item.text}
+            </span>
             {(waiting || !item.steering) && (
               <Button
                 size="sm"
                 variant="quiet"
                 title={waiting ? undefined : SEND_NOW}
-                disabled={unsent || taking}
+                disabled={disabled}
                 onClick={() => actions.promote(item.id)}
               >
                 Send now
@@ -108,7 +111,7 @@ function QueuedMessages({
                 variant="quiet"
                 aria-label="Edit message"
                 title="Edit"
-                disabled={unsent || taking}
+                disabled={disabled}
                 onClick={() => void take(item, true)}
               >
                 <Pencil />
@@ -119,7 +122,7 @@ function QueuedMessages({
               variant="quiet"
               aria-label="Remove message"
               title="Remove"
-              disabled={unsent || taking}
+              disabled={disabled}
               onClick={() => void take(item, false)}
             >
               <X />
@@ -132,6 +135,7 @@ function QueuedMessages({
 }
 
 function Composer({
+  inputRef,
   working,
   waiting,
   reachable,
@@ -145,6 +149,7 @@ function Composer({
   actions,
   settings,
 }: {
+  inputRef?: RefObject<HTMLTextAreaElement | null>
   working: boolean
   waiting?: boolean
   reachable?: boolean
@@ -160,17 +165,18 @@ function Composer({
   settings?: ReactNode
 }) {
   const aui = useAui()
-  const empty = useAuiState((state) => state.composer.isEmpty) && !files.length
+  const blocked = useAuiState((state) => state.thread.isSendDisabled || (state.composer.isEmpty && !files.length))
   const [followUp, setFollowUp] = useFollowUp()
   const [refused, setRefused] = useState(false)
-  const field = useRef<HTMLTextAreaElement>(null)
+  const ownField = useRef<HTMLTextAreaElement>(null)
+  const field = inputRef ?? ownField
   const picker = useRef<HTMLInputElement>(null)
   const byEnter: FollowUp = queues ? followUp : 'steer'
   const steers = working && byEnter === 'steer'
 
   const submit = (how = byEnter) => {
     const steer = working && how === 'steer'
-    if (empty || (steer && !reachable)) return
+    if (blocked || (steer && !reachable)) return
     // A failed upload returns its files beside those attached meanwhile.
     if (files.length > MAX_FILES) return setRefused(true)
     if (files.length) attach()
@@ -212,10 +218,13 @@ function Composer({
           event.preventDefault()
           add(event.dataTransfer.files)
         }}
-        className="rounded-surface border border-border bg-card p-3 focus-within:border-border-selected"
+        className="agent-composer flex min-h-24 flex-col overflow-y-auto py-2"
       >
         {files.length > 0 && (
-          <ul aria-label="Attached files" className="mb-2 flex flex-wrap gap-1.5 text-meta">
+          <ul
+            aria-label="Attached files"
+            className="mb-2 flex max-h-[14dvh] min-h-9 shrink-[2] flex-wrap gap-1.5 overflow-y-auto p-1 text-meta"
+          >
             {files.map((file, index) => (
               <li
                 key={index}
@@ -258,9 +267,9 @@ function Composer({
           maxRows={12}
           aria-label="Message"
           placeholder={working ? 'Add a follow-up' : 'Reply to your agent'}
-          className="block w-full resize-none bg-transparent p-1 text-body placeholder:text-muted-foreground focus:outline-none"
+          className="block max-h-[24dvh] min-h-8 w-full resize-none bg-transparent px-1.5 py-1 text-body leading-relaxed placeholder:text-muted-foreground focus:outline-none"
         />
-        <div className="mt-1 flex flex-wrap items-center gap-2">
+        <div className="agent-composer-tools gap-1.5 sm:gap-2">
           <input
             ref={picker}
             type="file"
@@ -276,7 +285,7 @@ function Composer({
           <Button
             type="button"
             size="icon-sm"
-            variant="quiet"
+            variant="outline"
             aria-label="Attach files"
             title="Attach files"
             onClick={() => picker.current?.click()}
@@ -284,26 +293,28 @@ function Composer({
             <Paperclip />
           </Button>
           {settings}
-          {working && (
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              disabled={stopping || !reachable}
-              onClick={() => actions.stop()}
-            >
-              {stopping ? 'Stopping…' : 'Stop'}
-            </Button>
-          )}
           <div className="ml-auto flex">
+            {working && (
+              <Button
+                type="button"
+                variant="quiet-danger"
+                size="sm"
+                className="mr-2"
+                disabled={stopping || !reachable}
+                onClick={() => actions.stop()}
+              >
+                {stopping ? 'Stopping…' : 'Stop'}
+              </Button>
+            )}
             <Button
               type="submit"
               size="sm"
               className={working && queues ? 'rounded-r-none' : undefined}
-              disabled={empty || (steers && !reachable)}
+              disabled={blocked || (steers && !reachable)}
               title={steers ? SEND_NOW : undefined}
             >
               {working ? FOLLOW_UPS[byEnter].label : 'Send'}
+              {!working && <ArrowUp aria-hidden />}
             </Button>
             {working && queues && (
               <DropdownMenu>
@@ -354,6 +365,8 @@ export function AgentChat({
   notice,
   settings,
   readOnly,
+  inputRef,
+  sendDisabled,
 }: {
   messages: ThreadMessageLike[]
   /** Whether a message can wait for the current turn to end. */
@@ -373,6 +386,8 @@ export function AgentChat({
   /** Choices for the next message, beside the text field. */
   settings?: ReactNode
   readOnly?: boolean
+  inputRef?: RefObject<HTMLTextAreaElement | null>
+  sendDisabled?: boolean
 }) {
   const [files, setFiles] = useState<File[]>([])
   /** What the message now being sent looked like before its files became paths. */
@@ -404,6 +419,7 @@ export function AgentChat({
     messages,
     convertMessage: asIs,
     isRunning: working,
+    isSendDisabled: sendDisabled,
     onNew: (message) => deliver(actions.send, message),
     onCancel: actions.stop,
     queue: {
@@ -423,12 +439,12 @@ export function AgentChat({
           tabIndex={0}
           role="region"
           aria-label="Conversation"
-          className="min-h-0 flex-1 overflow-y-auto focus-visible:outline-ring"
+          className="min-h-0 flex-1 overflow-y-auto focus-visible:-outline-offset-2"
         >
-          <div className="mx-auto grid max-w-3xl grid-cols-1 gap-6 px-4 py-6">
+          <div className="mx-auto grid max-w-3xl grid-cols-1 gap-5 px-4 py-5 [@media(max-height:600px)]:gap-2 [@media(max-height:600px)]:py-2">
             {before}
             <ThreadPrimitive.Messages components={messageComponents} />
-            {/* Keeps its height when empty, so the conversation does not jump as a turn starts or ends. */}
+            {/* Reserve the progress line so the conversation stays still when a turn ends. */}
             <p role="status" className="flex h-5 items-center gap-2 text-meta text-muted-foreground">
               {progress && (
                 <>
@@ -439,24 +455,28 @@ export function AgentChat({
             </p>
           </div>
         </ThreadPrimitive.Viewport>
-        <div className="relative mx-auto w-full max-w-3xl px-4 pb-4">
+        {/* Leave room for the conversation even when the queue, attachments and draft all grow. */}
+        <div className="relative mx-auto flex max-h-[72%] w-full max-w-3xl flex-col px-3 pb-3">
           <ThreadPrimitive.ScrollToBottom asChild>
             <Button
               size="icon-sm"
               variant="outline"
               aria-label="Go to the latest message"
-              className="absolute -top-10 left-1/2 -translate-x-1/2 bg-background disabled:hidden"
+              className="absolute -top-10 left-1/2 -translate-x-1/2 rounded-full border-border-selected bg-card disabled:hidden"
             >
               <ArrowDown />
             </Button>
           </ThreadPrimitive.ScrollToBottom>
-          {notice}
-          {!readOnly && (
-            <Composer
-              {...{ queues, working, waiting, reachable, stopping, queue, files, setFiles, attach, putBack, actions }}
-              settings={settings}
-            />
-          )}
+          <div className="flex min-h-0 flex-col overflow-y-auto p-1">
+            {notice}
+            {!readOnly && (
+              <Composer
+                inputRef={inputRef}
+                {...{ queues, working, waiting, reachable, stopping, queue, files, setFiles, attach, putBack, actions }}
+                settings={settings}
+              />
+            )}
+          </div>
         </div>
       </ThreadPrimitive.Root>
     </AssistantRuntimeProvider>

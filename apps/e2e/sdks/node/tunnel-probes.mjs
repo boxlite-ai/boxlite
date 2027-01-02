@@ -16,28 +16,54 @@ export async function read(socket, size) {
   }
 }
 
-export async function readHttp(socket) {
+function readFailure(context, cause) {
+  // A stalled or failed close can hide the exception. Log only fixture metadata before cleanup.
+  console.error(`Tunnel read failed: ${context}`)
+  return new Error(`${context}: ${cause.message}`, { cause })
+}
+
+export async function readHttp(socket, { request, expectedBody }) {
   let response = Buffer.alloc(0)
-  for (;;) {
-    const chunk = await read(socket, 64 * 1024)
-    assert(chunk.length, 'tunnel closed before the complete HTTP response')
-    response = Buffer.concat([response, chunk])
-    assert(response.length <= 8 * 1024 * 1024, 'HTTP response exceeds probe limit')
-    const boundary = response.indexOf('\r\n\r\n')
-    if (boundary < 0) {
-      assert(response.length <= 65536, 'HTTP headers exceed probe limit')
-      continue
-    }
-    const headers = response.subarray(0, boundary).toString('latin1')
-    assert.match(headers, /^HTTP\/1\.[01] 200 /)
-    const lengths = [...headers.matchAll(/^content-length:\s*(\d+)\s*$/gim)]
-    assert.equal(lengths.length, 1, 'expected one Content-Length')
-    const size = boundary + 4 + Number(lengths[0][1])
-    assert(size <= 8 * 1024 * 1024, 'declared response exceeds probe limit')
-    if (response.length >= size) {
-      assert.equal(response.length, size, 'unexpected bytes after HTTP response')
+  let bodyStart
+  let declared
+  try {
+    for (;;) {
+      const chunk = await read(socket, 64 * 1024)
+      if (!chunk.length) throw new Error('tunnel closed before the complete HTTP response')
+      response = Buffer.concat([response, chunk])
+      assert(response.length <= 8 * 1024 * 1024, 'HTTP response exceeds probe limit')
+      if (bodyStart === undefined) {
+        const boundary = response.indexOf('\r\n\r\n')
+        if (boundary < 0) {
+          assert(response.length <= 65536, 'HTTP headers exceed probe limit')
+          continue
+        }
+        bodyStart = boundary + 4
+        const headers = response.subarray(0, boundary).toString('latin1')
+        assert(/^HTTP\/1\.[01] 200 /.test(headers), 'guest HTTP status was not 200')
+        const lengths = [...headers.matchAll(/^content-length:\s*(\d+)\s*$/gim)]
+        assert.equal(lengths.length, 1, 'expected one Content-Length')
+        declared = Number(lengths[0][1])
+        assert(bodyStart + declared <= 8 * 1024 * 1024, 'declared response exceeds probe limit')
+      }
+      if (response.length < bodyStart + declared) continue
+      assert.equal(response.length, bodyStart + declared, 'unexpected bytes after HTTP response')
+      assert(response.subarray(bodyStart).equals(expectedBody), 'guest HTTP body mismatch')
       return response
     }
+  } catch (cause) {
+    const received = bodyStart === undefined ? 0 : response.length - bodyStart
+    throw readFailure(`${request}: declared=${declared ?? 'unknown'} received=${received}`, cause)
+  }
+}
+
+async function readWebSocket(socket, size, phase) {
+  try {
+    const chunk = await read(socket, size)
+    assert(chunk.length, `WebSocket closed before ${phase}`)
+    return chunk
+  } catch (cause) {
+    throw readFailure(`GET /ws: ${phase}`, cause)
   }
 }
 
@@ -51,8 +77,7 @@ export async function websocketEcho(socket, marker) {
   )
   let headers = Buffer.alloc(0)
   while (!headers.includes('\r\n\r\n')) {
-    const chunk = await read(socket, 4096)
-    assert(chunk.length, 'WebSocket closed before upgrade')
+    const chunk = await readWebSocket(socket, 4096, 'upgrade')
     headers = Buffer.concat([headers, chunk])
     assert(headers.length <= 65536, 'WebSocket headers exceed probe limit')
   }
@@ -74,8 +99,7 @@ export async function websocketEcho(socket, marker) {
   async function exact(size) {
     let bytes = Buffer.alloc(0)
     while (bytes.length < size) {
-      const chunk = await read(socket, size - bytes.length)
-      assert(chunk.length, 'WebSocket closed before echo')
+      const chunk = await readWebSocket(socket, size - bytes.length, 'echo')
       bytes = Buffer.concat([bytes, chunk])
     }
     return bytes

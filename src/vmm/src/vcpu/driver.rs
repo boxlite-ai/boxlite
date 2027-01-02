@@ -40,6 +40,7 @@ struct Worker<'scope, H: X86Vm> {
     ready: Option<Receiver<Kick<H>>>,
     kick: Option<Kick<H>>,
     retire: Arc<AtomicBool>,
+    detached_done: Option<Arc<AtomicBool>>,
 }
 
 impl<H: X86Vm> Worker<'_, H> {
@@ -50,6 +51,14 @@ impl<H: X86Vm> Worker<'_, H> {
             self.kick = Some(kick);
             self.ready = None;
         }
+    }
+
+    fn is_detached_ready(&self) -> bool {
+        self.thread.is_finished()
+            || self
+                .detached_done
+                .as_ref()
+                .is_some_and(|done| done.load(Ordering::Acquire))
     }
 
     fn join(self, id: u8) -> Result<WorkerOutput<H>> {
@@ -83,13 +92,19 @@ impl<'scope, 'env: 'scope, H: X86Vm> VcpuRun<'scope, 'env, H> {
             let vcpus = self.vcpus;
             let retire = Arc::new(AtomicBool::new(false));
             let worker_retire = Arc::clone(&retire);
+            let detached_done =
+                (id >= self.vcpus.boot_count).then(|| Arc::new(AtomicBool::new(false)));
+            let worker_detached_done = detached_done.clone();
             let (ready, notification) = mpsc::sync_channel(1);
-            let thread = spawn(scope, id, move || vcpus.boot(id, ready, &worker_retire))?;
+            let thread = spawn(scope, id, move || {
+                vcpus.boot(id, ready, &worker_retire, worker_detached_done.as_deref())
+            })?;
             self.slots[usize::from(id)] = Slot::Attached(Worker {
                 thread,
                 ready: Some(notification),
                 kick: None,
                 retire,
+                detached_done,
             });
         }
         Ok(())
@@ -159,7 +174,7 @@ impl<'scope, 'env: 'scope, H: X86Vm> VcpuRun<'scope, 'env, H> {
 
         for id in self.vcpus.boot_count..self.vcpus.max_vcpus {
             let slot = &mut self.slots[usize::from(id)];
-            if matches!(slot, Slot::Attached(worker) if worker.thread.is_finished()) {
+            if matches!(slot, Slot::Attached(worker) if worker.is_detached_ready()) {
                 let Slot::Attached(worker) = mem::replace(slot, Slot::Unavailable) else {
                     unreachable!("the finished worker is attached");
                 };
@@ -236,6 +251,7 @@ impl<'scope, 'env: 'scope, H: X86Vm> VcpuRun<'scope, 'env, H> {
             ready: None,
             kick: None,
             retire,
+            detached_done: None,
         };
         if let Err(mpsc::SendError(detached)) = handoff.send(detached) {
             *slot = Slot::Detached(detached);

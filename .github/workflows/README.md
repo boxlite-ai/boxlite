@@ -28,11 +28,9 @@ Jobs switched from BoxLite use `ubuntu-latest` except for the infrastructure che
 Those use `ubuntu-24.04` because its GNU `mktemp` accepts the non-UTF-8 paths in the firmware cache tests.
 Before upgrading that image, run `make test:unit:scripts` on the candidate image.
 
-The hosted dashboard quality step sets `CHROME_DEVEL_SANDBOX` to `/opt/google/chrome/chrome-sandbox`.
-This lets Lighthouse use the [system sandbox helper](https://chromium.googlesource.com/chromium/src/+/main/docs/security/apparmor-userns-restrictions.md) with Playwright's browser.
-On Linux, [chrome-launcher](https://github.com/GoogleChrome/chrome-launcher/blob/v1.2.3/src/chrome-launcher.ts#L213-L215) adds `--disable-setuid-sandbox` to its shared defaults.
-The step passes those shared defaults and `--disable-dev-shm-usage` directly to Lighthouse so the helper stays enabled.
-Keep these overrides under `LHCI_SETTINGS` to preserve the desktop preset and audit categories.
+On GitHub-hosted Ubuntu, Dashboard Tests sets `LHCI_CHROME_PATH=/usr/bin/google-chrome` for Lighthouse.
+Chrome Stable can use the [Ubuntu AppArmor profile](https://chromium.googlesource.com/chromium/src/+/main/docs/security/apparmor-userns-restrictions.md) for sandboxing without a separate setuid helper.
+Browser journeys use Playwright's Chromium on both runners. Lighthouse also uses that browser on BoxLite workers.
 
 Only the string `true` (case-insensitive) enables the switch for new runs of workflows that read this variable.
 Set it to `false` or delete it to restore the defaults below.
@@ -50,7 +48,7 @@ The connection needs permission to register workers and quota for the requested
 | `boxlite` | Lightweight lint and setup, Python and Node SDK unit tests, Actions and Python CodeQL, plugin package validation, Go SDK release configuration, product release PR classification, tagging and dispatch, status and runtime distribution staging |
 | `boxlite-2vcpu-4gbmem-30gbdisk` | C/C++ CodeQL and Secret Server PostgreSQL integration |
 | `boxlite-2vcpu-8gbmem-30gbdisk` | Dashboard tests and API client drift |
-| `boxlite-4vcpu-8gbmem-30gbdisk` | Go CodeQL autobuild |
+| `boxlite-4vcpu-8gbmem-30gbdisk` | Go CodeQL autobuild, the ComputeSDK startup benchmark and the blbench stage load round |
 | `boxlite-4vcpu-16gbmem-30gbdisk` | Go SDK release checks, Node SDK release tests and Node release packaging |
 | `boxlite-4vcpu-16gbmem-64gbdisk` | JavaScript/TypeScript and Rust CodeQL, Clippy, the shared Linux x64 debug runtime build, REST volume lifecycle E2E, Nix CLI build and boot, Linux x64 C SDK, Node addon, Python wheel and runtime/CLI builds, standalone guest artifacts and the non-publishing multiarch Box image build |
 | GitHub-hosted Ubuntu | CodeRabbit admission, API tests, CI Listener tests, Go SDK coverage, Rust coverage, selected-ref C SDK builds, protected publishing and runner recovery |
@@ -141,7 +139,7 @@ CONFIG                                  ci-config action ◀── lint, test, c
 | --- | --- | --- | --- |
 | `config.yml` | `workflow_call` | call-only | Loads `.github/ci-config.json` before build matrices expand |
 | `lint.yml` | push, PR, merge_group | — | Format and lint per language and for the `apps/` workspace, plus the installer smoke test. `Lint (conclusion)` is the required check |
-| `test.yml` | push, PR, merge_group, weekly, dispatch | — | Drafts report deferred tests. Ready PRs run path-selected SDK tests and combined Rust/CLI coverage. Compact routine matrices and full weekly/manual matrices. Codecov requires 90% patch coverage |
+| `test.yml` | push, PR, merge_group, weekly, dispatch | — | Drafts report deferred tests. Ready PRs run path-selected SDK tests, combined Rust/CLI coverage, and the standalone benchmark crate's units. Compact routine matrices and full weekly/manual matrices. Codecov requires 90% patch coverage |
 | `release-dependency-audit.yml` | PR, merge_group | — | Audits production application dependencies on release version PRs selected by title. Merge groups skip the job |
 | [`coderabbit.yml`](coderabbit.yml) | PR (target), merge_group | — | Reads the CodeRabbit App result for ready PR heads using the workflow on main. Merge groups skip the job |
 | `codeql.yml` | push, PR, dispatch, weekly | — | CodeQL advanced setup, so fork PRs are scanned |
@@ -159,6 +157,7 @@ CONFIG                                  ci-config action ◀── lint, test, c
 | `deploy-release.yml` | dispatch | — | Deploys already-published artifacts for one `X.Y.Z`. Compiles nothing. Retained legacy AWS path |
 | `e2e-cloud.yml` | dispatch, `workflow_call` | yes | End-to-end against a deployed stage: main suite, identity and isolated catalog lanes on `dev`/`stage`, `-m smoke` on `prod`. Run by `deploy-infra` after it applies, or dispatched with a `stage` |
 | [`perf-cloud.yml`](perf-cloud.yml) | dispatch | — | [ComputeSDK's 100-box startup test](../../apps/e2e/README.md#computesdk-startup-benchmark) against `dev`, `stage` or `prod`. Queues with cloud E2E for the same stage. Logs and results are public |
+| [`perf-blbench.yml`](perf-blbench.yml) | stage TTI run, dispatch | — | [blbench's stage load round](../../benchmark/blbench/README.md#deployed-stage-round-perf-blbenchyml) on the same fixed 4 vCPU worker, stage key and queue as the TTI benchmark; chains immediately after a successful stage TTI run |
 | [`auth0-branding.yml`](auth0-branding.yml) | main branding changes, dispatch, published main release | — | [Compares production Auth0 with main](../../apps/infra/docs/identity-and-mail.md#independent-branding-updates). Only changes need a dev browser preview and production approval. |
 | [`dashboard-production.yml`](dashboard-production.yml) | Production API deployment, daily, dispatch | yes | [Checks Console sign-in and reports live mobile and desktop measurements](#production-dashboard-checks). |
 | `mdeploy-all.yml` | dispatch, `workflow_call` | yes | Dev/stage accept SHA/PR and custom workflow branches. All stages import stable releases by digest. Prod requires main. |
@@ -591,12 +590,23 @@ branch after this workflow is deployed. The handler job `Update author review st
 only reports whether event processing succeeded; it is not the acknowledgment.
 
 Post `/recheck-author-review` as a PR comment to initialize existing PRs or retry a failed
-handler. Any new non-bot PR comment rechecks live state without acknowledging the diff.
-Comment events run the default-branch workflow; rechecks cannot select a modified branch
-workflow. Bot instruction edits and deletions are reconciled too.
-The bot comment includes the exact command the author must post. No fork branch writes,
-extra GitHub App, or personal token are needed. The workflow runs only the immutable
-upstream revision in `AGENT_TOOLING_REV`; update that pin through a reviewed PR.
+handler.
+
+- Any new non-bot PR comment rechecks live state without acknowledging the diff.
+- Comment events run the default-branch workflow; rechecks cannot select a modified branch
+  workflow.
+- Bot instruction edits and deletions are reconciled too.
+
+Only the human PR author can acknowledge:
+
+- While a reply is needed, the bot comment shows the exact command the author must post.
+- After acknowledgment, the comment shows only the result.
+- Setting `PR_REVIEW_ALLOWED_ORG` would also accept organization members, for example on
+  Dependabot PRs; this workflow leaves it unset.
+
+No fork branch writes, extra GitHub App, or personal token are needed. The workflow runs
+only the immutable upstream revision in `AGENT_TOOLING_REV`; update that pin through a
+reviewed PR.
 
 Draft conversion requires `contents: write` as well as `pull-requests: write`;
 `statuses: write` publishes the acknowledgment. The contents permission authorizes

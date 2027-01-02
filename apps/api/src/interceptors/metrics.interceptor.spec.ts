@@ -309,7 +309,6 @@ describe('MetricsInterceptor', () => {
     await expect(lastValueFrom(interceptor.intercept(context as never, next))).resolves.toBe('response')
     disabled.capture({ event: 'ignored', distinctId: 'user-1' }, { users: ['user-1'], organizations: [] })
     disabled.groupIdentify({ groupType: 'organization', groupKey: 'ignored' })
-    await disabled.handleOrganizationCreatedEvent({ id: 'ignored' } as never)
     await disabled.onApplicationShutdown()
     expect(mockCapture).not.toHaveBeenCalled()
   })

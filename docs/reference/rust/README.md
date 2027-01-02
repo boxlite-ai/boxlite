@@ -515,13 +515,28 @@ HTTP contract, reconfiguration, disable, and generation semantics.
 
 #### Synchronous exec
 
-`LiteBox::exec_sync(command)` waits for the command to finish and returns its
-exit code and bounded stdout/stderr. Use `exec_sync_with_limit(command, bytes)`
-to change the capture limit per stream (default 1 MiB). The timeout defaults to
+`BoxCommand::sync()` turns a command into a `SyncCommand`. Its `run(&litebox)`
+waits for the command to finish and returns a `SyncExecResult` with the exit
+code and bounded stdout/stderr. `max_output_bytes(bytes)` changes the capture
+limit per stream (default 1 MiB, from 1 KiB to 10 MiB).
+
+```rust
+let result = BoxCommand::new("ls")
+    .arg("-la")
+    .sync()
+    .max_output_bytes(4096)
+    .run(&litebox)
+    .await?;
+println!("{} {}", result.exit_code, result.stdout);
+```
+
+The timeout defaults to
 30 seconds and must be between 0.1 and 300 seconds inclusive. The same deadline
 covers starting the command, waiting for exit, and collecting output. Each
 stream's `*_truncated` flag reports bytes lost to either the capture limit or
-the guest output buffer. Sync exec does not support TTY or stdin input: the
+the guest output buffer.
+
+Sync exec does not support TTY or stdin input: the
 command receives EOF on stdin. Over HTTP, an out-of-range timeout or non-null
 inline `stdin` returns `400`.
 
@@ -746,6 +761,12 @@ Directories added through [MountHandle](#mounthandle) are also restored at start
 | Deadline expires | The pending target and last completed target are retained. | Query progress or retry the same target. |
 | Memory converges | After the VMM, guest, and container cgroup `memory.max` all converge, the runtime saves the completed target and clears pending (a cgroup limit failure retains `pending_memory_mib` for idempotent retry of the same target). | Request another target if needed. |
 | Fresh VM starts | The runtime reads the last completed target from the prior run. | Restore it before starting the workload. |
+
+Boxes started via an application-level snapshot fast restore skip startup
+baseline probing and capture their memory baseline lazily on the first
+`resize()` call (when no baseline is persisted). That capture requires the
+live hotplug window to be converged and empty; otherwise `resize()` returns
+`InvalidState`.
 
 Use `..Default::default()` in `BoxOptions` and `ResizeOptions` literals that omit optional fields.
 Use `..` when destructuring only part of a resource result.

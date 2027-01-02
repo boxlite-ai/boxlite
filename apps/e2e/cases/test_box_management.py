@@ -185,7 +185,7 @@ async def test_provider_reconnect(rt, image, e2e_auth):
         by_name = await rt.get(name)
         by_id = await rt.get(original.id)
         assert by_name.id == by_id.id == original.id
-        result = await by_id.exec_sync("printenv", ["BOXLITE_BOX_ID"])
+        result = await by_id.exec("printenv", ["BOXLITE_BOX_ID"], sync=True)
         assert result.exit_code == 0 and result.stdout.strip() == original.id
 
         for status in ["running", "stopped"]:

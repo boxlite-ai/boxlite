@@ -510,7 +510,7 @@ describeIfDatabase('LinkedIdentityService.adopt (integration, real Postgres)', (
       expect(await boxKeys()).toEqual(['box-primary'])
       expect(await dataSource.query('SELECT 1 FROM agent_account_attempt')).toEqual([])
       expect(await dataSource.getRepository(ApiKey).findOneBy({ keyHash: hash })).toMatchObject({ userId: PRIMARY })
-      expect(openai.revoke.mock.calls).toEqual([['client', 'refresh']])
+      expect(openai.revoke.mock.calls).toEqual([[expect.objectContaining({ clientId: 'client' }), 'refresh']])
     })
 
     it('does not make the login wait for OpenAI', async () => {

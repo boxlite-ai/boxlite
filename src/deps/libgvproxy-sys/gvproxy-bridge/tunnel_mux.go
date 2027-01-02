@@ -10,7 +10,7 @@ import (
 )
 
 // controlMux is what the control socket serves: gvproxy's ServicesMux with
-// /tunnel replaced.
+// /stats wrapped to merge shaper counters and /tunnel replaced.
 //
 // gvproxy's own /tunnel writes its "OK" ack before it dials the guest, so a
 // port nothing listens on still acks and the pipe then just closes. Callers
@@ -18,11 +18,13 @@ import (
 // that to keep retrying while a resumed box's cmd starts. This /tunnel dials
 // first and acks only a connection the guest accepted.
 //
-// services is gvproxy's ServicesMux and dial reaches the guest network
-// (vn.DialContextTCP in production).
-func controlMux(services http.Handler, dial func(ctx context.Context, addr string) (net.Conn, error)) http.Handler {
+// services is gvproxy's ServicesMux, dial reaches the guest network
+// (vn.DialContextTCP in production), and shaper holds the box's live shaping
+// counters (nil emits zeroed shaper counters).
+func controlMux(services http.Handler, dial func(ctx context.Context, addr string) (net.Conn, error), shaper *shaperStats) http.Handler {
 	mux := http.NewServeMux()
 	mux.Handle("/", services)
+	mux.HandleFunc("/stats", statsHandler(services, shaper))
 	mux.HandleFunc("/tunnel", dialFirstTunnel(dial))
 	return mux
 }

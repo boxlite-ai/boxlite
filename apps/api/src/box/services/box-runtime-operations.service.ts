@@ -12,6 +12,7 @@ import {
   HttpStatus,
   Injectable,
   InternalServerErrorException,
+  Logger,
   NotFoundException,
   NotImplementedException,
 } from '@nestjs/common'
@@ -28,6 +29,7 @@ import { Organization } from '../../organization/entities/organization.entity'
 import { OrganizationService } from '../../organization/services/organization.service'
 import { OrganizationBoxLimitsService } from '../../organization/services/organization-box-limits.service'
 import { BoxService } from './box.service'
+import { BoxLookupCacheInvalidationService } from './box-lookup-cache-invalidation.service'
 import { JobService } from './job.service'
 import { VolumeService } from './volume.service'
 import { FilestoreInstanceResolver } from './filestore-instance.resolver'
@@ -97,6 +99,8 @@ function mapRunnerError(message: string | null | undefined, fallback: string): E
 
 @Injectable()
 export class BoxRuntimeOperationsService {
+  private readonly logger = new Logger(BoxRuntimeOperationsService.name)
+
   constructor(
     private readonly dataSource: DataSource,
     private readonly boxService: BoxService,
@@ -105,6 +109,7 @@ export class BoxRuntimeOperationsService {
     private readonly filestoreInstanceResolver: FilestoreInstanceResolver,
     private readonly organizationService: OrganizationService,
     private readonly organizationBoxLimits: OrganizationBoxLimitsService,
+    private readonly boxLookupCacheInvalidationService: BoxLookupCacheInvalidationService,
   ) {}
 
   async resizeBox(
@@ -142,7 +147,7 @@ export class BoxRuntimeOperationsService {
       return { cpus: dto.cpus, memoryMib: dto.memory_mib, diskSizeGb: dto.disk_size_gb }
     })
 
-    const completed = await this.awaitJob(runnerId, job.id, 'Resize operation failed')
+    const completed = await this.awaitJob(runnerId, found, job.id, 'Resize operation failed')
     const resources = resizeResult(completed.getResultMetadata())
     if (!resources) throw new InternalServerErrorException({ message: 'Missing resize result', code: 'internal' })
     return resources
@@ -215,7 +220,7 @@ export class BoxRuntimeOperationsService {
       },
     )
 
-    const completed = await this.awaitJob(runnerId, job.id, 'Mount volume operation failed')
+    const completed = await this.awaitJob(runnerId, found, job.id, 'Mount volume operation failed')
     const info = toMountInfo(dispatchVolume, boxState)
     const state = completed.getResultMetadata()?.state
     if (state === 'mounted' || state === 'configured') info.state = state
@@ -239,7 +244,7 @@ export class BoxRuntimeOperationsService {
       },
     )
 
-    await this.awaitJob(runnerId, job.id, 'Unmount volume operation failed')
+    await this.awaitJob(runnerId, found, job.id, 'Unmount volume operation failed')
   }
 
   private async enqueueBoxOperation<T extends JobType.RESIZE_BOX | JobType.MOUNT_VOLUME | JobType.UNMOUNT_VOLUME>(
@@ -306,7 +311,7 @@ export class BoxRuntimeOperationsService {
     })
   }
 
-  private async awaitJob(runnerId: string, jobId: string, fallbackError: string): Promise<Job> {
+  private async awaitJob(runnerId: string, box: Box, jobId: string, fallbackError: string): Promise<Job> {
     await this.jobService.notifyRunner(runnerId, jobId)
     let settled: Job | null
     try {
@@ -318,6 +323,23 @@ export class BoxRuntimeOperationsService {
       })
     }
     if (!settled) throw new InternalServerErrorException({ message: fallbackError, code: 'internal' })
+    // The terminal job status commits together with the Box write (resources,
+    // volumes, pending=false), so the row is final now while cached lookups can
+    // still serve the pre-operation snapshot. Sweep it after the terminal poll
+    // and before the response leaves, on the failure path too (pending is
+    // cleared there as well). A missed sweep expires with the cache TTL and
+    // must not mask the outcome the runner already committed.
+    try {
+      await this.boxLookupCacheInvalidationService.invalidateAndWait({
+        id: box.id,
+        organizationId: box.organizationId,
+        name: box.name,
+      })
+    } catch (error) {
+      this.logger.warn(
+        `Box lookup cache invalidation incomplete for box ${box.id}: ${error instanceof Error ? error.message : String(error)}`,
+      )
+    }
     if (settled.status === JobStatus.FAILED) throw mapRunnerError(settled.errorMessage, fallbackError)
     return settled
   }

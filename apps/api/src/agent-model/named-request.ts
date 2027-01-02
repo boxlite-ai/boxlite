@@ -10,6 +10,7 @@ import type { AgentKeysService, NamedGrant } from '../agent-accounts/agent-keys.
 import { FORMATS, keyProvider, wireFormat } from '../agent-accounts/key-providers'
 import type { RelayPath } from './agent-model.service'
 import { checkModel, type Checked } from './model-request.worker'
+import { observeOpenAiStream, quotaRefusal } from './quota'
 
 /** Reading a larger body can take over a second, so it happens off the API's thread. */
 const INLINE_BYTES = 1024 * 1024
@@ -44,7 +45,7 @@ function usage(headers: IncomingHttpHeaders) {
 }
 
 /** Only a complete JSON refusal, before any model output, can authorize a new charge. */
-async function refusal(answer: IncomingMessage) {
+async function refusal(answer: IncomingMessage, provider: string) {
   const chunks: Buffer[] = []
   let size = 0
   for await (const chunk of answer) {
@@ -59,7 +60,7 @@ async function refusal(answer: IncomingMessage) {
     const onlyError = Object.keys(refusal).every((name) => ['error', 'type', 'request_id'].includes(name))
     return {
       reply,
-      quota: onlyError && ['insufficient_quota', 'quota_exhausted', 'credits_exhausted'].includes(refusal.error?.code),
+      quota: onlyError && quotaRefusal(provider, statusCode, refusal.error?.code),
     }
   } catch {
     return { reply, quota: false }
@@ -148,22 +149,33 @@ export async function namedRequest(
       /^application\/json(?:\s*;|$)/i.test(answer.headers['content-type'] ?? '') &&
       !answer.headers['content-encoding']
     ) {
-      const { reply, quota } = await refusal(answer)
-      if (!quota) return reply
+      const { reply, quota } = await refusal(answer, grant.provider)
+      if (!quota) return { answer: reply }
       await keys.report(grant, 'quota', reported)
       const next = await keys.advance(grant)
-      if (!next) return reply
+      if (!next) return { answer: reply }
       grant = next
       continue
     }
-    if (status === 401 || (status >= 200 && status < 300)) {
+    const payer = grant
+    const report = async (state: 'active' | 'expired' | 'quota') => {
       try {
-        await keys.report(grant, status === 401 ? 'expired' : 'active', reported)
+        await keys.report(payer, state, reported)
       } catch {
         // Losing telemetry must not turn an accepted request into a retryable failure.
         Logger.warn('Could not save the provider status.', 'AgentModelService')
       }
     }
-    return answer
+    if (
+      payer.provider === 'openai' &&
+      path === '/responses' &&
+      status === 200 &&
+      /^text\/event-stream(?:\s*;|$)/i.test(answer.headers['content-type'] ?? '')
+    ) {
+      if (answer.headers['content-encoding']) return { answer }
+      return { answer, observer: observeOpenAiStream(report) }
+    }
+    if (status === 401 || (status >= 200 && status < 300)) await report(status === 401 ? 'expired' : 'active')
+    return { answer }
   }
 }

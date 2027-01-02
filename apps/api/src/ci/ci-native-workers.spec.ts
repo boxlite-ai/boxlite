@@ -24,6 +24,7 @@ import { CiNativeState } from './ci-native-state'
 import { CiNativeWorkers } from './ci-native-workers'
 import { CiSettingsService } from './ci-settings.service'
 import { Box } from '../box/entities/box.entity'
+import { createProxySchema } from '../box/tests/proxy-schema'
 import { CheckpointOperation } from '../box/entities/checkpoint-operation.entity'
 import { Job } from '../box/entities/job.entity'
 import { JobStatus } from '../box/enums/job-status.enum'
@@ -48,6 +49,7 @@ import { BoxDesiredState } from '../box/enums/box-desired-state.enum'
 import { CustomNamingStrategy } from '../common/utils/naming-strategy.util'
 import { AddSecretCredential1794873600000 } from '../migrations/pre-deploy/1794873600000-add-secret-credential-migration'
 import { AddCiListenerState1793700000000 } from '../migrations/pre-deploy/1793700000000-add-ci-listener-state-migration'
+import { AddCiActiveScopeOrganizationIndex1798621000000 } from '../migrations/pre-deploy/1798621000000-add-ci-active-scope-organization-index-migration'
 
 const integration = process.env.DB_HOST ? describe : describe.skip
 // Native worker tests borrow a lease without running the listener's renewal loop.
@@ -117,6 +119,7 @@ integration('CI native workers (shared lease, actual PostgreSQL and HTTP)', () =
     }).initialize()
     await db.query(`CREATE SCHEMA "${schema}"`)
     await db.synchronize()
+    await createProxySchema(db)
     await db.query(`CREATE TABLE ci_installation_binding(id uuid PRIMARY KEY,generation bigint,github_host text,
       app_client_id text,installation_id bigint,account_id bigint,account_login text,account_type text,
       organization_id uuid,actor_id text,allow_private boolean,follow_installation boolean,state text);
@@ -126,6 +129,7 @@ integration('CI native workers (shared lease, actual PostgreSQL and HTTP)', () =
     const query = db.createQueryRunner()
     try {
       await new AddCiListenerState1793700000000().up(query)
+      await new AddCiActiveScopeOrganizationIndex1798621000000().up(query)
       await new AddSecretCredential1794873600000().up(query)
     } finally {
       await query.release()
@@ -207,7 +211,7 @@ integration('CI native workers (shared lease, actual PostgreSQL and HTTP)', () =
   })
   beforeEach(async () => {
     await db.query(
-      'TRUNCATE ci_listener_state,ci_installation_binding,"user",organization_user,box,box_migration,box_last_activity,box_checkpoint_state,secret_credential',
+      'TRUNCATE ci_listener_state,ci_installation_binding,"user",organization_user,job,box,box_migration,box_last_activity,box_checkpoint_state,secret_credential',
     )
     await db.query(
       `INSERT INTO ci_installation_binding VALUES($1,1,'github.com',$2,10,20,'owner','User',$3,$4,true,true,'ready')`,
@@ -227,9 +231,9 @@ integration('CI native workers (shared lease, actual PostgreSQL and HTTP)', () =
     journal = new ExecutionJournal(store.state)
     lease = (await store.state.acquire(randomUUID(), workerTestTimeoutMs))!
   })
-  async function prepared() {
-    await store.applications().define(lease, scope(), app)
-    const allocation = await journal.reserve(lease, scopeKey(scope()), null, testCapacity({ account: 4, tenant: 4 }), {
+  async function prepared(target = scope()) {
+    await store.applications().define(lease, target, app)
+    const allocation = await journal.reserve(lease, scopeKey(target), null, testCapacity({ account: 4, tenant: 4 }), {
       labels: ['boxlite'],
       scaleSet: 9,
     })
@@ -239,7 +243,7 @@ integration('CI native workers (shared lease, actual PostgreSQL and HTTP)', () =
       effect: { id: randomUUID(), kind: 'box-create' },
     })
     const config = { name: row.value.name, image: 'runner:test', cpus: 2, memoryMiB: 2048, entrypoint: ['/runner'] }
-    return { row, config, host: workers.open(scope(), lease) }
+    return { row, config, host: workers.open(target, lease) }
   }
   async function created() {
     const value = await prepared(),
@@ -884,6 +888,100 @@ integration('CI native workers (shared lease, actual PostgreSQL and HTTP)', () =
     expect((await workers.list(foreign, 1, 25, 'ci-jit-')).total).toBe(0)
     // A past-the-end page still reports the exact total through the fallback count.
     expect(await workers.list(org, 5, 25)).toMatchObject({ items: [], total: 1, totalPages: 1 })
+  })
+  it.each([{ active: 1 }, { active: 1, organization: null }])(
+    'keeps old active markers visible without writing them from the list (%j)',
+    async (payload) => {
+      const { box } = await created()
+      // Both generations can have outstanding Boxes during recovery.
+      const next = { ...scope(), generation: 2 }
+      await db.query('UPDATE ci_installation_binding SET generation=2')
+      const { host, config } = await prepared(next)
+      const second = await host.create(config)
+      const keys = [scope(), next].map((s) => 'active-' + scopeKey(s))
+      const markers = await store.state.read(keys)
+      const untagged = await store.state.commit(
+        lease,
+        markers.map(({ key, version }) => ({ key, expected: version, payload })),
+      )
+      const expected = {
+        items: expect.arrayContaining([box, second].map((b) => expect.objectContaining({ id: b.box_id }))),
+        total: 2,
+      }
+      expect(await workers.list(org, 1, 25)).toMatchObject(expected)
+      expect(new Set(await store.state.read(keys))).toEqual(new Set(untagged))
+      await journal.activeScopes(lease)
+      const repaired = await store.state.read(keys)
+      expect(repaired.map((marker) => marker.payload)).toEqual([
+        { active: 1, organization: org },
+        { active: 1, organization: org },
+      ])
+      expect(await workers.list(org, 1, 25)).toMatchObject(expected)
+    },
+  )
+  it('checks the original scope even if the marker and the Box point to a different organization', async () => {
+    const { box } = await created()
+    const foreign = randomUUID()
+    const [marker] = await store.state.read(['active-' + scopeKey(scope())])
+    await store.state.commit(lease, [
+      { key: marker.key, expected: marker.version, payload: { active: 1, organization: foreign } },
+    ])
+    await db.getRepository(Box).update(box.box_id, { organizationId: foreign })
+    expect(await workers.list(foreign, 1, 25)).toMatchObject({ items: [], total: 0 })
+  })
+  it.each([
+    { scopes: 3000, history: 10000 },
+    { scopes: 500, history: 100000 },
+  ])('bounds runner page and count reads ($scopes scopes, $history retired)', async ({ scopes, history }) => {
+    const { host, config } = await prepared()
+    const box = await host.create(config)
+    // Overestimating the active workers can make PostgreSQL scan the organization's entire Box inventory.
+    await db.query(
+      `INSERT INTO box(id,"organizationId",name,region,"osUser","authToken",state)
+       SELECT lpad(n::text,12,'0'),$1,'ordinary-'||n,'test-region','runner',gen_random_uuid()::text,$2
+       FROM generate_series(1,12000) n`,
+      [org, BoxState.STARTED],
+    )
+    // The Box and its ledger committed, but the worker still has a requested creation.
+    // Completed workers leave the same kind of ledger behind after their Boxes are gone.
+    await db.query(
+      `INSERT INTO ci_listener_state(namespace,record_key,record_version,schema_version,payload)
+       SELECT namespace,'box-native/'||md5(n::text),gen_random_uuid(),schema_version,
+              payload||jsonb_build_object('box',left(md5(n::text),12))
+       FROM ci_listener_state CROSS JOIN generate_series(1,$3::int) n
+       WHERE namespace=$1 AND record_key=$2`,
+      [store.namespace, 'box-native/' + config.name.slice(7), history],
+    )
+    // Each allocation creates both a scope marker and a worker. Their ratio to history affects both plans.
+    await db.query(
+      `INSERT INTO ci_listener_state(namespace,record_key,record_version,schema_version,payload,active_scope_organization)
+       SELECT $1,k,gen_random_uuid(),1,p,organization FROM generate_series(1,$3::int) n
+       CROSS JOIN LATERAL (VALUES
+         ('active-scope/'||md5(n::text),jsonb_build_object('active',1,'organization',$2::text),$2::text),
+         ('active-worker/'||md5(n::text)||'/'||md5('w'||n),jsonb_build_object('worker','worker/'||md5('w'||n)),NULL),
+         ('scope/'||md5(n::text),jsonb_build_object('scope',jsonb_build_object('organization',$2::text)),NULL)
+       ) AS other(k,p,organization)`,
+      [store.namespace, randomUUID(), scopes],
+    )
+    await db.query('ANALYZE ci_listener_state')
+    await db.query('ANALYZE box')
+    const log = jest.spyOn(db.logger, 'logQuery')
+    try {
+      expect(await workers.list(org, 1, 1)).toMatchObject({ items: [{ id: box.box_id }], total: 1 })
+      expect(await workers.list(org, 2, 1)).toMatchObject({ items: [], total: 1 })
+      const reads = log.mock.calls.filter(([sql]) => sql.includes('FROM box b'))
+      expect(reads).toHaveLength(3)
+      const blocks = []
+      for (const [sql, parameters] of reads) {
+        const [result] = await db.query('EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ' + sql, parameters)
+        const plan = result['QUERY PLAN'][0].Plan
+        blocks.push(plan['Shared Hit Blocks'] + plan['Shared Read Blocks'])
+      }
+      // Allow for index depth and heap fetches without tying the test to elapsed time or a join type.
+      expect(Math.max(...blocks)).toBeLessThan(200)
+    } finally {
+      log.mockRestore()
+    }
   })
   it('creation refusal boundary: a typed error after committed persistence retains its original Box ID', async () => {
     const { host, config } = await prepared()

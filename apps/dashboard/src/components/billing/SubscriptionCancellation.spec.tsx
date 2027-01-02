@@ -91,6 +91,30 @@ afterEach(() => {
   document.body.innerHTML = ''
 })
 describe('subscription cancellation contract', () => {
+  it('plan write recovery keeps an outstanding cancellation locked across route remounts', async () => {
+    mocks.cancel.mockReturnValue(new Promise(() => {}))
+    await click('Cancel subscription')
+    await click('Confirm cancellation')
+    expect(mocks.cancel).toHaveBeenCalledOnce()
+    act(() => root.render(null))
+    render()
+    expect(button('Cancel subscription').disabled).toBe(true)
+    mocks.org = 'second-org'
+    render()
+    expect(button('Cancel subscription').disabled).toBe(false)
+  })
+
+  it('billing recovery renews cancellation consent before replacing a newly queued downgrade', async () => {
+    await click('Cancel subscription')
+    current = { ...plan, pendingPlanId: 'starter' }
+    await click('Confirm cancellation')
+    expect(mocks.cancel).not.toHaveBeenCalled()
+    expect(document.body.textContent).toContain('This replaces your scheduled plan change.')
+    await click('Confirm cancellation')
+    expect(mocks.cancel).toHaveBeenCalledOnce()
+    expect(document.body.textContent).toContain('Cancellation confirmed')
+  })
+
   it('dismisses the review dialog with Escape without changing renewal', async () => {
     await click('Cancel subscription')
     await act(async () => document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })))

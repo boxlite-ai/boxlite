@@ -8,6 +8,7 @@ import Redis from 'ioredis'
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import { createServer, type IncomingHttpHeaders, type Server, type ServerResponse } from 'node:http'
 import { type AddressInfo, connect } from 'node:net'
+import { gzipSync } from 'node:zlib'
 import { DataSource } from 'typeorm'
 import { AccountNotConnected, AgentAccountsService, type Person } from '../agent-accounts/agent-accounts.service'
 import { KEY_PROVIDERS } from '../agent-accounts/key-providers'
@@ -192,6 +193,156 @@ describeWithServices('model relay (real PostgreSQL and Redis, a provider on loca
       received = []
       return ids
     }
+
+    const exhausted = 'credit_balance_exhausted'
+    const events = { 'content-type': 'text/event-stream; charset=utf-8' }
+    const failed =
+      'event: response.failed\r\ndata: {"type":"response.failed",\r\ndata: "response":{"error":{"code":"credit_balance_exhausted"}}}\r\n\r\n'
+    const completed = 'data: {"type":"response.completed","response":{"status":"completed"}}\n\n'
+
+    it.each([false, true])(
+      'recognizes OpenAI depleted credit only on a complete 429 (fallback %s)',
+      async (fallback) => {
+        await setup(fallback)
+        const refusal = (code: string) => ({ error: { code, type: 'insufficient_quota' } })
+        for (const code of [
+          'project_spend_limit_exceeded',
+          'api_key_spend_limit_exceeded',
+          'organization_spend_limit_exceeded',
+          'rate_limit_exceeded',
+        ]) {
+          reply = (res) => res.writeHead(429, json).end(JSON.stringify(refusal(code)))
+          expect(await (await ask()).json()).toEqual(refusal(code))
+        }
+        reply = (res) => res.writeHead(402, json).end(JSON.stringify(refusal(exhausted)))
+        expect((await ask()).status).toBe(402)
+        reply = (res) => res.writeHead(429, json).end(JSON.stringify({ ...refusal(exhausted), output: ['tool'] }))
+        expect((await ask()).status).toBe(429)
+        expect(received).toHaveLength(6)
+        expect(await keys.get(ana, box)).toMatchObject({ label: 'one', status: 'active' })
+
+        received = []
+        reply = (res, count) =>
+          count === 1
+            ? res.writeHead(429, json).end(JSON.stringify(refusal(exhausted)))
+            : res.writeHead(200, json).end('{"output":"ok"}')
+        const response = await ask()
+        expect(received.map((r) => r.headers.authorization)).toEqual(
+          fallback ? ['Bearer test-one', 'Bearer test-two'] : ['Bearer test-one'],
+        )
+        expect(await keys.get(ana, box)).toMatchObject({
+          label: fallback ? 'two' : 'one',
+          status: fallback ? 'active' : 'quota',
+          switched: fallback,
+        })
+        expect(response.status).toBe(fallback ? 200 : 429)
+        expect(await response.json()).toEqual(fallback ? { output: 'ok' } : refusal(exhausted))
+      },
+    )
+
+    it.each([
+      ['paired', 'data: {"type":"error","error":{"code":"credit_balance_exhausted"}}\n\n' + failed],
+      ['flat', 'event: error\rdata: {"type":"error","code":"insufficient_quota"}\r\r'],
+      ['failed', failed],
+    ])('reports OpenAI streamed quota once without replay (%s)', async (_, terminal) => {
+      await setup()
+      const prefix = 'data: {"type":"response.output_item.done","item":{"type":"function_call"}}\n\n'
+      const suffix = terminal + completed
+      const split = terminal.indexOf('\r') + 1
+      const first = prefix + suffix.slice(0, split)
+      const pending = new Promise<ServerResponse>((resolve) => (reply = resolve))
+      const response = ask()
+      const provider = await pending
+      provider.writeHead(200, { ...events, 'x-ratelimit-remaining-requests': '0' }).write(first)
+      const reader = (await response).body?.getReader()
+      if (!reader) throw new Error('Missing model stream')
+      let delivered = ''
+      while (delivered.length < first.length) {
+        const next = await reader.read()
+        if (next.done) break
+        delivered += Buffer.from(next.value).toString()
+      }
+      provider.end(suffix.slice(split))
+      expect(delivered).toBe(first)
+      for (;;) {
+        const next = await reader.read()
+        if (next.done) break
+        delivered += Buffer.from(next.value).toString()
+      }
+      expect(delivered).toBe(prefix + suffix)
+      expect(received).toHaveLength(1)
+      expect(await keys.get(ana, box)).toMatchObject({
+        label: 'one',
+        status: 'quota',
+        switched: false,
+        usage: { remaining: 0 },
+      })
+      const [grant] = await db.query('SELECT quota_version FROM agent_key_grant WHERE box_id=$1', [box])
+      expect(Number(grant.quota_version)).toBe(1)
+      reply = (res) => res.writeHead(200, events).end(completed)
+      expect(await (await ask()).text()).toBe(completed)
+      expect(await keys.get(ana, box)).toMatchObject({ label: 'one', status: 'active' })
+    })
+
+    it('ignores OpenAI stream text, incomplete frames and oversized events, then resumes inspection', async () => {
+      await setup()
+      const noise =
+        'data: {"type":"response.output_text.delta","delta":"credit_balance_exhausted"}\n\n' +
+        'data: {"type":"error","code":"rate_limit_exceeded"}\n\ndata: broken\n\n' +
+        'data: {"type":"error","code":"credit_balance_exhausted","message":"' +
+        'a'.repeat(70 * 1024) +
+        '"}\n\n'
+      const partial = noise + failed.trimEnd()
+      reply = (res) => res.writeHead(200, events).end(partial)
+      expect(await (await ask()).text()).toBe(partial)
+      expect(await keys.get(ana, box)).toMatchObject({ status: 'active' })
+      reply = (res) => res.writeHead(200, events).end(noise + failed)
+      expect(await (await ask()).text()).toBe(noise + failed)
+      expect(await keys.get(ana, box)).toMatchObject({ status: 'quota', switched: false })
+      expect(received).toHaveLength(2)
+    })
+
+    it('keeps OpenAI quota until a successful terminal event and cancels the upstream on disconnect', async () => {
+      await setup(false)
+      reply = quota
+      expect((await ask()).status).toBe(429)
+      const stop = new AbortController()
+      const partial = 'data: {"type":"response.created"}\n\n'
+      const closed = new Promise<void>((resolve) => {
+        reply = (res) => {
+          res.once('close', () => resolve())
+          res.writeHead(200, events).write(partial)
+        }
+      })
+      const response = await ask({ signal: stop.signal })
+      const first = await response.body?.getReader().read()
+      stop.abort()
+      await closed
+      expect(Buffer.from(first?.value ?? []).toString()).toBe(partial)
+      expect(received).toHaveLength(2)
+      expect(await keys.get(ana, box)).toMatchObject({ status: 'quota', switched: false, reset_at: expect.any(String) })
+    })
+
+    it('keeps OpenAI quota on unverified completions and delivers bytes if status reporting fails', async () => {
+      await setup(false)
+      reply = quota
+      expect((await ask()).status).toBe(429)
+      reply = (res) => res.writeHead(200, { ...events, 'content-encoding': 'gzip' }).end(gzipSync(failed))
+      expect(await (await ask()).text()).toBe(failed)
+      const invalid = 'event: response.completed\ndata: {}\n\n'
+      reply = (res) => res.writeHead(200, events).end(invalid)
+      expect(await (await ask()).text()).toBe(invalid)
+      const report = jest.spyOn(keys, 'report').mockRejectedValueOnce(new Error('offline'))
+      try {
+        reply = (res) => res.writeHead(200, events).end(completed)
+        expect(await (await ask()).text()).toBe(completed)
+        expect(report).toHaveBeenCalledTimes(1)
+        expect(received).toHaveLength(4)
+        expect(await keys.get(ana, box)).toMatchObject({ status: 'quota', reset_at: expect.any(String) })
+      } finally {
+        report.mockRestore()
+      }
+    })
 
     it('retries each refused inference on the same next account across API instances', async () => {
       await setup()
@@ -970,6 +1121,38 @@ describeWithServices('model relay (real PostgreSQL and Redis, a provider on loca
       })
       afterEach(() => jest.restoreAllMocks())
 
+      it('keeps both Box keys through one ChatGPT reconnect and revokes both on disconnect', async () => {
+        const other = `box-${randomUUID()}`
+        await db.query(`INSERT INTO box VALUES ($1, $2, 'started')`, [other, org])
+        const otherKey = await service.issueKey(ana, other, 'chatgpt')
+        expect(otherKey).not.toBe(key)
+        const askBoth = async () => {
+          received = []
+          const first = await ask()
+          const second = await ask({ headers: { authorization: `Bearer ${otherKey}` } }, bases[1])
+          return [first.status, second.status]
+        }
+        expect(await askBoth()).toEqual([200, 200])
+        expect(received.map((r) => r.headers.authorization)).toEqual(['Bearer old', 'Bearer old'])
+
+        const exchange = jest.spyOn(OpenAiClient.prototype, 'exchange').mockResolvedValue({
+          subject: 's',
+          idToken: 'i2',
+          access: 'reconnected',
+          refresh: 'r3',
+          expiresIn: 3600,
+        })
+        const { state } = Object.fromEntries(new URL(await accounts.startSignIn(ana)).searchParams)
+        await accounts.completeSignIn(ana, { code: 'approved', state })
+        expect(exchange).toHaveBeenCalledWith(expect.objectContaining({ clientId: 'c' }), 'approved')
+        expect(await askBoth()).toEqual([200, 200])
+        expect(received.map((r) => r.headers.authorization)).toEqual(['Bearer reconnected', 'Bearer reconnected'])
+
+        await accounts.remove(ana, 'chatgpt')
+        expect(await askBoth()).toEqual([401, 401])
+        expect(received).toEqual([])
+      })
+
       it.each([
         ['renews a token that ran out, and sends the request again', 'Bearer old', 200, 'connected'],
         ['expires the plan when the new token is refused too', 'Bearer', 401, 'expired'],
@@ -981,6 +1164,56 @@ describeWithServices('model relay (real PostgreSQL and Redis, a provider on loca
         expect((await ask()).status).toBe(expected)
         expect(refresh).toHaveBeenCalledTimes(1)
         expect(await status('chatgpt')).toBe(state)
+      })
+
+      describe('from a one-time code', () => {
+        let codes: boolean
+
+        beforeEach(async () => {
+          codes = true
+          const plan = { clientId: 'c', kind: 'codex', subject: 's', idToken: 'i', access: 'old', refresh: 'r1' }
+          const sealed = new SealingKeys(keys, 'KEYS').seal(
+            JSON.stringify({ ...plan, chatgptAccount: 'acct-ana' }),
+            JSON.stringify([org, 'ana', 'chatgpt', 'codex']),
+          )
+          await db.query(`UPDATE agent_account SET credential = $1 WHERE provider = 'chatgpt'`, [sealed])
+          jest.spyOn(accounts as unknown as { codexApi: () => string }, 'codexApi').mockReturnValue(providerUrl)
+          jest.spyOn(accounts, 'usesCodes').mockImplementation(() => codes)
+        })
+
+        it('names the ChatGPT account itself, whatever the Box sends', async () => {
+          const forged = { 'ChatGPT-Account-ID': 'acct-eve', 'x-codex-window-id': 'w' }
+          expect((await ask({ headers: forged })).status).toBe(200)
+          expect(received[0]).toMatchObject({
+            url: '/v1/responses',
+            headers: { authorization: 'Bearer old', 'chatgpt-account-id': 'acct-ana', 'x-codex-window-id': 'w' },
+          })
+          await ask({ method: 'GET', body: undefined }, bases[0], '/models')
+          expect(received[1]).toMatchObject({
+            url: '/v1/models?client_version=0.177.4',
+            headers: { 'chatgpt-account-id': 'acct-ana' },
+          })
+        })
+
+        it('passes a 403 on and keeps the account', async () => {
+          reply = (res) => res.writeHead(403, { 'content-type': 'text/html' }).end('Just a moment...')
+          expect((await ask()).status).toBe(403)
+          expect(refresh).not.toHaveBeenCalled()
+          expect(await status('chatgpt')).toBe('connected')
+        })
+
+        it('stops at the next request once codes are off, or the account is removed', async () => {
+          codes = false
+          const off = await ask()
+          expect(off.status).toBe(403)
+          expect(await off.text()).toContain('turned off')
+          codes = true
+          expect((await ask()).status).toBe(200)
+          received = []
+          await accounts.remove(ana, 'chatgpt')
+          expect((await ask()).status).toBe(401)
+          expect(received).toEqual([])
+        })
       })
 
       it('stops when a second member joins, before the provider hears of it', async () => {

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0
 
 import type { Format } from '../agent-accounts/key-providers'
+import { codexConfig, KEY_FILE, PROGRAMS } from './agent-settings'
 import { INSTALL_PROGRAM, INSTALL_TMUX, programArgs, TERMINAL_AGENTS, type TerminalAgent } from './terminal-programs'
 
 export const NATIVE_AGENTS = ['claude', 'pi', 'muse'] as const
@@ -25,34 +26,35 @@ const PI_API: Record<Format, string> = {
   messages: 'anthropic-messages',
 }
 
-const KEY = '.boxlite-agent/model-key'
-
-function settings({ agent, model, key, url, format }: Launch): Record<string, string> {
-  if (key === undefined && !model && !url && !format && TERMINAL_AGENTS.some((name) => agent === name)) return {}
+function settings({ agent, model, key, url, format, provider }: Launch): Record<string, string> {
+  const standalone = [key, model, url, format, provider].every((value) => value === undefined)
+  if (standalone && TERMINAL_AGENTS.some((name) => agent === name)) return {}
   if (!key || !model || /^[-!]|[\s\0]/.test(model) || !format || !url || !/^https?:\/\/[^\s?#@]+\/v1$/.test(url))
     throw new Error('Invalid agent relay settings.')
+  if (agent === 'codex' && provider === 'chatgpt' && format === 'responses')
+    return { [KEY_FILE]: key, '.boxlite-agent/codex.toml': codexConfig(url, model) }
   // Both Anthropic clients append /v1/messages to the base URL themselves.
   const baseUrl = format === 'messages' ? url.slice(0, -3) : url
   if (agent === 'claude' && format === 'messages')
-    return { [KEY]: key, '.boxlite-agent/base': baseUrl, '.boxlite-agent/model': model }
+    return { [KEY_FILE]: key, '.boxlite-agent/base': baseUrl, '.boxlite-agent/model': model }
   if (agent === 'pi')
     return {
-      [KEY]: key,
+      [KEY_FILE]: key,
       '.boxlite-agent/model': model,
       '.pi/agent/models.json': JSON.stringify({
         providers: {
-          boxlite: { baseUrl, api: PI_API[format], apiKey: `!cat /home/boxlite/${KEY}`, models: [{ id: model }] },
+          boxlite: { baseUrl, api: PI_API[format], apiKey: `!cat /home/boxlite/${KEY_FILE}`, models: [{ id: model }] },
         },
       }),
     }
   if (agent === 'muse' && format === 'responses')
     return {
-      [KEY]: key,
+      [KEY_FILE]: key,
       '.config/muse/settings.json': JSON.stringify({
         schema_version: 1,
         provider: 'meta',
         model,
-        endpoint_transport: { base_url: url, auth: 'command', bearer_command: ['cat', `/home/boxlite/${KEY}`] },
+        endpoint_transport: { base_url: url, auth: 'command', bearer_command: ['cat', `/home/boxlite/${KEY_FILE}`] },
         model_catalog: [
           { provider_id: 'meta', profile_id: 'muse', model_id: model, context_limit: 1007997, is_default: true },
         ],
@@ -76,6 +78,7 @@ done`,
   muse: `mkdir -p "$dir/sessions" "$XDG_DATA_HOME/muse"
 ln -sfn "$dir/sessions" "$XDG_DATA_HOME/muse/sessions"`,
   gemini: '',
+  codex: '',
 }
 
 // Claude must start interactively so an edit can wait for approval in tmux.
@@ -97,6 +100,35 @@ const SAVED = {
 
 // tmux runs a fixed argv. Task text is data, never shell syntax or terminal keystrokes.
 function run({ agent, key }: Launch) {
+  // Cancelling Codex onboarding exits successfully. Keep the prompt until a session exists,
+  // in the same temporary home so a fresh boot cannot replay it after history disappears.
+  if (agent === 'codex') {
+    // A fresh boot loses CODEX_HOME. Never fall back to personal login if the relay files are missing.
+    const restore = key
+      ? `test -s "$1/model-key"
+cp "$1/codex.toml" "$CODEX_HOME/config.toml"
+grep -Fqx 'model_provider = "boxlite"' "$CODEX_HOME/config.toml"`
+      : ''
+    return `export CODEX_HOME="$HOME/.codex"
+mkdir -p "$CODEX_HOME"
+${restore}
+dir=$CODEX_HOME
+if [ -f "$1/task" ]; then
+  mv "$1/task" "$dir/started"
+fi
+set -- "$2" --no-daemon
+for session in "$dir"/sessions/*/*/*/*.jsonl "$dir"/archived_sessions/*.jsonl; do
+  if [ -f "$session" ]; then
+    rm -f "$dir/started"
+    exec "$@" resume --last
+  fi
+done
+if [ -f "$dir/started" ]; then
+  ${firstTurn(agent)}
+fi
+exec "$@"
+`
+  }
   const lines = ['dir=$1', 'set -- "$2"']
   if (agent === 'claude') {
     lines.push('export DISABLE_AUTOUPDATER=1')
@@ -135,18 +167,25 @@ function run({ agent, key }: Launch) {
   return lines.join('\n')
 }
 
-export async function prepareNative(
-  input: Launch,
-  install: (script: string, args: string[]) => Promise<void>,
-): Promise<Record<string, string>> {
+type Install = (script: string, args: string[]) => Promise<void>
+
+async function prepareProgram(agent: Launch['agent'], install: Install) {
+  if (agent === 'codex') {
+    await install(INSTALL_TMUX, [])
+    return PROGRAMS.codex
+  }
+  const args = programArgs(agent)
+  await Promise.all([install(INSTALL_TMUX, []), install(INSTALL_PROGRAM, args)])
+  return agent === 'pi' ? `${args[0]}/pi` : args[0]
+}
+
+export async function prepareNative(input: Launch, install: Install): Promise<Record<string, string>> {
   const { agent, cwd, task, key } = input
   if (!/^\/workspace(?:\/(?!\.{1,2}$)[\w.-]{1,100})?$/.test(cwd) || task?.includes('\0'))
     throw new Error('Invalid workspace or task.')
   const files = settings(input)
-  const args = programArgs(agent)
-  await Promise.all([install(INSTALL_TMUX, []), install(INSTALL_PROGRAM, args)])
-  const program = agent === 'pi' ? `${args[0]}/pi` : args[0]
-  const home = key || agent === 'pi' ? '' : `${PERSONAL_HOME}\n${HISTORY[agent]}`
+  const program = await prepareProgram(agent, install)
+  const home = agent === 'pi' || (key && agent !== 'codex') ? '' : `${PERSONAL_HOME}\n${HISTORY[agent]}`
   return {
     ...files,
     ...(task && { '.boxlite-agent/task': task }),

@@ -12,7 +12,32 @@ export const PROGRAMS: Record<AgentKind, string> = {
   codex: '/opt/boxlite/agents/codex/bin/codex',
 }
 
-const KEY_FILE = '.boxlite-agent/model-key'
+export const KEY_FILE = '.boxlite-agent/model-key'
+
+// OpenCode 2.2.2 can dispatch several shell calls from one reply in parallel. Reserve the
+// first before it runs. Throwing here gives each duplicate its own failed tool result.
+const MESSAGES_PLUGIN = `export default {
+  id: 'boxlite-messages',
+  async setup({ tool, session }) {
+    const replies = new Map()
+    await tool.hook('execute.before', ({ tool, sessionID, messageID, input }) => {
+      if (tool !== 'shell' || typeof input?.command !== 'string') return
+      let reply = replies.get(sessionID)
+      if (reply?.messageID !== messageID) {
+        reply = { messageID, commands: new Set() }
+        replies.set(sessionID, reply)
+      }
+      const { command, workdir, background = false, timeout = background ? 0 : 120000 } = input
+      const key = JSON.stringify([command, workdir, background, timeout])
+      if (reply.commands.has(key)) throw new Error('Skipped duplicate shell command in this reply. Check the first result.')
+      reply.commands.add(key)
+    })
+    await session.hook('experimental.idle', ({ sessionID }) => {
+      replies.delete(sessionID)
+    })
+  },
+}
+`
 
 // Codex's sandbox ends every process a command leaves behind, so an app would stop before anyone sees it.
 const CODEX_GUIDE = `# Running apps and servers
@@ -34,6 +59,27 @@ const PACKAGES: Record<Format, string> = {
  */
 export const BOX_ENV = { OPENCODE_DISABLE_PROJECT_CONFIG: '1' }
 
+// The Box is the boundary, so Codex may use the network.
+export function codexConfig(url: string, model?: string) {
+  const selected = model === undefined ? '' : `model = ${JSON.stringify(model)}\n`
+  return `${selected}model_provider = "boxlite"
+check_for_update_on_startup = false
+
+[sandbox_workspace_write]
+network_access = true
+
+[model_providers.boxlite]
+name = "BoxLite"
+base_url = ${JSON.stringify(url)}
+wire_api = "responses"
+supports_websockets = false
+
+[model_providers.boxlite.auth]
+command = "cat"
+args = ["/home/boxlite/${KEY_FILE}"]
+`
+}
+
 /** The files, relative to the home folder, that point an agent at the relay. Only `KEY_FILE` holds a secret. */
 export function settingsFiles(
   agent: AgentKind,
@@ -47,28 +93,11 @@ export function settingsFiles(
     cwd,
   }: { key: string; url: string; account: string; fields?: Fields; models: string[]; api: string; cwd: string },
 ): Record<string, string> {
-  const text = JSON.stringify
   if (agent === 'codex')
     return {
       [KEY_FILE]: key,
       '.codex/AGENTS.md': CODEX_GUIDE,
-      // The Box is the boundary, so Codex may use the network.
-      '.codex/config.toml': `model_provider = "boxlite"
-check_for_update_on_startup = false
-
-[sandbox_workspace_write]
-network_access = true
-
-[model_providers.boxlite]
-name = "BoxLite"
-base_url = ${text(url)}
-wire_api = "responses"
-supports_websockets = false
-
-[model_providers.boxlite.auth]
-command = "cat"
-args = ["/home/boxlite/${KEY_FILE}"]
-`,
+      '.codex/config.toml': codexConfig(url),
     }
   const local = account === 'openai' && api !== OPENAI_API
   const entry = (model: string) => {
@@ -89,7 +118,8 @@ args = ["/home/boxlite/${KEY_FILE}"]
   }
   return {
     [KEY_FILE]: key,
-    '.config/opencode/opencode.jsonc': text({
+    ...(account === 'anthropic-compatible' && { '.config/opencode/plugins/boxlite-messages.js': MESSAGES_PLUGIN }),
+    '.config/opencode/opencode.jsonc': JSON.stringify({
       // `BOX_ENV` also hides the repository's guide, which is only text, so it is listed here.
       instructions: [`${cwd}/AGENTS.md`],
       permissions: [

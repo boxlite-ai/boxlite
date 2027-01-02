@@ -22,7 +22,7 @@ export function proxyName(value: unknown): string {
   return value
 }
 
-function canonicalEndpoint(value: unknown): string {
+export function canonicalEndpoint(value: unknown): string {
   if (
     typeof value !== 'string' ||
     value.length > 2048 ||
@@ -74,23 +74,24 @@ export function proxyCreate(value: unknown): { name: string; url: string; creden
   return { name: proxyName(name), url, credential }
 }
 
+export function registrationId(value: unknown): string {
+  if (typeof value !== 'string' || !isUUID(value)) throw new BadRequestException('Invalid registration ID')
+  return value
+}
+
 export function validateReplacement(patch: ProxyPatch): void {
-  if (patch.credential) {
-    if (!isUUID(patch.registration_id ?? '') || !patch.url)
-      throw new BadRequestException('Credential replacement requires registration_id and url')
-  } else if (patch.registration_id !== undefined) {
-    throw new BadRequestException('Registration ID requires a replacement credential')
-  }
+  registrationId(patch.registration_id)
+  checkDestination(patch)
+}
+
+function checkDestination(patch: ProxyPatch): void {
+  if (patch.credential && !patch.url) throw new BadRequestException('Credential replacement requires url')
 }
 
 export function proxyPatch(value: unknown): ProxyPatch {
   const body = bodyFields(value, ['url', 'credential', 'registration_id'])
-  const patch = fields(body)
-  if (Object.hasOwn(body, 'registration_id')) {
-    if (typeof body.registration_id !== 'string') throw new BadRequestException('Invalid registration ID')
-    patch.registration_id = body.registration_id
-  }
-  validateReplacement(patch)
+  const patch = { ...fields(body), registration_id: registrationId(body.registration_id) }
+  checkDestination(patch)
   return patch
 }
 

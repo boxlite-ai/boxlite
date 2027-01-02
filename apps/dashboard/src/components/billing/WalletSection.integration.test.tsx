@@ -15,6 +15,7 @@ import { DEFAULT_PAGE_SIZE } from '@/constants/Pagination'
 import { queryKeys } from '@/hooks/queries/queryKeys'
 import { toast } from 'sonner'
 import { CouponClaimUnconfirmedError } from '@/api/coupon-claim'
+import { getByLabelText, getByRole } from '@testing-library/dom'
 import { WalletSection } from './WalletSection'
 
 const mocks = vi.hoisted(() => ({
@@ -86,6 +87,7 @@ vi.mock('react-oidc-context', () => ({
 vi.mock('@/hooks/useApi', () => ({ useApi: () => ({ claimCoupon: mocks.claimCoupon }) }))
 
 vi.mock('@/hooks/queries/billingQueries', () => ({
+  useBillingWritePending: () => false,
   useFetchOwnerCheckoutUrlQuery: () => mocks.fetchCheckoutUrl,
   useIsOwnerCheckoutUrlFetching: () => false,
   useOwnerBillingPortalUrlQuery: () => ({ data: undefined, isLoading: false }),
@@ -671,6 +673,61 @@ describe('WalletSection top-up checkout', () => {
     return { topUpButton, discountRibbon }
   }
 
+  it.each([null, { closed: true, location: { href: '' }, close: vi.fn() }])(
+    'keeps a checkout link if the popup is unavailable (%j)',
+    async (popup) => {
+      vi.spyOn(window, 'open').mockReturnValue(popup as unknown as Window | null)
+      const { topUpButton } = await renderTopUpRow()
+      await act(async () => topUpButton?.click())
+      expect(toast.info).toHaveBeenCalledWith(
+        'Continue on Stripe',
+        expect.objectContaining({
+          action: expect.objectContaining({
+            props: expect.objectContaining({ href: 'https://checkout.stripe.com/pay/cs_top_up' }),
+          }),
+          duration: Infinity,
+        }),
+      )
+      expect(mocks.topUpWallet).toHaveBeenCalledOnce()
+    },
+  )
+
+  it('accounts for the minimum payment in the displayed discount', async () => {
+    mocks.wallet.usageChargeMultiplier = '0.0100'
+    await renderTopUpRow()
+    await act(async () => typeInto(getByLabelText(document.body, 'Custom amount'), '10'))
+    expect(document.querySelector('[role="img"][aria-label$=" off"]')?.textContent).toBe('95% OFF')
+  })
+
+  it.each([
+    ['20', '29.99', false],
+    ['-1', '100', false],
+    ['1', '1000000.01', false],
+    ['1.12', '11.12', true],
+    ['0', '0', true],
+    ['', '', true],
+  ] as const)('validates auto-reload from %s to %s in cents', async (from, to, enabled) => {
+    mocks.wallet.creditCardConnected = true
+    mocks.wallet.automaticTopUp = { thresholdAmount: 20, targetAmount: 100 }
+    mocks.setAutomaticTopUp.mockClear()
+    await renderTopUpRow()
+    await act(async () => getByRole(document.body, 'button', { name: /^Auto-reload/ }).click())
+    await act(async () => typeInto(getByLabelText(document.body, 'When balance falls below'), from))
+    await act(async () => typeInto(getByLabelText(document.body, 'Reload to'), to))
+    const save = getByRole<HTMLButtonElement>(document.body, 'button', { name: 'Save' })
+    expect(save.disabled).toBe(!enabled)
+    await act(async () => save.click())
+    if (enabled) {
+      expect(mocks.setAutomaticTopUp).toHaveBeenCalledWith({
+        organizationId: mocks.organizationId,
+        automaticTopUp: { thresholdAmount: Number(from), targetAmount: Number(to) },
+      })
+    } else {
+      expect(mocks.setAutomaticTopUp).not.toHaveBeenCalled()
+      expect(document.querySelector('#auto-reload-settings [role="alert"]')).not.toBeNull()
+    }
+  })
+
   it('lays the top-up discount over Top up as a ribbon the click passes through', async () => {
     mocks.wallet.usageChargeMultiplier = '0.7000'
 
@@ -698,6 +755,14 @@ describe('WalletSection top-up checkout', () => {
     expect(discountRibbon).toBeNull()
   })
 
+  it('explains why available funds can differ from settled credit', async () => {
+    mocks.wallet.ongoingBalanceCents = 1_999
+    await renderTopUpRow()
+
+    expect(document.body.textContent).toContain('$19.99available')
+    expect(document.body.textContent).toContain('Available balance accounts for pending usage charges.')
+  })
+
   it('offers neither Top up nor a ribbon before the wallet answers', async () => {
     mocks.walletPending = true
 
@@ -705,6 +770,7 @@ describe('WalletSection top-up checkout', () => {
 
     expect(topUpButton).toBeUndefined()
     expect(discountRibbon).toBeNull()
+    expect(document.body.textContent).not.toContain('pending usage charges')
   })
 
   it('keeps the ribbon beside a Top up that is busy with a request', async () => {
@@ -1014,6 +1080,65 @@ describe('WalletSection top-up checkout', () => {
       expect(new Set(ids).size).toBe(4)
     },
   )
+
+  it('billing recovery preserves auto-reload edits through a late wallet read', async () => {
+    mocks.wallet.creditCardConnected = true
+    const { visit } = await renderCouponLink()
+    await act(async () => getByRole(document.body, 'button', { name: /^Auto-reload/ }).click())
+    const input = getByLabelText<HTMLInputElement>(document.body, 'Reload to')
+    await act(async () => typeInto(input, '459'))
+    mocks.wallet = { ...mocks.wallet, automaticTopUp: { thresholdAmount: 20, targetAmount: 300 } }
+    await visit()
+    expect(input.value).toBe('459')
+  })
+
+  it('preserves a newer auto-reload target when the previous save finishes', async () => {
+    const save = Promise.withResolvers<void>()
+    mocks.wallet.creditCardConnected = true
+    mocks.wallet.automaticTopUp = { thresholdAmount: 20, targetAmount: 100 }
+    mocks.setAutomaticTopUp.mockReturnValueOnce(save.promise)
+    await renderTopUpRow()
+    await act(async () => getByRole(document.body, 'button', { name: /^Auto-reload/ }).click())
+    const target = getByLabelText<HTMLInputElement>(document.body, 'Reload to')
+    await act(async () => typeInto(target, '150'))
+    await act(async () => getByRole(document.body, 'button', { name: 'Save' }).click())
+    expect(mocks.setAutomaticTopUp).toHaveBeenLastCalledWith({
+      organizationId: mocks.organizationId,
+      automaticTopUp: { thresholdAmount: 20, targetAmount: 150 },
+    })
+    await act(async () => typeInto(target, '200'))
+    await act(async () => save.resolve())
+    expect(target.value).toBe('200')
+  })
+
+  it('billing recovery clears a rejected coupon message on correction', async () => {
+    mocks.redeemCoupon.mockRejectedValue(new Error('Invalid code'))
+    const { host } = await renderCouponLink()
+    await act(async () => getByRole(host, 'button', { name: 'Have a coupon code?' }).click())
+    const field = getByRole<HTMLInputElement>(host, 'textbox', { name: 'Coupon code' })
+    await act(async () => typeInto(field, 'OLD'))
+    await act(async () => getByRole(host, 'button', { name: 'Redeem' }).click())
+    expect(host.textContent).toContain('Invalid code')
+    await act(async () => typeInto(field, 'NEW'))
+    expect(host.textContent).not.toContain('Invalid code')
+  })
+
+  it.each(['success', 'failure'])('preserves a newer coupon draft on a late redemption %s', async (outcome) => {
+    const redemption = Promise.withResolvers<string>()
+    mocks.redeemCoupon.mockReturnValueOnce(redemption.promise)
+    const { host } = await renderCouponLink()
+    await act(async () => getByRole(host, 'button', { name: 'Have a coupon code?' }).click())
+    const field = getByRole<HTMLInputElement>(host, 'textbox', { name: 'Coupon code' })
+    await act(async () => typeInto(field, 'OLD'))
+    await act(async () => getByRole(host, 'button', { name: 'Redeem' }).click())
+    await act(async () => typeInto(field, 'NEW'))
+    await act(async () => {
+      if (outcome === 'success') redemption.resolve('Redeemed')
+      else redemption.reject(new Error('Expired code'))
+    })
+    expect(getByRole<HTMLInputElement>(host, 'textbox', { name: 'Coupon code' }).value).toBe('NEW')
+    expect(host.textContent).not.toContain('Expired code')
+  })
 
   it('redeems independently entered Wallet coupon codes through Commerce', async () => {
     mocks.redeemCoupon.mockResolvedValue('Coupon redeemed')
