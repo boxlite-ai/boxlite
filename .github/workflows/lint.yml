@@ -48,6 +48,10 @@ jobs:
       pull-requests: read
     outputs:
       run-ci: &run-ci ${{ github.event_name != 'merge_group' || steps.queue.outputs.run-queue-ci != 'false' }}
+      release-pr: >-
+        ${{ steps.queue.outputs.is-release == 'true' ||
+            (github.event_name == 'pull_request' &&
+             startsWith(github.event.pull_request.title, 'chore(release): bump version to ')) }}
       platforms: ${{ steps.config.outputs.platforms }}
       rust-toolchain: ${{ steps.config.outputs.rust-toolchain }}
       rust: ${{ steps.filter.outputs.rust }}
@@ -132,7 +136,9 @@ jobs:
     name: Run Clippy on ${{ matrix.os }}
     needs: changes
     if: ${{ needs.changes.outputs.rust == 'true' || needs.changes.outputs.quality == 'true' }}
-    runs-on: ${{ vars.BOXLITE_CI_DISABLE != 'true' && matrix.os == 'ubuntu-latest' && 'boxlite-4vcpu-16gbmem-64gbdisk' || matrix.os }}
+    # Clippy only checks code, so the macOS leg lints the arm64 targets from
+    # an x86_64 runner. A release PR keeps it on Apple Silicon.
+    runs-on: ${{ matrix.os == 'macos-15' && needs.changes.outputs.release-pr != 'true' && 'macos-15-intel' || vars.BOXLITE_CI_DISABLE != 'true' && matrix.os == 'ubuntu-latest' && 'boxlite-4vcpu-16gbmem-64gbdisk' || matrix.os }}
     strategy:
       fail-fast: true
       matrix:
@@ -157,9 +163,9 @@ jobs:
       # `python`, which moves with the macOS image.
       - uses: ./.github/actions/setup-python
 
-      - name: Install guest cross target (macOS)
+      - name: Install the lint targets (macOS)
         if: runner.os == 'macOS'
-        run: rustup target add "$(bash scripts/util.sh --target)"
+        run: rustup target add aarch64-apple-darwin aarch64-unknown-linux-musl
 
       - name: Install system dependencies (Linux)
         if: runner.os == 'Linux'

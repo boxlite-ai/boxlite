@@ -11,11 +11,12 @@ use std::process::{Command, Stdio};
 // Source: https://github.com/boxlite-ai/libkrunfw (fork with prebuilt releases)
 const LIBKRUNFW_VERSION: &str = "v5.4.0";
 
-// macOS: Download prebuilt kernel.c, compile locally to .dylib
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+// macOS: Download prebuilt kernel.c, compile locally to .dylib. The firmware is
+// arm64 on every Mac build host, since arm64 is the only macOS target.
+#[cfg(target_os = "macos")]
 const LIBKRUNFW_PREBUILT_URL: &str =
     "https://github.com/boxlite-ai/libkrunfw/releases/download/v5.4.0/libkrunfw-prebuilt-aarch64.tgz";
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[cfg(target_os = "macos")]
 const LIBKRUNFW_SHA256: &str = "1d1b848cee7053c3d26915f30312560343a4e382b5b4e83be1d6755939582de6";
 
 // Linux: Download pre-compiled .so directly (no build needed)

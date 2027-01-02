@@ -272,8 +272,8 @@ lint\:go:
 clippy: _ensure-python-deps
 	@echo "🔍 Running Rust clippy checks..."
 	@if [ "$$(uname)" = "Darwin" ]; then \
-		BOXLITE_DEPS_STUB=1 cargo clippy --workspace --all-targets --all-features --exclude boxlite-guest -- -D warnings && \
-		BOXLITE_DEPS_STUB=1 cargo clippy -p boxlite-guest --target "$$(bash scripts/util.sh --target)" --all-targets --all-features -- -D warnings; \
+		BOXLITE_DEPS_STUB=1 cargo clippy --workspace --target aarch64-apple-darwin --all-targets --all-features --exclude boxlite-guest -- -D warnings && \
+		BOXLITE_DEPS_STUB=1 cargo clippy -p boxlite-guest --target aarch64-unknown-linux-musl --all-targets --all-features -- -D warnings; \
 	else \
 		BOXLITE_DEPS_STUB=1 cargo clippy --workspace --all-targets --all-features -- -D warnings; \
 	fi

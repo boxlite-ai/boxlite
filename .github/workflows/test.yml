@@ -120,6 +120,11 @@ jobs:
     outputs:
       run-ci: &run-ci ${{ github.event_name != 'merge_group' || steps.queue.outputs.run-queue-ci != 'false' }}
       is-release: ${{ steps.queue.outputs.is-release }}
+      # A release PR, in its own runs and in the queue, keeps macOS work on Apple Silicon.
+      release-pr: >-
+        ${{ steps.queue.outputs.is-release == 'true' ||
+            (github.event_name == 'pull_request' &&
+             startsWith(github.event.pull_request.title, 'chore(release): bump version to ')) }}
       linux-platforms: ${{ steps.native.outputs.linux-platforms }}
       linux-x64: ${{ steps.native.outputs.linux-x64-gnu }}
       linux-arm64: ${{ steps.native.outputs.linux-arm64-gnu }}
@@ -805,6 +810,29 @@ jobs:
       matrix:
         platform: ${{ fromJSON(needs.changes.outputs.darwin-arm64) }}
     permissions: *coverage-permissions
+    # Apple Silicon runs every pass for a release PR. Otherwise it runs the
+    # hypervisor and VMM pass, and rust-macos-x86_64 runs the rest.
+    env:
+      RUST_UNIT_PASSES: ${{ needs.changes.outputs.release-pr == 'true' && 'all' || 'vmm' }}
+    steps: *rust-test-steps
+
+  # No unit test here boots a VM, so the passes that do not need the arm64
+  # backend run on an x86_64 Mac. BOXLITE_NO_VM_BACKEND lets the hypervisor
+  # crate compile for that host, which has no backend.
+  rust-macos-x86_64:
+    name: Rust Tests (macOS x86_64 host)
+    needs: changes
+    if: >-
+      ${{ needs.changes.outputs.release-pr != 'true' && github.event_name != 'merge_group' &&
+          needs.changes.outputs.rust == 'true' }}
+    runs-on: macos-15-intel
+    strategy:
+      matrix:
+        platform: ${{ fromJSON(needs.changes.outputs.darwin-arm64) }}
+    permissions: *coverage-permissions
+    env:
+      RUST_UNIT_PASSES: core shared rest runtime cli bindings
+      BOXLITE_NO_VM_BACKEND: "1"
     steps: *rust-test-steps
 
   rust-copy-vm:
@@ -1592,6 +1620,7 @@ jobs:
       - build-test-runtime
       - rust
       - rust-macos
+      - rust-macos-x86_64
       - rust-copy-vm
       - serve-rest-e2e
       - python

@@ -332,6 +332,23 @@ Rust has separate Linux and macOS jobs that share the same test steps. A release
 `Test (conclusion)` requires success from the selected release suites. An unreadable PR title or unexpected skip blocks the entry.
 If release PR A enters the queue before ordinary PR B, only A requests macOS, even when B's test commit includes both changes.
 
+### macOS runner architecture
+
+macOS on Apple Silicon is the only supported Mac platform. Clippy and most Rust test passes never execute arm64 product code, so they run on the x86_64 `macos-15-intel` runner.
+
+| macOS job | Runner | Why |
+| --- | --- | --- |
+| Clippy | `macos-15-intel` | It lints `aarch64-apple-darwin` and `aarch64-unknown-linux-musl` by name and runs nothing. |
+| Rust tests, all passes but `vmm` | `macos-15-intel` | No unit test boots a VM. |
+| Rust tests, `vmm` pass | `macos-15` | It tests the arm64 Hypervisor.framework backend. |
+| Everything else | `macos-15` | It builds or loads arm64 code, or costs too little to move. |
+
+A release PR is the exception. Its pull-request runs and its queue run keep Clippy on `macos-15`, and `rust-macos` runs every pass there. Test and Lint detect it by the `chore(release): bump version to ` title prefix or the queue classification.
+
+`RUST_UNIT_PASSES` selects the passes of `make coverage` and `make coverage:lcov`. It takes `all`, the default, or a list from `core shared vmm rest runtime cli bindings guest`. For example, `make coverage:lcov RUST_UNIT_PASSES=vmm` runs only the hypervisor and VMM tests.
+
+An x86_64 Mac has no VM backend, so the hypervisor crate normally refuses to compile there. `BOXLITE_NO_VM_BACKEND=1` lifts that for unit-test builds on that host only. Never set it for a build that ships.
+
 The Linux Rust jobs enable unprivileged user namespaces on their disposable runners
 so SSH guest tests can create private user/mount namespaces. This temporarily disables
 Ubuntu's AppArmor user-namespace restriction, as Nix and REST do on GitHub-hosted Ubuntu.
@@ -505,7 +522,7 @@ The required Test conclusion includes each producer and test job.
 When Rust is selected, the unit matrix and the Linux x64 guest build can start together.
 
 ```text
-Path selection ┬─ Rust Tests (Linux x64, Linux ARM64, macOS ARM64) ──────────→ Codecov (rust-unit)
+Path selection ┬─ Rust Tests (Linux x64, Linux ARM64, macOS on both CPUs) ───→ Codecov (rust-unit)
                └─ Linux x64 guest → Linux x64 runtime → VM file-copy tests → Codecov (rust-unit)
 ```
 
