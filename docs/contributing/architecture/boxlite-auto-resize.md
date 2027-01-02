@@ -1,5 +1,11 @@
 # 写入 3 GiB，BoxLite 的 auto-resize 为什么曾把目标推到近 20 GiB？
 
+## 临时开关
+
+当前功能默认关闭。设置 `BOXLITE_AUTO_RESIZE=1` 后，Guest 使用
+`auto-resize` Cargo feature，Runner 启动 Guest VSOCK resize 服务。CI 和
+auto-resize UT 都显式设置这个变量。上层方案补齐后可以移除该开关。
+
 ## TL;DR
 
 BoxLite 让 Guest 按当前工作集计算内存总量，让 Runner 合并同方向请求，切换方向前等旧请求完成并重新采样。

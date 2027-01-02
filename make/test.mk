@@ -11,6 +11,7 @@ PHONY_TARGETS += test test\:unit\:cli test\:unit\:vmm test\:unit\:guest test\:gu
 PHONY_TARGETS += test\:integration\:vmm\:kvm test\:integration\:vmm\:elf test\:integration\:vmm\:linux _ensure-kvm _ensure-vmm-kernel test\:vmm\:boot
 PHONY_TARGETS += test\:integration\:vmm\:hvf _ensure-hvf
 PHONY_TARGETS += test\:apps\:runner
+PHONY_TARGETS += test\:auto-resize test\:auto-resize\:guest test\:auto-resize\:runner
 PHONY_TARGETS += test\:unit\:openapi\:server
 PHONY_TARGETS += test\:apps\:infra-local
 PHONY_TARGETS += test\:apps\:mbuild
@@ -949,6 +950,18 @@ test\:apps\:github-ci-runner: _ensure-apps-deps
 test\:apps\:runner: dev\:go
 	@echo "🧪 Running runner Go tests..."
 	@cd apps/runner && $(GO_DEV_ENV) go test -tags $(GO_DEV_TAGS),boxlite_runner $(GOTEST_RACE) ./... $(GOTEST_FILTER)
+
+# Temporary auto-resize verification. The feature is intentionally opt-in so
+# ordinary builds and tests keep the Guest/Runner resize path disabled.
+test\:auto-resize: test\:auto-resize\:guest test\:auto-resize\:runner
+
+test\:auto-resize\:guest:
+	@cargo test -p boxlite-guest --no-default-features --bin boxlite-guest -- service::memory_growth_client::tests $(CARGOTEST_FILTER)
+	@BOXLITE_AUTO_RESIZE=1 cargo test -p boxlite-guest --features auto-resize --bin boxlite-guest -- service::memory_growth_client::tests $(CARGOTEST_FILTER)
+	@BOXLITE_AUTO_RESIZE=1 cargo test -p boxlite-guest --features auto-resize --bin boxlite-guest -- service::memory_pressure::enabled::tests $(CARGOTEST_FILTER)
+
+test\:auto-resize\:runner: dev\:go
+	@cd apps/runner && BOXLITE_AUTO_RESIZE=1 $(GO_DEV_ENV) GOFLAGS=-tags=$(GO_DEV_TAGS),boxlite_runner go test -count=1 ./cmd/runner/config ./pkg/services ./pkg/boxlite
 
 PHONY_TARGETS += test\:integration\:runner test\:integration\:runner\:agents
 test\:integration\:runner: dev\:go

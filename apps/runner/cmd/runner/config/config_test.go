@@ -56,6 +56,35 @@ func TestGetConfigLegacyCredentialsAndDefaults(t *testing.T) {
 	}
 }
 
+func TestGetConfigAutoResizeIsOptIn(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		enabled string
+		want    bool
+	}{
+		{name: "disabled by default", want: false},
+		{name: "enabled explicitly", enabled: "1", want: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cleanConfig(t)
+			t.Setenv("BOXLITE_API_URL", "https://api.example.test")
+			t.Setenv("BOXLITE_RUNNER_TOKEN", "runner-token")
+			t.Setenv("RUNNER_DOMAIN", "127.0.0.1")
+			if tc.enabled != "" {
+				t.Setenv("BOXLITE_AUTO_RESIZE", tc.enabled)
+			}
+
+			cfg, err := GetConfig()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if cfg.AutoResizeEnabled != tc.want {
+				t.Fatalf("AutoResizeEnabled=%t, want %t", cfg.AutoResizeEnabled, tc.want)
+			}
+		})
+	}
+}
+
 func TestGetConfigPrefersAndCachesRunnerSettings(t *testing.T) {
 	cleanConfig(t)
 	t.Setenv("SERVER_URL", "https://legacy.example.test")

@@ -12,7 +12,9 @@ name = "boxlite-guest"
 path = "src/main.rs"
 
 [features]
-default = ["ebpf-memory-pressure"]
+default = []
+# Temporary feature gate for the Guest/Runner memory auto-resize path.
+auto-resize = ["ebpf-memory-pressure"]
 # eBPF ring-buffer wakeups for the Guest memory monitor.
 ebpf-memory-pressure = ["dep:aya"]
 # Run the production mount adapter as initramfs PID 1 for native VMM acceptance.

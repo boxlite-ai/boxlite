@@ -651,6 +651,7 @@ async fn build_config(
         &ready_transport,
         guest_rootfs.as_ref(),
         options,
+        auto_resize_enabled(),
     )?;
 
     // The box's one network backend: it produces the wire spec now, and is
@@ -1038,6 +1039,7 @@ fn build_guest_entrypoint(
     ready_transport: &BoxTransport,
     guest_rootfs: Option<&GuestRootfs>,
     options: &crate::runtime::options::BoxOptions,
+    auto_resize: bool,
 ) -> BoxliteResult<Entrypoint> {
     let listen_uri = transport.to_uri();
     let ready_notify_uri = ready_transport.to_uri();
@@ -1050,6 +1052,7 @@ fn build_guest_entrypoint(
     builder.with_arg(&ready_notify_uri);
 
     // Only runner-managed guests with an online memory window start auto-resize.
+    // The temporary BOXLITE_AUTO_RESIZE switch is intentionally default-off.
     let runner_id = runner_box_id(options);
     let min_memory_mib = options
         .memory_mib
@@ -1057,6 +1060,7 @@ fn build_guest_entrypoint(
         .to_string();
     if !builder.with_env("BOXLITE_BOX_ID", runner_id.unwrap_or(box_id.as_str()))
         || (runner_id.is_some()
+            && auto_resize
             && options.native_hotplug_mib(engine) > 0
             && !builder.with_env("BOXLITE_MIN_MEMORY_MIB", &min_memory_mib))
     {
@@ -1071,6 +1075,19 @@ fn build_guest_entrypoint(
     // The guest init process inherits them from the container environment.
 
     Ok(builder.build())
+}
+
+fn auto_resize_enabled() -> bool {
+    auto_resize_flag_enabled(std::env::var_os("BOXLITE_AUTO_RESIZE"))
+}
+
+fn auto_resize_flag_enabled(value: Option<std::ffi::OsString>) -> bool {
+    value.is_some_and(|value| {
+        matches!(
+            value.to_str().map(str::to_ascii_lowercase).as_deref(),
+            Some("1" | "true" | "yes" | "on")
+        )
+    })
 }
 
 /// Create the box's **one** network backend by routing box-level policy through
@@ -2430,6 +2447,20 @@ mod tests {
         pub(super) static START_VM: fn(&InstanceSpec) -> BoxliteResult<()>;
     }
 
+    #[test]
+    fn auto_resize_flag_is_explicit_and_default_off() {
+        for value in [None, Some("0"), Some("false"), Some("")] {
+            assert!(!auto_resize_flag_enabled(
+                value.map(std::ffi::OsString::from)
+            ));
+        }
+        for value in ["1", "true", "TRUE", "yes", "on"] {
+            assert!(auto_resize_flag_enabled(Some(std::ffi::OsString::from(
+                value
+            ))));
+        }
+    }
+
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     #[test]
     fn memory_growth_uses_the_runner_boot_memory_floor() {
@@ -2450,6 +2481,7 @@ mod tests {
             &BoxTransport::vsock(1001),
             None,
             &options,
+            true,
         )
         .unwrap();
         assert_eq!(
@@ -2480,6 +2512,7 @@ mod tests {
                 &BoxTransport::vsock(1001),
                 None,
                 &options,
+                false,
             )
             .unwrap();
             assert!(

@@ -178,6 +178,17 @@ decode this field as an integer and reject them.
 
 ### Guest memory auto-resize
 
+Auto-resize is temporarily disabled by default. Enable it explicitly for both
+the Runner process and the Guest build with `BOXLITE_AUTO_RESIZE=1`. The Guest
+build then uses the `auto-resize` Cargo feature, and Runner starts the Guest
+VSOCK resize server. Leaving the variable unset keeps the normal Box path
+unchanged.
+
+```bash
+BOXLITE_AUTO_RESIZE=1 make guest PROFILE=debug
+BOXLITE_AUTO_RESIZE=1 make test:auto-resize
+```
+
 The Guest connects to Runner over VSOCK port 2697 and sends `{"type":"hello"}`.
 On Linux, Runner looks up the Unix socket peer's host PID in the running Box
 inventory. If the VMM runs under a jailer, Runner can find the supervisor
