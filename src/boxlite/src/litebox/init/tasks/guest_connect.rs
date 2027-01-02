@@ -116,6 +116,10 @@ impl PipelineTask<InitCtx> for GuestConnectTask {
             )
             .await
             .inspect_err(|e| log_task_error(&box_id, task_name, e))?;
+            let logs = ctx.lock().await.logs.take();
+            if let Some(tx) = logs.filter(|tx| !tx.is_closed()) {
+                crate::litebox::logs::subscribe(&session, tx, true).await;
+            }
             if let Some(socket) = restore_socket {
                 // IPv4 is ready. Clone before attaching the task so the check
                 // cannot keep its own cancellation handle alive.

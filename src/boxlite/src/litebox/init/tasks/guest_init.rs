@@ -108,34 +108,32 @@ impl PipelineTask<InitCtx> for GuestInitTask {
         let task_name = self.name();
         let box_id = task_start(&ctx, task_name).await;
 
-        let (skip_guest_init, guest_session, container_id, detach) = {
-            let ctx = ctx.lock().await;
+        let (skip_guest_init, maybe_guest_session, container_id, detach, logs) = {
+            let mut ctx = ctx.lock().await;
             let effective_cid = ctx
                 .app_snapshot_container_id
                 .as_ref()
                 .unwrap_or(&ctx.config.container.id)
                 .as_str()
                 .to_owned();
-            if ctx.skip_guest_init {
-                (true, None, effective_cid, false)
-            } else {
-                let guest_session = ctx
-                    .guest_session
-                    .clone()
-                    .ok_or_else(|| BoxliteError::Internal("connect task must run first".into()))?;
-                (
-                    false,
-                    Some(guest_session),
-                    effective_cid,
-                    ctx.config.options.detach,
-                )
-            }
+            (
+                ctx.skip_guest_init,
+                ctx.guest_session.clone(),
+                effective_cid,
+                ctx.config.options.detach,
+                ctx.logs.take(),
+            )
         };
 
         if skip_guest_init {
             // Warm app-snapshot boots start from a clean template with an empty
             // hotplug window and boot-sized cgroup limit; baseline capture is
             // deferred to the first online memory resize call.
+            if let Some(tx) = logs.filter(|tx| !tx.is_closed()) {
+                let guest_session = maybe_guest_session
+                    .ok_or_else(|| BoxliteError::Internal("connect task must run first".into()))?;
+                crate::litebox::logs::subscribe(&guest_session, tx, true).await;
+            }
             tracing::debug!(
                 box_id = %box_id,
                 container_id = %container_id,
@@ -145,7 +143,7 @@ impl PipelineTask<InitCtx> for GuestInitTask {
             return Ok(());
         }
 
-        let guest_session = guest_session
+        let guest_session = maybe_guest_session
             .ok_or_else(|| BoxliteError::Internal("connect task must run first".into()))?;
 
         if self.auto_start && self.shutdown_token.is_cancelled() {
@@ -170,6 +168,9 @@ impl PipelineTask<InitCtx> for GuestInitTask {
             }
         };
 
+        if let Some(tx) = logs.filter(|tx| !tx.is_closed()) {
+            crate::litebox::logs::subscribe(&guest_session, tx, false).await;
+        }
         let outcome = run_guest_init_with_interface(
             guest_session.clone(),
             guest_interface,
@@ -1283,6 +1284,26 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM box_state", [], |row| row.get(0))
             .unwrap();
         assert_eq!(rows, 0);
+
+        // When runtime logs are armed on warm boot, connect task must have provided a guest_session.
+        let (tx, _rx) = crate::litebox::logs::channel();
+        let (_dir2, ctx2, _guard2, _paths2) = test_connect_ctx(false);
+        {
+            let mut guard = ctx2.lock().await;
+            guard.config.engine_kind = crate::vmm::VmmKind::Native;
+            guard.skip_guest_init = true;
+            guard.logs = Some(tx);
+        }
+        let task2 = Box::new(GuestInitTask {
+            auto_start: true,
+            started: Arc::new(AtomicBool::new(false)),
+            shutdown_token: CancellationToken::new(),
+        });
+        let err = task2
+            .run(ctx2)
+            .await
+            .expect_err("open logs require guest_session");
+        assert!(err.to_string().contains("connect task must run first"));
     }
 
     #[test]

@@ -1632,15 +1632,18 @@ impl RuntimeImpl {
         // Drop must retry if any await below is cancelled or incomplete.
         self.sync_cleanup_pending.store(true, Ordering::Release);
 
-        // Collect all active non-detached boxes
-        let mut active_boxes: Vec<SharedBoxImpl> = {
+        // Collect all active non-detached boxes, and release pending log senders
+        // on detached unbooted handles invalidated by shutdown_token.cancel().
+        let (mut active_boxes, detached_boxes): (Vec<SharedBoxImpl>, Vec<SharedBoxImpl>) = {
             let sync = self.sync_state.read().unwrap();
             sync.active_boxes_by_id
                 .values()
                 .filter_map(|weak| weak.upgrade())
-                .filter(|box_impl| !box_impl.config.options.detach)
-                .collect()
+                .partition(|box_impl| !box_impl.config.options.detach)
         };
+        for box_impl in detached_boxes {
+            box_impl.close_pending_logs();
+        }
         let mut seen_ids: HashSet<BoxID> = active_boxes.iter().map(|bx| bx.id().clone()).collect();
 
         // Also sweep non-detached Paused boxes persisted in the DB even when
@@ -3706,9 +3709,12 @@ impl RuntimeImpl {
         box_name: Option<&str>,
         cancel: bool,
     ) {
-        let token = {
+        let (removed_box, token) = {
             let mut sync = self.sync_state.write().unwrap();
-            sync.active_boxes_by_id.remove(box_id);
+            let removed_box = sync
+                .active_boxes_by_id
+                .remove(box_id)
+                .and_then(|weak| weak.upgrade());
             if let Some(name) = box_name {
                 sync.active_boxes_by_name.remove(name);
             }
@@ -3719,9 +3725,12 @@ impl RuntimeImpl {
             }
             sync.recent_removals
                 .push_back((removal_epoch, box_id.clone()));
-            sync.box_exec_tokens.remove(box_id)
+            (removed_box, sync.box_exec_tokens.remove(box_id))
         };
         tracing::trace!(box_id = %box_id, name = ?box_name, "Invalidated BoxImpl cache");
+        if let Some(box_impl) = removed_box {
+            box_impl.close_pending_logs();
+        }
         if cancel && let Some(token) = token {
             token.cancel();
         }

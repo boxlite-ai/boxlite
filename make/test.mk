@@ -556,10 +556,10 @@ test\:warm-cache\:rust: $(if $(SETUP_DONE),,runtime\:debug)
 test\:integration\:rust: $(if $(SETUP_DONE),,runtime\:debug test\:warm-cache\:rust)
 	@echo "🧪 Running Rust integration tests (requires VM)..."
 	@if command -v cargo-nextest >/dev/null 2>&1; then \
-		cargo nextest run -p boxlite --features krun,gvproxy,native --test '*' --no-fail-fast --profile vm \
+		cargo nextest run -p boxlite --features krun,gvproxy,native,runner-internal --test '*' --no-fail-fast --profile vm \
 			$(NEXTEST_FILTER); \
 	else \
-		cargo test -p boxlite --features krun,gvproxy,native --test '*' --no-fail-fast -- --test-threads=1 --nocapture \
+		cargo test -p boxlite --features krun,gvproxy,native,runner-internal --test '*' --no-fail-fast -- --test-threads=1 --nocapture \
 			$(CARGOTEST_FILTER); \
 	fi
 
@@ -1176,7 +1176,7 @@ test\:integration\:vmm\:m2: MATRIX = m2
 test\:integration\:vmm\:m3: MATRIX = m3
 test\:integration\:vmm\:m2 test\:integration\:vmm\:m2\:run test\:integration\:vmm\:m2\:list: MATRIX_TEST_SUITES = $(M2_TEST_SUITES)
 test\:integration\:vmm\:m3 test\:integration\:vmm\:m3\:run test\:integration\:vmm\:m3\:list: MATRIX_TEST_SUITES = $(M3_TEST_SUITES) $(if $(filter native,$(ENGINE)),runtime_mounts)
-MATRIX_TEST_ARGS = -p boxlite --features krun,gvproxy,native $(foreach suite,$(MATRIX_TEST_SUITES),--test $(suite)) --run-ignored all --profile vm $(NEXTEST_FILTER)
+MATRIX_TEST_ARGS = -p boxlite --features krun,gvproxy,native,runner-internal $(foreach suite,$(MATRIX_TEST_SUITES),--test $(suite)) --run-ignored all --profile vm $(NEXTEST_FILTER)
 
 test\:integration\:vmm\:m2 test\:integration\:vmm\:m3: _ensure-kvm _ensure-vmm-kernel $(if $(SETUP_DONE),,runtime\:debug)
 	@ENGINE='$(ENGINE)' MATRIX_MAKE='$(MAKE)' bash "$(SCRIPT_DIR)/test/vmm-matrix.sh" '$(MATRIX)' $(MATRIX_TEST_SUITES)

@@ -20,6 +20,7 @@ pub(in crate::service) mod error;
 #[cfg(target_os = "linux")]
 pub mod exec_handle;
 pub(in crate::service) mod executor;
+mod logs;
 mod output;
 pub(crate) mod process_instance;
 pub(in crate::service) mod registry;
@@ -245,6 +246,31 @@ impl Execution for GuestServer {
         Ok(Response::new(boxlite_shared::ListExecutionsResponse {
             executions: self.registry.list_executions().await,
         }))
+    }
+
+    type SubscribeLogsStream =
+        futures::stream::BoxStream<'static, Result<boxlite_shared::LogEvent, Status>>;
+
+    async fn subscribe_logs(
+        &self,
+        request: Request<Streaming<boxlite_shared::LogRequest>>,
+    ) -> Result<Response<Self::SubscribeLogsStream>, Status> {
+        let mut requests = request.into_inner();
+        let Some(open) = requests.message().await? else {
+            return Err(Status::invalid_argument("expected log subscription"));
+        };
+        if open.acknowledge {
+            return Err(Status::invalid_argument("expected log subscription"));
+        }
+        if !open.replace && self.init_state.lock().await.initialized {
+            return Err(Status::failed_precondition(
+                "subscribe before guest initialization",
+            ));
+        }
+        self.registry
+            .subscribe_logs(requests, open.replace)
+            .await
+            .map(Response::new)
     }
 
     type AttachStream = Pin<Box<dyn Stream<Item = Result<ExecOutput, Status>> + Send + 'static>>;
@@ -514,7 +540,7 @@ async fn spawn_execution(
     reservation: Option<&registry::ExecutionReservation>,
 ) -> Result<ExecResponse, ExecResponse> {
     let started_at_ms = now_ms();
-
+    let log_eligible = logs::is_workload_log_eligible(req.tty.is_some(), ssh_workload.as_ref());
     let spawned_at = std::time::Instant::now();
 
     let (state, pid, process) = match spawn_with_executor(server, &req, &execution_id, ssh_workload)
@@ -547,15 +573,18 @@ async fn spawn_execution(
             (state, pid, process)
         }
     };
-    let state = state.with_metadata(boxlite_shared::ExecutionInfo {
-        execution_id: execution_id.clone(),
-        argv: std::iter::once(req.program.clone())
-            .chain(req.args.iter().cloned())
-            .collect(),
-        started_at: started_at_ms,
-        tty: req.tty.is_some(),
-        is_main_session: false,
-    });
+    let state = state
+        .with_metadata(boxlite_shared::ExecutionInfo {
+            execution_id: execution_id.clone(),
+            argv: std::iter::once(req.program.clone())
+                .chain(req.args.iter().cloned())
+                .collect(),
+            started_at: started_at_ms,
+            tty: req.tty.is_some(),
+            is_main_session: false,
+        })
+        .with_spawned_at(spawned_at)
+        .with_log_eligible(log_eligible);
     if let Some(reservation) = reservation {
         if !server.registry.publish(reservation, state.clone()).await {
             state.abort_unpublished().await;

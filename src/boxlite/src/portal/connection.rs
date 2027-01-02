@@ -71,6 +71,10 @@ impl Connection {
         }
     }
 
+    pub(super) async fn independent_channel(&self) -> BoxliteResult<Channel> {
+        connect_transport(&self.inner.transport).await
+    }
+
     /// Start establishing the channel in the background so the transport and
     /// HTTP/2 handshake overlaps with subsequent initialization work.
     pub fn preconnect(&self) {

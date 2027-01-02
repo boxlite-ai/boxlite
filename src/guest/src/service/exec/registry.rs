@@ -189,6 +189,7 @@ fn enforce_tombstone_limits(inner: &mut RegistryInner) {
 /// methods for registration, lookup, and lifecycle management.
 #[derive(Clone)]
 pub(crate) struct ExecutionRegistry {
+    pub(crate) logs: super::logs::Logs,
     inner: Arc<Mutex<RegistryInner>>,
 }
 
@@ -197,6 +198,7 @@ impl ExecutionRegistry {
     pub fn new() -> Self {
         Self {
             inner: Arc::new(Mutex::new(RegistryInner::default())),
+            logs: Default::default(),
         }
     }
 
@@ -272,7 +274,18 @@ impl ExecutionRegistry {
         if inner.is_shutting_down || inner.entries.contains_key(&exec_id) {
             return false;
         }
-        inner.entries.insert(exec_id, ExecutionEntry::Live(state));
+        let follow = state
+            .is_log_eligible()
+            .then(|| self.logs.acquire_reader())
+            .flatten();
+        let is_main = state.is_main_session();
+        let spawned_at = state.spawned_at();
+        inner
+            .entries
+            .insert(exec_id.clone(), ExecutionEntry::Live(state.clone()));
+        if let Some(reader) = follow {
+            reader.follow(state, exec_id, is_main, spawned_at);
+        }
         true
     }
 
@@ -325,9 +338,56 @@ impl ExecutionRegistry {
         if !matches!(entry, ExecutionEntry::Reserved { ticket } if *ticket == reservation.ticket) {
             return false;
         }
-        *entry = ExecutionEntry::Live(state);
+        let follow = state
+            .is_log_eligible()
+            .then(|| self.logs.acquire_reader())
+            .flatten();
+        let is_main = state.is_main_session();
+        let spawned_at = state.spawned_at();
+        *entry = ExecutionEntry::Live(state.clone());
         reservation.released.store(true, Ordering::Release);
+        if let Some(reader) = follow {
+            reader.follow(state, reservation.execution_id.clone(), is_main, spawned_at);
+        }
         true
+    }
+
+    #[allow(clippy::result_large_err)]
+    pub(super) async fn subscribe_logs(
+        &self,
+        requests: impl futures::Stream<Item = Result<boxlite_shared::LogRequest, tonic::Status>>
+            + Send
+            + Unpin
+            + 'static,
+        replace: bool,
+    ) -> Result<
+        futures::stream::BoxStream<'static, Result<boxlite_shared::LogEvent, tonic::Status>>,
+        tonic::Status,
+    > {
+        let inner = self.inner.lock().await;
+        if inner.is_shutting_down {
+            return Err(tonic::Status::failed_precondition("guest is shutting down"));
+        }
+        let stream = self.logs.subscribe_with_mode(requests, replace)?;
+        if replace {
+            let mut live_ids: Vec<&String> = inner.entries.keys().collect();
+            live_ids.sort();
+            for exec_id in live_ids {
+                if let Some(ExecutionEntry::Live(state)) = inner.entries.get(exec_id) {
+                    if state.is_log_eligible() && !state.has_exited() {
+                        if let Some(reader) = self.logs.acquire_reader() {
+                            reader.follow_from_tail(
+                                state.clone(),
+                                exec_id.clone(),
+                                state.is_main_session(),
+                                state.spawned_at(),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        Ok(stream)
     }
 
     #[cfg(test)]
@@ -600,10 +660,16 @@ impl ExecutionRegistry {
         true
     }
 
-    /// Gracefully shutdown all running executions.
-    ///
-    /// Sends SIGTERM first, waits for exit with timeout, then SIGKILL if needed.
+    /// Gracefully shutdown all running executions and release their resources.
+    #[cfg(test)]
     pub async fn shutdown_all(&self, timeout_ms: u64) {
+        self.stop_all_processes(timeout_ms).await;
+        self.release_remaining_states().await;
+    }
+
+    /// Stop all running managed executions (SIGTERM, bounded wait, then SIGKILL)
+    /// without releasing output drains yet so callers can sync filesystems first.
+    pub async fn stop_all_processes(&self, timeout_ms: u64) {
         self.stop_lifecycle_manager().await;
 
         let mut states_to_wait = Vec::new();
@@ -663,11 +729,10 @@ impl ExecutionRegistry {
                 }
             }
         }
-
-        self.release_remaining_states().await;
     }
 
-    async fn release_remaining_states(&self) {
+    /// Release all remaining managed execution states and abort any open output drains.
+    pub async fn release_remaining_states(&self) {
         let states = {
             let mut inner = self.inner.lock().await;
             std::mem::take(&mut inner.entries)
@@ -688,6 +753,21 @@ impl ExecutionRegistry {
                 })
                 .collect::<Vec<_>>()
         };
+        // release_resources aborts pipe reads. Give exiting commands one shared
+        // grace period to reach EOF even when a descendant inherited a pipe.
+        if self.logs.active() {
+            let drains = futures::future::join_all(
+                states
+                    .iter()
+                    .map(ExecutionState::wait_terminal_output_summary),
+            );
+            if tokio::time::timeout(Duration::from_millis(500), drains)
+                .await
+                .is_err()
+            {
+                warn!("incomplete execution output during log drain");
+            }
+        }
         for state in states {
             state.release_resources().await;
         }
@@ -1542,5 +1622,24 @@ mod release_tests {
             registry.lifecycle_manager_ended_cleanly().await,
             "the manager must finish its own loop rather than be aborted"
         );
+    }
+
+    #[tokio::test]
+    async fn release_remaining_states_bounds_log_drain_wait_for_open_pipes() {
+        let registry = ExecutionRegistry::new();
+        let _observer = registry
+            .logs
+            .subscribe(futures::stream::pending())
+            .expect("log observer must subscribe");
+        assert!(registry.logs.active());
+
+        let (state, _peers) = state_with_open_pipes(12_403);
+        registry.register("open-pipe".into(), state).await;
+
+        tokio::time::timeout(Duration::from_secs(2), registry.release_remaining_states())
+            .await
+            .expect("log drain grace must time out cleanly when a pipe stays open");
+
+        assert!(registry.get("open-pipe").await.is_none());
     }
 }

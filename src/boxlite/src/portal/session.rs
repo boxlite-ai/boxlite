@@ -28,6 +28,10 @@ impl GuestSession {
         }
     }
 
+    pub(crate) async fn log_channel(&self) -> BoxliteResult<tonic::transport::Channel> {
+        self.connection.independent_channel().await
+    }
+
     /// Cancel the optional IPv6 check when the last restored session drops.
     pub(crate) fn track_link_confirmation(&mut self, task: tokio::task::JoinHandle<()>) {
         self.link_confirmation = Some(Arc::new(AbortOnDropHandle::new(task)));

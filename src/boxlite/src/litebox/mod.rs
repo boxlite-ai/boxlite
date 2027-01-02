@@ -16,6 +16,11 @@ mod exec;
 mod executions;
 pub(crate) mod init;
 pub(crate) mod local_snapshot;
+#[cfg(any(test, feature = "runner-internal"))]
+#[doc(hidden)]
+pub mod logs;
+#[cfg(not(any(test, feature = "runner-internal")))]
+pub(crate) mod logs;
 mod manager;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod memory_resize;

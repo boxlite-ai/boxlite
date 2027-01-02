@@ -79,6 +79,8 @@ enum OutputSource {
 struct StreamState {
     enabled: bool,
     finished: bool,
+    /// True only when the stream reached clean EOF (never set on reader error or drain abort).
+    eof: bool,
     total_bytes: u64,
     last_sequence: Option<u64>,
 }
@@ -99,12 +101,14 @@ impl OutputManager {
                 stdout: StreamState {
                     enabled: stdout_enabled,
                     finished: !stdout_enabled,
+                    eof: !stdout_enabled,
                     total_bytes: 0,
                     last_sequence: None,
                 },
                 stderr: StreamState {
                     enabled: stderr_enabled,
                     finished: !stderr_enabled,
+                    eof: !stderr_enabled,
                     total_bytes: 0,
                     last_sequence: None,
                 },
@@ -150,6 +154,19 @@ impl OutputManager {
         for task in tasks {
             let _ = task.await;
         }
+        let mut state = self.inner.lock().await;
+        if !state.stdout.finished || !state.stderr.finished {
+            state.stdout.finished = true;
+            state.stderr.finished = true;
+            if state.failure.is_none() {
+                state.failure = Some(ReaderFailure {
+                    sequence: state.next_sequence,
+                    message: "execution output drain aborted".to_string(),
+                });
+            }
+            drop(state);
+            self.updated.send_replace(());
+        }
     }
 
     // `tonic::Status` is the guest's gRPC error type and is wide enough to trip
@@ -163,13 +180,13 @@ impl OutputManager {
                 "execution output is finalizing",
             ));
         }
-        Ok(self.attach_stream(lease))
+        Ok(self.read_stream(Some(lease), false))
     }
 
     #[allow(clippy::result_large_err)]
     pub(crate) async fn attach_retained(&self) -> Result<AttachStream, Status> {
         let lease = self.claim_consumer().await?;
-        Ok(self.attach_stream(lease))
+        Ok(self.read_stream(Some(lease), false))
     }
 
     /// The lease flag itself, so a holder can test it without taking any lock.
@@ -194,11 +211,19 @@ impl OutputManager {
         Ok(lease)
     }
 
-    fn attach_stream(&self, lease: ConsumerLease) -> AttachStream {
+    pub(super) fn log_stream(&self) -> AttachStream {
+        self.read_stream(None, false)
+    }
+
+    pub(super) fn log_stream_from_tail(&self) -> AttachStream {
+        self.read_stream(None, true)
+    }
+
+    fn read_stream(&self, lease: Option<ConsumerLease>, from_tail: bool) -> AttachStream {
         let manager = self.clone();
         let output = stream! {
             let _lease = lease;
-            let mut next_sequence = 0;
+            let mut next_sequence = (!from_tail).then_some(0);
             let mut stdout_end_sent = false;
             let mut stderr_end_sent = false;
             let mut updates = manager.updated.subscribe();
@@ -213,31 +238,32 @@ impl OutputManager {
 
                 let next = {
                     let state = manager.inner.lock().await;
+                    let seq = next_sequence.get_or_insert(state.next_sequence);
 
-                    if next_sequence < state.oldest_sequence {
-                        next_sequence = state.oldest_sequence;
+                    if *seq < state.oldest_sequence {
+                        *seq = state.oldest_sequence;
                     }
                     let failure = state
                         .failure
                         .as_ref()
-                        .filter(|failure| next_sequence >= failure.sequence);
+                        .filter(|failure| *seq >= failure.sequence);
                     if let Some(failure) = failure {
                         Next::Error(Status::internal(failure.message.clone()))
-                    } else if state.stdout.ready_to_end(next_sequence) && !stdout_end_sent {
+                    } else if state.stdout.ready_to_end(*seq) && !stdout_end_sent {
                         stdout_end_sent = true;
                         Next::Item(end_output(OutputSource::Stdout, state.stdout.total_bytes))
-                    } else if state.stderr.ready_to_end(next_sequence) && !stderr_end_sent {
+                    } else if state.stderr.ready_to_end(*seq) && !stderr_end_sent {
                         stderr_end_sent = true;
                         Next::Item(end_output(OutputSource::Stderr, state.stderr.total_bytes))
-                    } else if next_sequence < state.next_sequence {
-                        let index = (next_sequence - state.oldest_sequence) as usize;
+                    } else if *seq < state.next_sequence {
+                        let index = (*seq - state.oldest_sequence) as usize;
                         let output = state
                             .entries
                             .get(index)
                             .expect("ring sequence must exist")
                             .output
                             .clone();
-                        next_sequence += 1;
+                        *seq += 1;
                         Next::Item(output)
                     } else if (!state.stdout.enabled || stdout_end_sent)
                         && (!state.stderr.enabled || stderr_end_sent)
@@ -401,7 +427,9 @@ impl OutputManager {
 
     async fn reader_finished(&self, source: OutputSource) {
         let mut state = self.inner.lock().await;
-        state.stream_mut(source).finished = true;
+        let stream = state.stream_mut(source);
+        stream.finished = true;
+        stream.eof = true;
         drop(state);
         self.updated.send_replace(());
     }
@@ -432,7 +460,7 @@ impl OutputState {
 impl StreamState {
     fn ready_to_end(&self, next_sequence: u64) -> bool {
         self.enabled
-            && self.finished
+            && self.eof
             && self
                 .last_sequence
                 .is_none_or(|last_sequence| next_sequence > last_sequence)
@@ -741,5 +769,48 @@ mod tests {
         };
         assert!(stdout.data.is_empty());
         assert_eq!(stdout.total_bytes, Some(8));
+    }
+
+    #[tokio::test]
+    async fn shutdown_drains_does_not_emit_synthetic_eof_for_aborted_empty_stream() {
+        let (stdout_read, stdout_write) = nix::unistd::pipe().unwrap();
+        let (stderr_read, _stderr_write) = nix::unistd::pipe().unwrap();
+        let manager = OutputManager::new(
+            Some(ExecStdout::new(stdout_read).unwrap()),
+            Some(ExecStderr::new(stderr_read).unwrap()),
+        );
+
+        nix::unistd::write(&stdout_write, b"hello").unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            loop {
+                if manager.retained_bytes().await == 5 {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+
+        // Abort drains while both pipes are still open (stderr never wrote any bytes).
+        manager.shutdown_drains().await;
+
+        let mut stream = manager.log_stream();
+        let first = stream.next().await.unwrap().unwrap();
+        assert!(matches!(
+            first.event,
+            Some(exec_output::Event::Stdout(Stdout {
+                data,
+                total_bytes: None,
+                ..
+            })) if data == b"hello"
+        ));
+
+        // Next item must be the drain-aborted error, NOT a fabricated stderr total_bytes: Some(0).
+        let second = stream.next().await.unwrap();
+        assert!(
+            second.is_err(),
+            "aborted empty stderr must not emit synthetic EOF total_bytes, got: {second:?}"
+        );
     }
 }

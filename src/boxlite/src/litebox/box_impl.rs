@@ -213,6 +213,7 @@ pub(crate) struct BoxImpl {
     /// independent of handle lifetime.
     pub(crate) exec_shutdown_token: CancellationToken,
     auto_removed: AtomicBool,
+    pub(super) pending_logs: parking_lot::Mutex<Option<super::logs::LogSender>>,
 
     /// Event listeners (from runtime options).
     pub(crate) event_listeners: Vec<Arc<dyn EventListener>>,
@@ -279,6 +280,7 @@ impl BoxImpl {
             shutdown_token,
             exec_shutdown_token,
             auto_removed: AtomicBool::new(false),
+            pending_logs: Default::default(),
             event_listeners: Vec::new(), // populated from runtime options
             live: OnceCell::new(),
             container_start: Arc::new(OnceCell::new()),
@@ -468,6 +470,14 @@ impl BoxImpl {
     // OPERATIONS (require LiveState)
     // ========================================================================
 
+    /// Whether this local handle is fresh and eligible to arm runtime logs before boot.
+    #[cfg(any(test, feature = "runner-internal"))]
+    pub(super) fn can_configure_runtime_logs(&self) -> bool {
+        self.state.read().status.can_start()
+            && !self.live.initialized()
+            && !self.shutdown_token.is_cancelled()
+    }
+
     #[cfg(test)]
     pub(crate) async fn start(&self) -> BoxliteResult<()> {
         self.start_with_limits(None).await
@@ -527,12 +537,22 @@ impl BoxImpl {
                 Ok(())
             }
             Err(BoxliteError::NotFound(_)) if self.shutdown_token.is_cancelled() => {
+                self.close_pending_logs();
                 Err(BoxliteError::Stopped(
                     "Handle invalidated after stop(). Use runtime.get() to get a new handle."
                         .into(),
                 ))
             }
-            Err(error) => Err(error),
+            Err(error @ BoxliteError::NotFound(_)) => {
+                self.close_pending_logs();
+                Err(error)
+            }
+            Err(error) => {
+                if self.shutdown_token.is_cancelled() {
+                    self.close_pending_logs();
+                }
+                Err(error)
+            }
         }
     }
 
@@ -547,6 +567,7 @@ impl BoxImpl {
         let op_lock = self.enter_operation().await?;
         // Check if already shutdown (via stop() or runtime shutdown)
         if self.shutdown_token.is_cancelled() {
+            self.close_pending_logs();
             return Err(BoxliteError::Stopped(
                 "Handle invalidated after stop(). Use runtime.get() to get a new handle.".into(),
             ));
@@ -559,6 +580,7 @@ impl BoxImpl {
         // not started*, and this call is what runs it. A spent handle (initialized
         // but no longer Running) is still refused, by `ensure_booted` below.
         if status != BoxStatus::Running && !status.can_start() {
+            self.close_pending_logs();
             return Err(BoxliteError::InvalidState(format!(
                 "Cannot start box in {} state",
                 status
@@ -566,6 +588,7 @@ impl BoxImpl {
         }
 
         if boot.is_some() && (status == BoxStatus::Running || self.live.initialized()) {
+            self.close_pending_logs();
             return Err(BoxliteError::InvalidState(
                 "Managed launch requires a fresh VM run".into(),
             ));
@@ -1289,6 +1312,10 @@ impl BoxImpl {
                 ),
             }
         };
+
+        // Drop any unsubscribed pending receiver before any early return so callers
+        // blocked on `recv()` observe an error instead of waiting forever on a stopped handle.
+        self.pending_logs.lock().take();
 
         // Early exit if already stopped with no live shim or pending restore
         // (idempotent, prevents double-counting).
@@ -2162,6 +2189,11 @@ impl BoxImpl {
         }
     }
 
+    /// Release any unsubscribed runtime-log sender so awaiting receivers observe closure.
+    pub(crate) fn close_pending_logs(&self) {
+        self.pending_logs.lock().take();
+    }
+
     /// Initialize LiveState via BoxBuilder.
     ///
     /// BoxBuilder handles all status types with different execution plans:
@@ -2220,6 +2252,9 @@ impl BoxImpl {
         use super::BoxBuilder;
         use std::sync::Arc;
 
+        // Consume any armed runtime-log sender while holding `operation_lock`
+        // so an early failure drops this attempt's sender before releasing the lock.
+        let pending_logs = self.pending_logs.lock().take();
         let is_first_start = state.status == BoxStatus::Configured;
         // Build the box (lock is held)
         // New and restarted VMs remain guarded until DB persistence succeeds.
@@ -2245,6 +2280,7 @@ impl BoxImpl {
             state,
             Some(Arc::clone(&self.state)),
         )?;
+        builder.logs = pending_logs;
         if let Some(op_lock) = operation_lock {
             builder = builder.with_operation_lock(op_lock);
         }
