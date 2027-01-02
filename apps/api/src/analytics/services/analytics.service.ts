@@ -140,11 +140,12 @@ export class AnalyticsService implements OnApplicationShutdown {
   private async identifyOrganizations(client: ConsentBoundPostHog, organizationIds: string[]): Promise<void> {
     const environment = this.configService.get('posthog.environment')
     for (const groupKey of organizationIds) {
-      await this.accountFacts.identifyOrganization(groupKey, (facts) =>
+      const deliver = (facts: object) =>
         client.deliver(
           groupIdentifyEvent({ groupType: 'organization', groupKey, properties: { ...facts, environment } }),
-        ),
-      )
+        )
+      await this.accountFacts.identifyOrganization(groupKey, deliver)
+      await this.accountFacts.identifyPlan(groupKey, deliver)
     }
   }
 

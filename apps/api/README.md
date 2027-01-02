@@ -2672,6 +2672,22 @@ Redis key `analytics:organization-facts:<organization id>` marks the window. If 
 
 `org.active` needs a member request, so an organization with only tunnel traffic can stay unnamed. `POST /api/organizations` also identifies the new organization right after creating it.
 
+#### Organization plan
+
+With billing configured, the same event also asks Commerce for the organization's plan and sets two more group properties.
+
+| Commerce answers | `plan` | `plan_status` |
+| --- | --- | --- |
+| No live plan | `none` | `none` |
+| `past_due` or `canceled`, also after a failed trial | The plan's name | The same status |
+| `active` with a trial that has not converted | The plan's name | `trialing` |
+| `active` otherwise | The plan's name | `active` |
+
+- The request has two seconds and holds no database connection.
+- Redis key `analytics:organization-plan:<organization id>` marks its own 24-hour window, so a billing failure never delays the name.
+- An error or a malformed answer sends nothing and deletes the key. PostHog keeps the earlier value until later activity succeeds.
+- An organization that leaves keeps its last plan. Filter a chart to active organizations before comparing plans.
+
 ### Console onboarding analytics
 
 Filter `console_onboarding_step` by `action` for Quickstart interactions. Use `selection` to break
