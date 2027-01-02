@@ -885,8 +885,8 @@ mod tests {
         assert!(matches!(demand.timer, ResizeTimer::Idle));
     }
 
-    #[test]
-    fn high_recheck_requires_more_than_fifty_percent_and_arms_twenty_ms_growth() {
+    #[tokio::test]
+    async fn high_recheck_requires_more_than_fifty_percent_and_arms_twenty_ms_growth() {
         let mut demand = ResizeDemand::default();
         let requests = ResizeRequests::default();
 
@@ -905,8 +905,8 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn low_recheck_requires_less_than_thirty_five_percent_and_arms_one_second_monitoring() {
+    #[tokio::test]
+    async fn low_recheck_requires_less_than_thirty_five_percent_and_arms_one_second_monitoring() {
         let mut demand = ResizeDemand::default();
         let requests = ResizeRequests::default();
 
@@ -933,16 +933,16 @@ mod tests {
         assert!(shrink_should_stop(usage(41)));
     }
 
-    #[test]
-    fn shrink_monitor_uses_a_five_millisecond_timer() {
+    #[tokio::test]
+    async fn shrink_monitor_uses_a_five_millisecond_timer() {
         assert!(matches!(
             ResizeTimer::monitor_shrink(),
             ResizeTimer::Shrinking(timer) if timer.period() == SHRINK_SAMPLE_INTERVAL
         ));
     }
 
-    #[test]
-    fn ten_low_samples_transition_to_shrink_timer() {
+    #[tokio::test]
+    async fn ten_low_samples_transition_to_shrink_timer() {
         let mut demand = ResizeDemand {
             timer: ResizeTimer::monitor_low(),
             ..Default::default()
@@ -965,8 +965,8 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn ten_high_samples_cancel_low_monitoring() {
+    #[tokio::test]
+    async fn ten_high_samples_cancel_low_monitoring() {
         let mut demand = ResizeDemand {
             timer: ResizeTimer::monitor_low(),
             ..Default::default()
@@ -986,8 +986,8 @@ mod tests {
         assert!(matches!(demand.timer, ResizeTimer::Idle));
     }
 
-    #[test]
-    fn recheck_replaces_timer_and_clears_stale_resize_targets() {
+    #[tokio::test]
+    async fn recheck_replaces_timer_and_clears_stale_resize_targets() {
         let mut demand = ResizeDemand {
             timer: ResizeTimer::monitor_shrink(),
             growth_target: Some(8192),
