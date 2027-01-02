@@ -282,6 +282,14 @@ test('CodeQL downloads the official Linux x64 gzip bundle before extraction', ()
   assert.match(bundle.pathname, /^\/github\/codeql-action\/releases\/download\/codeql-bundle-v\d+\.\d+\.\d+\/codeql-bundle-linux64\.tar\.gz$/)
 })
 
+test('CodeQL enables the Runner Go build tag during extraction', () => {
+  const steps = workflow('codeql.yml').jobs.analyze.steps
+  const analyze = steps.find((step: any) => step.uses?.startsWith('github/codeql-action/analyze@'))
+  const expression = analyze.env.GOFLAGS.replace(/^\$\{\{\s*|\s*\}\}$/g, '')
+  assert.equal(runInNewContext(expression, { matrix: { language: 'go' } }), '-tags=boxlite_runner')
+  assert.equal(runInNewContext(expression, { matrix: { language: 'c-cpp' } }), '')
+})
+
 test('CodeQL places every language on its qualified runner and retains its build mode', () => {
   const job = workflow('codeql.yml').jobs.analyze
   for (const matrix of job.strategy.matrix.include) assertRunner(job['runs-on'], matrix.runner, { matrix })
