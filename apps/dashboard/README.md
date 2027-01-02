@@ -212,6 +212,15 @@ Vite builds the mock Console in `apps/dist/dashboard-quality`. The mock worker s
 Playwright checks both themes at 375px and 1280px. It tests search, empty results, recovery, layout switching, status filters, reload, Back and automated accessibility.
 It checks that selecting Boxes skips detail requests and tests terminal sizing, attached secrets, volume access, metrics and audit history.
 
+The [viewport checks](scripts/tests/mobile-viewport.mjs) resize **New Box** from 481px to 480px tall and back.
+The same invalid name, error and focus must survive as scrolling moves from the fields to the whole dialog and back.
+Tab must reach **Cancel** at 375×667, 768×480 and 1280×481.
+
+The tests tap screen coordinates because a locator can scroll a hidden button into view.
+
+- At 568×216, two swipes in **Request domain** must reveal **Cancel** only when scrolling is enabled.
+- At 568×320, tapping **View details** must open an Audit event before and after filtering by **Box**.
+
 The [inspector focus checks](scripts/tests/box-focus.mjs) delay mock replies while the dashboard polls normally.
 They track the original **Start** button because a poll can replace it before Playwright checks whether it disappeared.
 
