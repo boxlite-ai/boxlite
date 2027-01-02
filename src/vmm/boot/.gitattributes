@@ -1,0 +1,2 @@
+# Unified diff context lines preserve the kernel source indentation.
+boxlite-anon-rss.patch whitespace=-blank-at-eol,-space-before-tab

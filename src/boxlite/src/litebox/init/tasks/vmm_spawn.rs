@@ -644,8 +644,15 @@ async fn build_config(
     }
 
     // Guest entrypoint
-    let guest_entrypoint =
-        build_guest_entrypoint(&transport, &ready_transport, guest_rootfs.as_ref(), options)?;
+    let guest_entrypoint = build_guest_entrypoint(
+        box_id,
+        *engine_kind,
+        &transport,
+        &ready_transport,
+        guest_rootfs.as_ref(),
+        options,
+        auto_resize_enabled(),
+    )?;
 
     // The box's one network backend: it produces the wire spec now, and is
     // threaded on to LiveState (via the init ctx) for runtime control.
@@ -840,6 +847,10 @@ fn maybe_disable_hotplug_for_cmdline_budget(
         "disabling default native memory hotplug window because the kernel command line would reach the 2048-byte limit"
     );
     instance_spec.hotplug_mib = 0;
+    instance_spec
+        .guest_entrypoint
+        .env
+        .retain(|(key, _)| key != "BOXLITE_MIN_MEMORY_MIB");
     Ok(())
 }
 
@@ -921,7 +932,7 @@ fn populate_guest_env(
     guest_rootfs: Option<&GuestRootfs>,
     options: &crate::runtime::options::BoxOptions,
 ) {
-    // Debug vars first (prioritized - guaranteed space)
+    // The resize configuration, if present, takes priority over optional debug variables.
     if let Ok(v) = std::env::var("RUST_LOG") {
         builder.with_env("RUST_LOG", &v);
     }
@@ -929,15 +940,29 @@ fn populate_guest_env(
         builder.with_env("RUST_BACKTRACE", &v);
     }
 
-    // FILO order: image → user (later overrides earlier)
-    if let Some(guest_rootfs) = guest_rootfs {
-        for (key, value) in &guest_rootfs.env {
+    // Image and caller values cannot override the runner identity or boot floor.
+    for (key, value) in guest_rootfs
+        .into_iter()
+        .flat_map(|rootfs| &rootfs.env)
+        .chain(&options.env)
+    {
+        if !matches!(
+            key.as_str(),
+            "BOXLITE_BOX_ID" | "BOXLITE_MIN_MEMORY_MIB" | "BOXLITE_MEMORY_GROWTH_TOKEN"
+        ) {
             builder.with_env(key, value);
         }
     }
-    for (key, value) in &options.env {
-        builder.with_env(key, value);
-    }
+}
+
+fn runner_box_id(options: &BoxOptions) -> Option<&str> {
+    options
+        .env
+        .iter()
+        .rev()
+        .find(|(key, _)| key == "BOXLITE_BOX_ID")
+        .map(|(_, value)| value.as_str())
+        .filter(|id| !id.is_empty())
 }
 
 /// Build the guest boot environment list using the same ordering, quoting,
@@ -955,6 +980,9 @@ pub(crate) fn build_guest_env(
 ) -> Vec<(String, String)> {
     let executable = format!("{}/boxlite-guest", guest_paths::BIN_DIR);
     let mut builder = GuestEntrypointBuilder::new(executable);
+    if let Some(id) = runner_box_id(options) {
+        builder.with_env("BOXLITE_BOX_ID", id);
+    }
     populate_guest_env(&mut builder, guest_rootfs, options);
     builder.build().env
 }
@@ -1005,10 +1033,13 @@ fn build_post_restore_env(env: &[(String, String)]) -> std::collections::HashMap
 }
 
 fn build_guest_entrypoint(
+    box_id: &BoxID,
+    engine: VmmKind,
     transport: &BoxTransport,
     ready_transport: &BoxTransport,
     guest_rootfs: Option<&GuestRootfs>,
     options: &crate::runtime::options::BoxOptions,
+    auto_resize: bool,
 ) -> BoxliteResult<Entrypoint> {
     let listen_uri = transport.to_uri();
     let ready_notify_uri = ready_transport.to_uri();
@@ -1020,12 +1051,43 @@ fn build_guest_entrypoint(
     builder.with_arg("--notify");
     builder.with_arg(&ready_notify_uri);
 
+    // Only runner-managed guests with an online memory window start auto-resize.
+    // The temporary BOXLITE_AUTO_RESIZE switch is intentionally default-off.
+    let runner_id = runner_box_id(options);
+    let min_memory_mib = options
+        .memory_mib
+        .unwrap_or(crate::runtime::constants::vm_defaults::DEFAULT_MEMORY_MIB)
+        .to_string();
+    if !builder.with_env("BOXLITE_BOX_ID", runner_id.unwrap_or(box_id.as_str()))
+        || (runner_id.is_some()
+            && auto_resize
+            && options.native_hotplug_mib(engine) > 0
+            && !builder.with_env("BOXLITE_MIN_MEMORY_MIB", &min_memory_mib))
+    {
+        return Err(BoxliteError::InvalidArgument(
+            "guest memory resize configuration exceeds the kernel command-line budget".into(),
+        ));
+    }
+
     populate_guest_env(&mut builder, guest_rootfs, options);
 
     // Secret placeholder env vars are injected in container_rootfs.rs (single source of truth).
     // The guest init process inherits them from the container environment.
 
     Ok(builder.build())
+}
+
+fn auto_resize_enabled() -> bool {
+    auto_resize_flag_enabled(std::env::var_os("BOXLITE_AUTO_RESIZE"))
+}
+
+fn auto_resize_flag_enabled(value: Option<std::ffi::OsString>) -> bool {
+    value.is_some_and(|value| {
+        matches!(
+            value.to_str().map(str::to_ascii_lowercase).as_deref(),
+            Some("1" | "true" | "yes" | "on")
+        )
+    })
 }
 
 /// Create the box's **one** network backend by routing box-level policy through
@@ -2383,6 +2445,84 @@ mod tests {
 
     tokio::task_local! {
         pub(super) static START_VM: fn(&InstanceSpec) -> BoxliteResult<()>;
+    }
+
+    #[test]
+    fn auto_resize_flag_is_explicit_and_default_off() {
+        for value in [None, Some("0"), Some("false"), Some("")] {
+            assert!(!auto_resize_flag_enabled(
+                value.map(std::ffi::OsString::from)
+            ));
+        }
+        for value in ["1", "true", "TRUE", "yes", "on"] {
+            assert!(auto_resize_flag_enabled(Some(std::ffi::OsString::from(
+                value
+            ))));
+        }
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn memory_growth_uses_the_runner_boot_memory_floor() {
+        let native_id = crate::BoxIDMint::mint();
+        let options = BoxOptions {
+            env: vec![
+                ("BOXLITE_BOX_ID".into(), "stale".into()),
+                ("BOXLITE_BOX_ID".into(), "public-id".into()),
+                ("BOXLITE_MIN_MEMORY_MIB".into(), "1".into()),
+            ],
+            memory_mib: Some(600),
+            ..Default::default()
+        };
+        let entry = build_guest_entrypoint(
+            &native_id,
+            VmmKind::Native,
+            &BoxTransport::vsock(1000),
+            &BoxTransport::vsock(1001),
+            None,
+            &options,
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            &entry.env[..2],
+            &[
+                ("BOXLITE_BOX_ID".into(), "public-id".into()),
+                ("BOXLITE_MIN_MEMORY_MIB".into(), "600".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn memory_growth_skips_boxes_without_hotplug_capacity() {
+        let native_id = crate::BoxIDMint::mint();
+        for (engine, boot_mib) in [(VmmKind::Native, 32768), (VmmKind::Libkrun, 1024)] {
+            let options = BoxOptions {
+                env: vec![
+                    ("BOXLITE_BOX_ID".into(), "public-id".into()),
+                    ("BOXLITE_MIN_MEMORY_MIB".into(), "1".into()),
+                ],
+                memory_mib: Some(boot_mib),
+                ..Default::default()
+            };
+            let entry = build_guest_entrypoint(
+                &native_id,
+                engine,
+                &BoxTransport::vsock(1000),
+                &BoxTransport::vsock(1001),
+                None,
+                &options,
+                false,
+            )
+            .unwrap();
+            assert!(
+                entry
+                    .env
+                    .iter()
+                    .all(|(key, _)| key != "BOXLITE_MIN_MEMORY_MIB"),
+                "non-resizable boot must keep the default overcommit policy"
+            );
+        }
     }
 
     #[tokio::test(start_paused = true)]

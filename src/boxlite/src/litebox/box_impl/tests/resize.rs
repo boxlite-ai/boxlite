@@ -1011,6 +1011,16 @@ async fn resize_rejects_other_engines_and_supports_stopped_offline_resize() {
     // Stop a fresh Native box cleanly and perform offline multi-dim resize.
     let fixture = self::fixture(GuestGate::new(), VmmKind::Native).await;
     fixture.inner.stop().await.unwrap();
+    assert!(matches!(
+        fixture
+            .inner
+            .resize_running(crate::ResizeOptions {
+                memory_mib: Some(2048),
+                ..Default::default()
+            })
+            .await,
+        Err(BoxliteError::Stopped(_))
+    ));
     let small = crate::ResizeOptions {
         memory_mib: Some(127),
         ..Default::default()
@@ -1117,6 +1127,7 @@ async fn resize_retries_after_mismatched_device_reply() {
             memory_mib: None,
             requested_memory_mib: None,
             plugged_hotplug_memory_mib: None,
+            boot_memory_mib: None,
             pending_memory_mib: None,
             cpus: Some(crate::runtime::cpu_count::CpuCount::new(1.0).unwrap()),
             max_cpus: crate::runtime::options::default_native_max_cpus(1),
@@ -1183,6 +1194,7 @@ async fn resize_reports_partial_completion_after_database_failure_and_retries() 
             memory_mib: None,
             requested_memory_mib: None,
             plugged_hotplug_memory_mib: None,
+            boot_memory_mib: None,
             pending_memory_mib: None,
             cpus: Some(crate::runtime::cpu_count::CpuCount::new(1.0).unwrap()),
             max_cpus: crate::runtime::options::default_native_max_cpus(1),
@@ -1296,6 +1308,7 @@ async fn resize_reports_an_unknown_capacity_after_a_device_failure_and_retries()
             memory_mib: None,
             requested_memory_mib: None,
             plugged_hotplug_memory_mib: None,
+            boot_memory_mib: None,
             pending_memory_mib: None,
             cpus: Some(crate::runtime::cpu_count::CpuCount::new(1.0).unwrap()),
             max_cpus: crate::runtime::options::default_native_max_cpus(1),
@@ -1493,6 +1506,7 @@ async fn memory_resize_retries_without_double_publishing_and_rejects_unconverged
             "memory_mib": BOOT_MEMORY,
             "requested_memory_mib": BOOT_MEMORY,
             "plugged_hotplug_memory_mib": 0,
+            "boot_memory_mib": BOOT_MEMORY,
             "pending_memory_mib": 1024,
         })
     );
@@ -1519,10 +1533,8 @@ async fn memory_resize_retries_without_double_publishing_and_rejects_unconverged
     memory
         .managed_bytes
         .store(GUEST_BASELINE + (256 << 20), Ordering::SeqCst);
-    assert!(matches!(
-        fixture.bx.resize(grow).await,
-        Err(BoxliteError::InvalidState(_))
-    ));
+    let resumed = fixture.bx.resize(grow).await.unwrap();
+    assert_eq!(resumed.memory_mib, Some(1024));
     memory.status.lock().unwrap().retained_empty_mib = 0;
     memory
         .managed_bytes

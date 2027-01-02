@@ -22,6 +22,7 @@ const RESIZE_TIMEOUT: Duration = Duration::from_secs(60);
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 struct MemorySample {
+    boot_mib: u32,
     requested_mib: u32,
     plugged_hotplug_mib: u32,
     retained_empty_mib: u32,
@@ -33,6 +34,7 @@ impl MemorySample {
         resources.memory_mib = Some(state.completed_mib);
         resources.requested_memory_mib = Some(self.requested_mib);
         resources.plugged_hotplug_memory_mib = Some(self.plugged_hotplug_mib);
+        resources.boot_memory_mib = Some(self.boot_mib);
         resources.pending_memory_mib = state.pending_mib;
     }
 }
@@ -114,6 +116,7 @@ impl<'a> MemoryResize<'a> {
     ) -> BoxliteResult<MemorySample> {
         let (requested_mib, plugged_hotplug_mib, retained_empty_mib) = self.observe_vmm().await?;
         Ok(MemorySample {
+            boot_mib: self.boot_mib,
             requested_mib,
             plugged_hotplug_mib,
             retained_empty_mib,
@@ -124,6 +127,7 @@ impl<'a> MemoryResize<'a> {
     async fn observe(&self) -> BoxliteResult<MemorySample> {
         let (requested_mib, plugged_hotplug_mib, retained_empty_mib) = self.observe_vmm().await?;
         Ok(MemorySample {
+            boot_mib: self.boot_mib,
             requested_mib,
             plugged_hotplug_mib,
             retained_empty_mib,
@@ -191,6 +195,7 @@ impl<'a> MemoryResize<'a> {
         let mut observed = self.observe().await?;
         if let Some(pending) = state.pending_mib
             && pending != target_mib
+            && target_mib < pending
             && !self
                 .complete(&mut state, pending, &observed, update_container_limit)
                 .await?

@@ -3,7 +3,7 @@
 
 use std::{fs, io, path::PathBuf, time::Duration};
 
-use boxlite_shared::{BoxTransport, errors::BoxliteError};
+use boxlite_shared::{BoxTransport, constants::network, errors::BoxliteError};
 
 use super::engine::{
     build_cmdline, build_config, build_config_with, build_restore_config, map_control_error,
@@ -441,7 +441,19 @@ fn build_restore_config_rebinds_non_empty_fs_shares_and_maps_devices() {
     let vsock = restored.vsock.unwrap();
     assert_eq!(vsock.cid, 3);
     assert_eq!(vsock.listen, [(2695, test_box.layout.socket_path())]);
-    assert_eq!(vsock.connect, [(2696, test_box.layout.ready_socket_path())]);
+    assert_eq!(
+        vsock.connect,
+        [
+            (
+                network::GUEST_READY_PORT,
+                test_box.layout.ready_socket_path()
+            ),
+            (
+                network::MEMORY_GROWTH_PORT,
+                crate::net::socket_path::BoxSockets::runner_memory_growth_sock(),
+            ),
+        ]
+    );
     assert_eq!(
         restored.network,
         Some(boxlite_vmm::NetConfig {
@@ -773,7 +785,19 @@ fn shares_network_and_the_agent_bridge_reach_the_vm_config() {
     let vsock = config.vsock.unwrap();
     assert_eq!(vsock.cid, 3);
     assert_eq!(vsock.listen, [(2695, test_box.layout.socket_path())]);
-    assert_eq!(vsock.connect, [(2696, test_box.layout.ready_socket_path())]);
+    assert_eq!(
+        vsock.connect,
+        [
+            (
+                network::GUEST_READY_PORT,
+                test_box.layout.ready_socket_path()
+            ),
+            (
+                network::MEMORY_GROWTH_PORT,
+                crate::net::socket_path::BoxSockets::runner_memory_growth_sock(),
+            ),
+        ]
+    );
     let network = config.network.unwrap();
     assert_eq!(network.mac, [0x02, 0, 0, 0, 0, 1]);
     assert_eq!(network.path, PathBuf::from("/sockets/net.sock"));

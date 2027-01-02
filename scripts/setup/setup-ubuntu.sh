@@ -83,6 +83,7 @@ install_system_deps() {
 
         # libkrun build dependencies
         llvm               # llvm-config for clang-sys
+        clang              # compile the guest eBPF memory pressure program
         libclang-dev       # libclang.so for bindgen
 
         # libkrunfw kernel build dependencies

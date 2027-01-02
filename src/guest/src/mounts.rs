@@ -85,6 +85,12 @@ pub(crate) fn mount_init_filesystems() -> BoxliteResult<()> {
         }
     }
 
+    // Kernels without tracefs can still boot and serve guest RPCs.
+    #[cfg(feature = "ebpf-memory-pressure")]
+    if let Err(error) = mount_tracefs(&directories, &mounts, restricted) {
+        tracing::warn!(%error, "tracefs unavailable for memory pressure events");
+    }
+
     match std::os::unix::fs::symlink("/proc/self/fd", "/dev/fd") {
         Ok(()) => (),
         Err(e)
@@ -125,6 +131,21 @@ pub(crate) fn mount_init_filesystems() -> BoxliteResult<()> {
             None::<&str>,
         )
         .map_err(|e| BoxliteError::Internal(format!("remount guest root read-only: {e}")))?;
+    }
+    Ok(())
+}
+
+#[cfg(feature = "ebpf-memory-pressure")]
+fn mount_tracefs(
+    directories: &fs::DirBuilder,
+    mounts: &HashMap<u64, MountInfo<'_>>,
+    flags: MsFlags,
+) -> BoxliteResult<()> {
+    let path = "/sys/kernel/tracing";
+    directories.create(path)?;
+    if !mounted_as(mounts, path, "tracefs")? {
+        mount(Some("tracefs"), path, Some("tracefs"), flags, None::<&str>)
+            .map_err(|error| BoxliteError::Internal(format!("mount tracefs: {error}")))?;
     }
     Ok(())
 }

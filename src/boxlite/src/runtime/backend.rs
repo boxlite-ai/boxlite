@@ -124,6 +124,16 @@ pub(crate) trait BoxBackend: Send + Sync + Any {
         ))
     }
 
+    /// Resize only when the native box is still running. This is used by
+    /// Runner-originated guest resize requests, which must never fall through
+    /// to the explicit SDK's stopped-box offline resize behavior.
+    async fn resize_running(
+        &self,
+        options: crate::ResizeOptions,
+    ) -> BoxliteResult<crate::BoxResources> {
+        self.resize(options).await
+    }
+
     async fn exec(&self, command: BoxCommand) -> BoxliteResult<Execution>;
 
     async fn run_sync(

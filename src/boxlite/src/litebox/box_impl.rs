@@ -3061,6 +3061,13 @@ impl crate::runtime::backend::BoxBackend for BoxImpl {
         self.resize(options).await
     }
 
+    async fn resize_running(
+        &self,
+        options: crate::ResizeOptions,
+    ) -> BoxliteResult<crate::BoxResources> {
+        BoxImpl::resize_running(self, options).await
+    }
+
     async fn run_sync(
         &self,
         mut command: BoxCommand,

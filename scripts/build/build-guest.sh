@@ -7,7 +7,7 @@
 #   - musllinux: scripts/setup/setup-musllinux.sh
 #
 # Usage:
-#   ./build-guest.sh [--target TARGET] [--profile PROFILE]
+#   BOXLITE_AUTO_RESIZE=1 ./build-guest.sh [--target TARGET] [--profile PROFILE]
 #
 # Options:
 #   --target TARGET     Guest musl target (default: native architecture)
@@ -193,15 +193,22 @@ build_guest_binary() {
     source "$SCRIPT_BUILD_DIR/build-libseccomp.sh"
     ensure_libseccomp_for_target "$GUEST_TARGET"
 
+    local feature_args=()
+    case "${BOXLITE_AUTO_RESIZE:-}" in
+        1|true|TRUE|yes|on)
+            feature_args+=(--features auto-resize)
+            ;;
+    esac
+
     if [ "$PROFILE" = "release" ]; then
         # Optimize release guest binary size while keeping the default
         # `panic=unwind` strategy required by `catch_unwind` in clone/zygote.
         CARGO_PROFILE_RELEASE_OPT_LEVEL="${CARGO_PROFILE_RELEASE_OPT_LEVEL:-z}" \
         CARGO_PROFILE_RELEASE_CODEGEN_UNITS="${CARGO_PROFILE_RELEASE_CODEGEN_UNITS:-1}" \
         CARGO_PROFILE_RELEASE_LTO="${CARGO_PROFILE_RELEASE_LTO:-fat}" \
-        cargo build $build_flag --target "$GUEST_TARGET" -p boxlite-guest
+        cargo build $build_flag --target "$GUEST_TARGET" -p boxlite-guest "${feature_args[@]}"
     else
-        cargo build $build_flag --target "$GUEST_TARGET" -p boxlite-guest
+        cargo build $build_flag --target "$GUEST_TARGET" -p boxlite-guest "${feature_args[@]}"
     fi
 
     local guest_binary="$PROJECT_ROOT/target/$GUEST_TARGET/$PROFILE/boxlite-guest"

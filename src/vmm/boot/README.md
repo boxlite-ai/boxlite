@@ -57,7 +57,8 @@ give identical bytes. `make test:vmm:boot` runs both scripts against stubbed
 tools and never compiles Linux or starts a box. The VMM's
 [boot tests](../README.md#boot-tests) boot the kernel. When a change matches
 the `vmm` path filter, and weekly, CI builds it with `make vmm:boot:host` and
-caches it on `kernel.lock`, `kernel.config` and the build script.
+caches it on `kernel.lock`, `kernel.config`, `boxlite-anon-rss.patch` and the
+build script.
 
 The fragment enables virtio-mmio, the reporting-only balloon and its selected
 `PAGE_REPORTING` dependency. Rebuild after a fragment change; an older M1
@@ -95,6 +96,26 @@ under `allnoconfig`.
 
 Rebuild the kernel after changing the fragment.
 
+## Anonymous memory watermarks
+
+The build applies [boxlite-anon-rss.patch](boxlite-anon-rss.patch) to the
+verified Linux source before configuration. Rebuild and ship the kernel
+with the Guest when changing the event. A patch mismatch stops the build.
+
+The `kmem/boxlite_anon_rss` tracepoint carries two unsigned 64-bit byte
+counts, `anon_bytes` and `total_bytes`. The kernel reads `NR_ANON_MAPPED`
+and `totalram_pages()` when a CPU folds anonymous page changes into the
+global vmstat counters, including deferred flushes. Changes to managed RAM
+also trigger an update so hotplug can cross a watermark on its own.
+Per-CPU deltas can delay a crossing until the next fold. Shared anonymous
+pages count once across processes.
+
+When updating Linux, verify both vmstat fold paths and the virtio-mem
+managed-page update path. Boot a 512 MiB test Guest with tracefs and run
+the ignored `native_rss_wakes_once_per_crossing` Guest test there. See the
+[Runner policy](../../../apps/runner/README.md#guest-memory-auto-resize)
+for thresholds and fallback behavior.
+
 ## Default: building inside a BoxLite box
 
 `boxlite.lock` pins a BoxLite CLI release, its SHA-256 for each host and a
@@ -129,7 +150,7 @@ Neither check needs root.
 
 `make vmm:boot:host` requires a Linux host; the guest is always x86_64. Host GCC
 builds the kernel's own tools and `x86_64-linux-gnu-gcc` builds the kernel. On
-Debian/Ubuntu install `build-essential bc bison flex curl xz-utils libelf-dev
+Debian/Ubuntu install `build-essential bc bison flex curl xz-utils patch libelf-dev
 gcc-x86-64-linux-gnu binutils-x86-64-linux-gnu`; the script checks dependencies
 and never installs packages. The work directory lives under `TMPDIR` and needs
 about 2 GB.

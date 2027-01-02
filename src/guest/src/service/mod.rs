@@ -10,6 +10,8 @@ mod container;
 pub(crate) mod exec;
 pub(crate) mod files;
 mod guest;
+pub(crate) mod memory_growth_client;
+pub(crate) mod memory_pressure;
 mod metrics;
 pub(crate) mod server;
 pub(crate) mod ssh;

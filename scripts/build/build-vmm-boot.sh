@@ -31,7 +31,7 @@ parse_args() {
 check_host() {
     [[ $(uname -s) == Linux ]] || fail "Linux host required; use make vmm:boot to build inside a BoxLite box"
     local tool
-    for tool in gcc make bc bison flex curl xz tar perl readelf sha256sum; do
+    for tool in gcc make bc bison flex curl xz tar patch perl readelf sha256sum; do
         command -v "$tool" >/dev/null || fail "missing $tool; see src/vmm/boot/README.md for prerequisites"
     done
     if command -v x86_64-linux-gnu-gcc >/dev/null &&
@@ -79,7 +79,7 @@ prepare() {
     trap 'exit 129' HUP; trap 'exit 130' INT; trap 'exit 143' TERM
     umask 022
     mkdir "$work/inputs" "$work/build"
-    cp "$inputs/kernel.lock" "$inputs/kernel.config" "$work/inputs/"
+    cp "$inputs/kernel.lock" "$inputs/kernel.config" "$inputs/boxlite-anon-rss.patch" "$work/inputs/"
     source "$work/inputs/kernel.lock"
     export LC_ALL=C TZ=UTC SOURCE_DATE_EPOCH
     export KBUILD_BUILD_USER=boxlite KBUILD_BUILD_HOST=builder KBUILD_BUILD_VERSION=1
@@ -114,6 +114,8 @@ extract_kernel() {
     fi
     verify_tarball "$tarball"
     tar -xJf "$tarball" -C "$work"
+    patch --batch --forward --fuzz=0 -p1 -d "$work/linux-$KERNEL_VERSION" \
+        < "$work/inputs/boxlite-anon-rss.patch"
 }
 
 check_config() {
@@ -164,7 +166,7 @@ write_metadata() {
         version=$("$tool" --version)
         printf '%s=%s\n' "$tool" "${version%%$'\n'*}"
     done
-    (cd "$work/inputs" && sha256sum kernel.lock kernel.config)
+    (cd "$work/inputs" && sha256sum kernel.lock kernel.config boxlite-anon-rss.patch)
     digest=$(sha256sum -- "$root/scripts/build/build-vmm-boot.sh")
     printf '%s  build-vmm-boot.sh\n' "${digest%% *}"
 }

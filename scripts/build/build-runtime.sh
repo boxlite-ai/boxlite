@@ -229,7 +229,7 @@ sha256_file() {
     printf '%s\n' "${out%% *}"
 }
 
-# Verify that build-info.txt matches the current SHA256 digests of the three
+# Verify that build-info.txt matches the current SHA256 digests of the
 # kernel build inputs produced by build-vmm-boot.sh. Sets
 # VMM_KERNEL_STALE_REASON and returns 1 on any missing, invalid, or mismatched entry.
 verify_vmm_kernel_fingerprint() {
@@ -243,10 +243,11 @@ verify_vmm_kernel_fingerprint() {
         return 1
     fi
 
-    local -a input_names=(kernel.lock kernel.config build-vmm-boot.sh)
+    local -a input_names=(kernel.lock kernel.config boxlite-anon-rss.patch build-vmm-boot.sh)
     local -a input_paths=(
         "$PROJECT_ROOT/src/vmm/boot/kernel.lock"
         "$PROJECT_ROOT/src/vmm/boot/kernel.config"
+        "$PROJECT_ROOT/src/vmm/boot/boxlite-anon-rss.patch"
         "$PROJECT_ROOT/scripts/build/build-vmm-boot.sh"
     )
     local i name path expected actual line count candidate

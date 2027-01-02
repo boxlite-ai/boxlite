@@ -116,7 +116,7 @@ set -eu
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
 apt-get install -y -qq --no-install-recommends build-essential bc bison flex curl ca-certificates \
-    xz-utils libelf-dev gcc-x86-64-linux-gnu binutils-x86-64-linux-gnu >/dev/null
+    xz-utils patch libelf-dev gcc-x86-64-linux-gnu binutils-x86-64-linux-gnu >/dev/null
 mkdir -p /var/tmp/boxlite-vmm-boot
 TMPDIR=/var/tmp/boxlite-vmm-boot exec bash scripts/build/build-vmm-boot.sh --output /out --jobs "$1"
 BOX

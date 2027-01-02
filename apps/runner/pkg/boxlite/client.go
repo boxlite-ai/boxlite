@@ -128,6 +128,279 @@ type ClientConfig struct {
 // block or cut egress it meant to allow, and the box would start silently wrong.
 var errMissingOutboundPolicy = errdefs.ErrInvalidArgument.WithMessage("outboundEnabled is required")
 
+var ErrMemoryCeilingAdjusted = errors.New("retry at the native memory ceiling")
+var ErrMemoryCapacityReached = errors.New("box memory capacity limit reached")
+var ErrMemoryUsageTooHighForShrink = errors.New("box memory usage rose above 40 percent")
+
+const (
+	MaxMemorySpecMiB              = 32 * 1024
+	memoryAlignmentMiB            = 128
+	memoryShrinkUsageLimitPercent = 40
+	memoryReadTimeout             = 3 * time.Second
+)
+
+type resizePeerKey struct{}
+
+type resizePeer struct {
+	id        string
+	pid       int
+	startedAt time.Time
+}
+
+// WithMemoryResizePeer binds queued work to the native process identified by
+// the socket. A checkpoint replacement can reuse the public Box name.
+func WithMemoryResizePeer(ctx context.Context, info boxlite.BoxInfo) context.Context {
+	return context.WithValue(ctx, resizePeerKey{}, resizePeer{info.ID, info.PID, info.StartedAt})
+}
+
+func matchesMemoryResizePeer(ctx context.Context, info *boxlite.BoxInfo) bool {
+	peer, ok := ctx.Value(resizePeerKey{}).(resizePeer)
+	return ok && info != nil && info.Running && peer.id != "" && peer.id == info.ID &&
+		peer.pid > 0 && peer.pid == info.PID && peer.startedAt.Equal(info.StartedAt)
+}
+
+// The SDK reports configured RAM in Info and usable RAM in guest metrics.
+// Never use a guest total as the base of the VMM's hotplug grid.
+type memorySnapshot struct {
+	box            *boxlite.Box
+	hostMiB        int
+	pendingHostMiB int
+	guest          boxlite.BoxInfo
+	metrics        *boxlite.BoxMetrics
+}
+
+func (c *Client) memorySnapshot(ctx context.Context, boxID string) (memorySnapshot, error) {
+	ctx, cancel := context.WithTimeout(ctx, memoryReadTimeout)
+	defer cancel()
+	bx, err := c.runningBox(ctx, boxID)
+	if err != nil {
+		return memorySnapshot{}, err
+	}
+	info, err := bx.Info(ctx)
+	if err != nil {
+		return memorySnapshot{}, fmt.Errorf("read Box %s allocation: %w", boxID, err)
+	}
+	if !matchesMemoryResizePeer(ctx, info) {
+		return memorySnapshot{}, fmt.Errorf("Box %s no longer matches the resize session", boxID)
+	}
+	metrics, err := bx.Metrics(ctx)
+	if err != nil {
+		return memorySnapshot{}, fmt.Errorf("read Box %s guest metrics: %w", boxID, err)
+	}
+	const mib = 1024 * 1024
+	if info.MemoryMiB <= 0 || metrics == nil || metrics.MemoryTotalBytes <= 0 ||
+		metrics.MemoryTotalBytes > int64(MaxMemorySpecMiB)*mib ||
+		metrics.MemoryBytes <= 0 || metrics.MemoryBytes > metrics.MemoryTotalBytes {
+		return memorySnapshot{}, fmt.Errorf("Box %s has no valid guest memory sample", boxID)
+	}
+	// BoxInfo reports the last persisted completed allocation. Query the live
+	// native resize state as well so a completion-save failure cannot make a
+	// later request choose a target below memory already accepted by the VMM.
+	hostMiB := info.MemoryMiB
+	resources, err := bx.Resize(ctx, boxlite.ResizeOptions{})
+	if err != nil {
+		return memorySnapshot{}, fmt.Errorf("read Box %s live resize state: %w", boxID, err)
+	}
+	hostMiB = effectiveHostMemoryMiB(hostMiB, resources)
+	snapshot := memorySnapshot{
+		box:            bx,
+		hostMiB:        hostMiB,
+		pendingHostMiB: pendingHostMemoryMiB(resources),
+		guest:          *info,
+		metrics:        metrics,
+	}
+	snapshot.guest.MemoryMiB = int((metrics.MemoryTotalBytes + mib - 1) / mib)
+	return snapshot, nil
+}
+
+func effectiveHostMemoryMiB(completedMiB int, resources boxlite.BoxResources) int {
+	// PluggedHotplugMemoryMiB is the amount above fixed boot RAM, not a total.
+	// Prefer boot plus the live plugged amount because MemoryMiB can remain at a
+	// larger completed value while a shrink is still converging.
+	if resources.BootMemoryMiB != nil && resources.PluggedHotplugMemoryMiB != nil {
+		plugged := int(*resources.PluggedHotplugMemoryMiB)
+		plugged = ((plugged + memoryAlignmentMiB - 1) / memoryAlignmentMiB) * memoryAlignmentMiB
+		return int(*resources.BootMemoryMiB) + plugged
+	}
+	for _, value := range []*uint32{resources.MemoryMiB, resources.PluggedHotplugMemoryMiB} {
+		if value != nil && int(*value) > completedMiB {
+			completedMiB = int(*value)
+		}
+	}
+	return completedMiB
+}
+
+func pendingHostMemoryMiB(resources boxlite.BoxResources) int {
+	pendingMiB := 0
+	for _, value := range []*uint32{resources.RequestedMemoryMiB, resources.PendingMemoryMiB} {
+		if value != nil && int(*value) > pendingMiB {
+			pendingMiB = int(*value)
+		}
+	}
+	return pendingMiB
+}
+
+// MemoryGrowthResult carries the live guest baseline for post-resize state
+// reconciliation.
+type MemoryGrowthResult struct {
+	BeforeMiB int
+	MemoryMiB int
+	// RetryHostMiB is the exact configured target to replay after a failed
+	// completion save or a rejection that revealed a smaller native ceiling.
+	RetryHostMiB int
+}
+
+// GrowMemoryTo uses the live allocation on each attempt. Once a resize has
+// converged, a retry must persist the same host target even if the guest
+// already sees the extra memory.
+func (c *Client) GrowMemoryTo(ctx context.Context, boxID string, targetMiB, retryHostMiB int) (MemoryGrowthResult, error) {
+	if targetMiB <= 0 || targetMiB > MaxMemorySpecMiB || retryHostMiB < 0 || retryHostMiB > MaxMemorySpecMiB {
+		return MemoryGrowthResult{}, errdefs.ErrInvalidArgument.WithMessage("memory growth target is outside the supported range")
+	}
+	before, err := c.memorySnapshot(ctx, boxID)
+	if err != nil {
+		return MemoryGrowthResult{RetryHostMiB: retryHostMiB}, err
+	}
+	result := MemoryGrowthResult{BeforeMiB: before.guest.MemoryMiB, MemoryMiB: before.guest.MemoryMiB}
+	target := retryHostMiB
+	if target == 0 {
+		target = growthAllocationMiB(before.hostMiB, before.guest.MemoryMiB, targetMiB)
+		// A requested or pending VMM target is already in flight. Reconcile it
+		// instead of adding the same guest delta on top of that target.
+		if before.pendingHostMiB > target {
+			target = before.pendingHostMiB
+		}
+		if target <= before.hostMiB {
+			// An equal-or-smaller Guest target can still have a pending native
+			// operation from an earlier request. Reconcile the current host target
+			// so a completion-save failure does not leave native work outstanding.
+			after, resizeErr := c.resizeMemory(ctx, boxID, before, before.hostMiB)
+			result.MemoryMiB = after.MemoryMiB
+			if err := reconcileGrowthResult(&result, targetMiB, before.hostMiB, resizeErr); err != nil {
+				return result, err
+			}
+			return result, nil
+		}
+	} else if target < before.hostMiB {
+		// Another resize has already exceeded our pending target.
+		return result, nil
+	}
+	after, err := c.resizeMemory(ctx, boxID, before, target)
+	result.MemoryMiB = after.MemoryMiB
+	if err != nil {
+		result.RetryHostMiB, err = growthRetryTarget(err, before.hostMiB, target, retryHostMiB)
+	}
+	return result, err
+}
+
+func growthAllocationMiB(hostMiB, guestMiB, targetMiB int) int {
+	blocks := (max(0, targetMiB-guestMiB) + memoryAlignmentMiB - 1) / memoryAlignmentMiB
+	available := max(0, MaxMemorySpecMiB-hostMiB) / memoryAlignmentMiB
+	return hostMiB + min(blocks, available)*memoryAlignmentMiB
+}
+
+// The Go SDK does not expose the native hotplug range as a field. Only
+// trust an explicit range rejection for this target, on this Box's grid.
+func growthRetryTarget(err error, host, target, retry int) (int, error) {
+	var native *boxlite.Error
+	if errors.As(err, &native) && native.Code == boxlite.ErrInvalidState {
+		_, limits, found := strings.Cut(native.Message, fmt.Sprintf("memory target %d MiB is outside the online range ", target))
+		if found {
+			var boot, ceiling int
+			if _, parseErr := fmt.Sscanf(limits, "%d–%d MiB", &boot, &ceiling); parseErr == nil &&
+				boot > 0 && boot <= host && host <= ceiling && ceiling < target &&
+				(host-boot)%memoryAlignmentMiB == 0 && (ceiling-host)%memoryAlignmentMiB == 0 {
+				if ceiling == host {
+					return 0, ErrMemoryCapacityReached
+				}
+				return ceiling, ErrMemoryCeilingAdjusted
+			}
+		}
+	}
+	if strings.Contains(err.Error(), fmt.Sprintf("memory converged to %d MiB but completion could not be saved", target)) {
+		return target, err
+	}
+	return retry, err
+}
+
+// ShrinkMemoryTo rechecks pressure immediately before reclaiming memory.
+func (c *Client) ShrinkMemoryTo(ctx context.Context, boxID string, targetMiB int) (boxlite.BoxInfo, error) {
+	if targetMiB <= 0 || targetMiB > MaxMemorySpecMiB {
+		return boxlite.BoxInfo{}, errdefs.ErrInvalidArgument.WithMessage("memory shrink target is outside the supported range")
+	}
+	before, err := c.memorySnapshot(ctx, boxID)
+	if err != nil {
+		return boxlite.BoxInfo{}, err
+	}
+	if memoryUsageAboveShrinkLimit(before.metrics.MemoryBytes, before.metrics.MemoryTotalBytes) {
+		return before.guest, ErrMemoryUsageTooHighForShrink
+	}
+	targetMiB = max(targetMiB, memoryShrinkTargetForUsageMiB(before.metrics.MemoryBytes))
+	// Include a pending native growth target before calculating shrink blocks.
+	// The pending target remains separate from the growth-delta baseline, but
+	// shrink must first reconcile it before deciding that no block is removable.
+	allocationMiB := shrinkAllocationMiB(before.hostMiB, before.pendingHostMiB)
+	// The current allocation is boot RAM plus a whole number of blocks.
+	blocks := (allocationMiB - targetMiB) / memoryAlignmentMiB
+	if blocks <= 0 {
+		return before.guest, nil
+	}
+	return c.resizeMemory(ctx, boxID, before, allocationMiB-blocks*memoryAlignmentMiB)
+}
+
+func reconcileGrowthResult(result *MemoryGrowthResult, targetMiB, hostMiB int, resizeErr error) error {
+	if resizeErr != nil {
+		result.RetryHostMiB = hostMiB
+		return resizeErr
+	}
+	// Native reconciliation can succeed without reaching a larger Guest
+	// target when no aligned host capacity remains. Do not turn that no-op into
+	// a successful resize result.
+	if result.MemoryMiB < targetMiB {
+		return ErrMemoryCapacityReached
+	}
+	return nil
+}
+
+func shrinkAllocationMiB(hostMiB, pendingHostMiB int) int {
+	return max(hostMiB, pendingHostMiB)
+}
+
+func (c *Client) resizeMemory(ctx context.Context, boxID string, before memorySnapshot, targetMiB int) (boxlite.BoxInfo, error) {
+	target := uint32(targetMiB)
+	if _, err := before.box.ResizeRunning(ctx, boxlite.ResizeOptions{MemoryMiB: &target}); err != nil {
+		return before.guest, fmt.Errorf("resize Box %s memory to %d MiB: %w", boxID, targetMiB, err)
+	}
+	after, err := c.memorySnapshot(ctx, boxID)
+	if err != nil {
+		return boxlite.BoxInfo{}, fmt.Errorf("confirm Box %s memory resize: %w", boxID, err)
+	}
+	return after.guest, nil
+}
+
+func memoryUsageAboveShrinkLimit(usedBytes, totalBytes int64) bool {
+	return totalBytes > 0 && usedBytes*100 > totalBytes*memoryShrinkUsageLimitPercent
+}
+
+func memoryShrinkTargetForUsageMiB(usedBytes int64) int {
+	if usedBytes <= 0 {
+		return 0
+	}
+	const mib = 1024 * 1024
+	neededMiB := (uint64(usedBytes)*5 + 2*mib - 1) / (2 * mib)
+	return int(neededMiB)
+}
+
+// RunningBoxMetrics returns one allocation snapshot and its current metrics
+// without starting a stopped Box.
+func (c *Client) RunningBoxMetrics(ctx context.Context, boxID string) (*boxlite.BoxInfo, *boxlite.BoxMetrics, error) {
+	snapshot, err := c.memorySnapshot(ctx, boxID)
+	if err != nil {
+		return nil, nil, err
+	}
+	return &snapshot.guest, snapshot.metrics, nil
+}
+
 // networkSpec maps the create request's outbound policy onto the SDK spec.
 func networkSpec(boxDto dto.CreateBoxDTO) (boxlite.NetworkSpec, error) {
 	if boxDto.OutboundEnabled == nil {
@@ -676,6 +949,9 @@ func (c *Client) createWithMounts(ctx context.Context, boxDto dto.CreateBoxDTO, 
 		env = openCodeEnv(boxDto)
 	}
 	for k, v := range env {
+		if k == "BOXLITE_BOX_ID" || k == "BOXLITE_MEMORY_GROWTH_TOKEN" {
+			continue
+		}
 		opts = append(opts, boxlite.WithEnv(k, v))
 	}
 	for k, v := range boxRuntimeEnv(ctx, boxDto) {

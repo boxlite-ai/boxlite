@@ -356,7 +356,7 @@ func (c *Client) checkpointImportManifest(data []byte, artifact checkpoint.Artif
 	}
 	for key, value := range env {
 		if !slices.Contains(checkpointPlatformEnvKeys, key) || strings.ContainsRune(value, 0) {
-			return nil, fmt.Errorf("checkpoint platform environment accepts only reserved identity keys")
+			return nil, fmt.Errorf("checkpoint platform environment accepts only reserved runtime keys")
 		}
 	}
 	var manifest map[string]json.RawMessage
@@ -384,7 +384,8 @@ func (c *Client) checkpointImportManifest(data []byte, artifact checkpoint.Artif
 		return nil, err
 	}
 	variables = slices.DeleteFunc(variables, func(pair [2]string) bool {
-		return slices.Contains(checkpointPlatformEnvKeys, pair[0])
+		// Discard credentials captured by older Runner versions.
+		return pair[0] == "BOXLITE_MEMORY_GROWTH_TOKEN" || slices.Contains(checkpointPlatformEnvKeys, pair[0])
 	})
 	keys := make([]string, 0, len(env))
 	for key := range env {

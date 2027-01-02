@@ -205,6 +205,18 @@ impl LiteBox {
             .inspect(|_| self.usage.count(&["box.resize"]))
     }
 
+    /// Resize a box only if it remains running. This internal path prevents a
+    /// stale guest request from being persisted as an offline resize after the
+    /// box has stopped. Explicit SDK callers should use [`Self::resize`].
+    #[doc(hidden)]
+    pub async fn resize_running(&self, options: ResizeOptions) -> BoxliteResult<BoxResources> {
+        let backend = Arc::clone(&self.box_backend);
+        tokio::spawn(async move { backend.resize_running(options).await })
+            .await
+            .map_err(|error| BoxliteError::Internal(format!("resize task failed: {error}")))?
+            .inspect(|_| self.usage.count(&["box.resize"]))
+    }
+
     pub async fn exec(&self, command: BoxCommand) -> BoxliteResult<Execution> {
         let keys = usage_options::exec(&command, false, false);
         let mut execution = self.box_backend.exec(command).await?;

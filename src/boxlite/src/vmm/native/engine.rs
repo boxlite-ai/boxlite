@@ -433,7 +433,13 @@ fn build_vsock(spec: &InstanceSpec) -> BoxliteResult<Option<VsockConfig>> {
     Ok(Some(VsockConfig {
         cid: 3,
         listen: vec![(network::GUEST_AGENT_PORT, socket_path.clone())],
-        connect: vec![(network::GUEST_READY_PORT, ready.clone())],
+        connect: vec![
+            (network::GUEST_READY_PORT, ready.clone()),
+            (
+                network::MEMORY_GROWTH_PORT,
+                crate::net::socket_path::BoxSockets::runner_memory_growth_sock(),
+            ),
+        ],
     }))
 }
 

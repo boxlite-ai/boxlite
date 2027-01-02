@@ -490,7 +490,10 @@ jobs:
           toolchain: ${{ needs.changes.outputs.rust-toolchain }}
       - run: make setup:build
       - uses: ./.github/actions/sccache
-      - run: make guest PROFILE=debug
+      - name: Build Guest with auto-resize enabled
+        env:
+          BOXLITE_AUTO_RESIZE: '1'
+        run: make guest PROFILE=debug
       - name: Pack static guest executables
         run: tar -czf "$RUNNER_TEMP/guest.tar.gz" -C "target/$(scripts/util.sh --target)/debug" boxlite-guest mke2fs resize2fs
       - uses: actions/upload-artifact@v4
@@ -560,12 +563,12 @@ jobs:
         uses: actions/cache@v4
         with:
           path: target/vmm/boot/x86_64
-          key: vmm-kernel-${{ hashFiles('src/vmm/boot/kernel.lock', 'src/vmm/boot/kernel.config', 'scripts/build/build-vmm-boot.sh') }}
+          key: vmm-kernel-${{ hashFiles('src/vmm/boot/kernel.lock', 'src/vmm/boot/kernel.config', 'src/vmm/boot/boxlite-anon-rss.patch', 'scripts/build/build-vmm-boot.sh') }}
       - name: Build the VMM boot kernel
         if: matrix.platform.target == 'linux-x64-gnu' && steps.vmm-kernel.outputs.cache-hit != 'true'
         timeout-minutes: 20
         run: |
-          sudo apt-get install -y -o Acquire::Retries=3 build-essential bc bison flex curl xz-utils libelf-dev \
+          sudo apt-get install -y -o Acquire::Retries=3 build-essential bc bison flex curl xz-utils patch libelf-dev \
             gcc-x86-64-linux-gnu binutils-x86-64-linux-gnu
           make vmm:boot:host
       - &assemble-test-runtime
@@ -653,7 +656,7 @@ jobs:
 
       - name: Install system dependencies (Linux)
         if: runner.os == 'Linux'
-        run: sudo apt-get -o Acquire::Retries=3 -o APT::Update::Error-Mode=any update && sudo apt-get install -y -o Acquire::Retries=3 bubblewrap jq libseccomp-dev protobuf-compiler util-linux
+        run: sudo apt-get -o Acquire::Retries=3 -o APT::Update::Error-Mode=any update && sudo apt-get install -y -o Acquire::Retries=3 bubblewrap clang jq libseccomp-dev llvm protobuf-compiler util-linux
 
       # SSH guest tests need user/mount namespaces; Ubuntu's AppArmor blocks
       # them by default. This setting lasts only for the disposable runner.
@@ -684,6 +687,13 @@ jobs:
           BOXLITE_DEPS_STUB: "1"
         run: make coverage:lcov NEXTEST_PROFILE=ci
 
+      - name: Run auto-resize Guest unit tests
+        if: runner.os == 'Linux'
+        env:
+          BOXLITE_AUTO_RESIZE: '1'
+          BOXLITE_DEPS_STUB: '1'
+        run: make test:auto-resize:guest
+
       - name: Test the standalone benchmark crate
         # benchmark/blbench never joins the root build, so the coverage above
         # never compiles it; the Lint workflow's Rust jobs check its
@@ -699,13 +709,13 @@ jobs:
         uses: actions/cache@v4
         with:
           path: target/vmm/boot/x86_64
-          key: vmm-kernel-${{ hashFiles('src/vmm/boot/kernel.lock', 'src/vmm/boot/kernel.config', 'scripts/build/build-vmm-boot.sh') }}
+          key: vmm-kernel-${{ hashFiles('src/vmm/boot/kernel.lock', 'src/vmm/boot/kernel.config', 'src/vmm/boot/boxlite-anon-rss.patch', 'scripts/build/build-vmm-boot.sh') }}
 
       - name: Build the VMM boot kernel
         if: matrix.platform.target == 'linux-x64-gnu' && needs.changes.outputs.vmm == 'true' && steps.vmm-kernel.outputs.cache-hit != 'true'
         timeout-minutes: 20
         run: |
-          sudo apt-get install -y -o Acquire::Retries=3 build-essential bc bison flex curl xz-utils libelf-dev \
+          sudo apt-get install -y -o Acquire::Retries=3 build-essential bc bison flex curl xz-utils patch libelf-dev \
             gcc-x86-64-linux-gnu binutils-x86-64-linux-gnu
           make vmm:boot:host
 
@@ -1077,6 +1087,12 @@ jobs:
           GO_COVERAGE_DEFER_KVM: ${{ matrix.platform.target == 'linux-x64-gnu' && '1' || '' }}
         run: make coverage:go
 
+      - name: Run auto-resize Runner unit tests
+        env:
+          BOXLITE_AUTO_RESIZE: '1'
+          GO_TEST_ARCHIVE_READY: '1'
+        run: make test:auto-resize:runner
+
       - &run-box-metric-collector-tests
         name: Run box-metric OTel collector tests
         run: make test:apps:box-metric-collector
@@ -1262,14 +1278,14 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: target/vmm/boot/x86_64
-          key: vmm-kernel-${{ hashFiles('src/vmm/boot/kernel.lock', 'src/vmm/boot/kernel.config', 'scripts/build/build-vmm-boot.sh') }}
+          key: vmm-kernel-${{ hashFiles('src/vmm/boot/kernel.lock', 'src/vmm/boot/kernel.config', 'src/vmm/boot/boxlite-anon-rss.patch', 'scripts/build/build-vmm-boot.sh') }}
 
       - name: Build the VMM boot kernel
         if: steps.vmm-kernel.outputs.cache-hit != 'true'
         timeout-minutes: 20
         run: |
           sudo apt-get -o Acquire::Retries=3 -o APT::Update::Error-Mode=any update
-          sudo apt-get install -y -o Acquire::Retries=3 build-essential bc bison flex curl xz-utils libelf-dev \
+          sudo apt-get install -y -o Acquire::Retries=3 build-essential bc bison flex curl xz-utils patch libelf-dev \
             gcc-x86-64-linux-gnu binutils-x86-64-linux-gnu
           make vmm:boot:host
 

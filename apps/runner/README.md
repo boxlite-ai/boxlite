@@ -176,6 +176,95 @@ Cloud enforces the same 128 MiB minimum and its organization quotas.
 Upgrade Runners before Cloud starts sending fractional-GiB quotas; older Runners
 decode this field as an integer and reject them.
 
+### Guest memory auto-resize
+
+Auto-resize is temporarily disabled by default. Enable it explicitly for both
+the Runner process and the Guest build with `BOXLITE_AUTO_RESIZE=1`. The Guest
+build then uses the `auto-resize` Cargo feature, and Runner starts the Guest
+VSOCK resize server. Leaving the variable unset keeps the normal Box path
+unchanged.
+
+```bash
+BOXLITE_AUTO_RESIZE=1 make guest PROFILE=debug
+BOXLITE_AUTO_RESIZE=1 make test:auto-resize
+```
+
+The Guest connects to Runner over VSOCK port 2697 and sends `{"type":"hello"}`.
+On Linux, Runner looks up the Unix socket peer's host PID in the running Box
+inventory. If the VMM runs under a jailer, Runner can find the supervisor
+among the peer's parents. Guest init may connect before the runtime publishes
+the VMM PID. On a miss, Runner checks the same peer again after delays of
+50, 100 and 200 ms. It closes the connection if no running Box matches.
+The Guest sends no token or Box ID. Runner ignores those fields in older
+messages. Deploy the updated Runner before booting Guests with this protocol.
+
+Runner binds the session to the native Box ID, PID and start time. A
+replacement Box with the same public name cannot inherit queued work.
+The first frame must arrive within five seconds. Writes time out after
+three seconds. An established session can stay idle between requests.
+
+Each Box has one session slot. Runner keeps that slot until accepted work
+drains, even if the connection closes. Each session has its own resize
+goroutine while work is pending. An `accepted` response acknowledges
+queueing. The final `result` reports the outcome and the memory visible to
+the Guest on success. Request IDs must increase within the session. Each
+session accepts at most 1,024 unfinished
+requests, including requests merged into a batch. A full queue returns
+`QUEUE_FULL` and keeps the session available for later requests.
+
+The native [Guest kernel](../../src/vmm/boot/README.md#anonymous-memory-watermarks)
+publishes anonymous memory and managed RAM through `kmem/boxlite_anon_rss`.
+eBPF compares anonymous mapped pages with managed RAM at the watermarks. The
+Guest waits on the ring buffer and uses `AnonPages / MemTotal` for rechecks and
+resize targets. File mappings, shared memory and kernel allocations can affect
+other memory metrics without crossing an anonymous memory watermark.
+
+Each watermark crossing cancels the previous timer before the Guest reads
+`/proc/meminfo`. Growth, low-usage observation and shrinking share one timer.
+A new low event starts a fresh streak. Requests in the same direction may
+overlap. Before reversing direction, the Guest waits for all opposite
+requests to return `result` and checks usage again. An `accepted` reply
+only confirms queueing. Late replies cannot restart the cancelled timer.
+
+- Above 60% anonymous usage, the Guest starts growth if its recheck exceeds
+  50%. It checks every 20 ms until usage drops below 50%. The high event
+  rearms when anonymous usage drops below 50%.
+- Below 35% anonymous usage, a recheck below 35% starts one-second samples.
+  Ten consecutive samples below 35% start shrink checks every 5 ms. Ten
+  consecutive samples above 35% cancel monitoring. Usage above 40% stops
+  shrinking. The low event rearms at 35% anonymous usage. Below 35%, a
+  further drop of one percentage point can wake an idle Guest after a
+  failed recheck. These updates leave an active timer and its count intact.
+
+Runner enables auto-resize only for native Guests with a nonzero hotplug
+window. With auto-resize enabled, Guest init changes the default
+`vm.overcommit_memory` from 0 to 1 before starting workloads. This allows a
+single allocation larger than boot RAM to reserve virtual address space.
+An explicit strict policy (2) stays in place. The setting only affects the
+Guest. Successful allocation does not guarantee that hotplug will keep up
+with page faults or that every page will fit.
+
+Ship the patched kernel with the Guest. If eBPF or the tracepoint is
+unavailable, only growth can start from the 100 ms sampling fallback.
+Shrink monitoring requires a low eBPF event.
+
+Growth requests specify an absolute guest memory target. Runner checks the
+live allocation and guest-agent metrics on every attempt, including retries.
+The VMM accepts 128 MiB increments relative to boot RAM. Shrinking preserves
+that floor and enough memory for the current working set at 40% utilization.
+The resize protocol supports up to 32 GiB. If the VMM reports a lower
+online limit, Runner retries at that limit when capacity remains. A Box
+booted with 2 GiB has a default ceiling of 16 GiB. A request for 19 GiB
+can still take it from 12 GiB to 16 GiB.
+
+The Guest keeps each pending shrink target until its final result arrives.
+It skips targets already covered by an equal or smaller pending request.
+A lower target can still enter the queue. When the runtime reports a shrink
+incomplete after 60 seconds, Runner checks the Guest's capacity. If capacity
+has decreased since the attempt, Runner can retry the same request up to
+twice, rechecking the live usage limits on each attempt. A stalled
+resize returns an error.
+
 ## Managed OpenCode
 
 On [provisioned Runners](../infra/docs/runners.md#managed-opencode-on-gcp),
