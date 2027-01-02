@@ -22,6 +22,7 @@ import { CombinedAuthGuard } from '../auth/combined-auth.guard'
 import { AuthenticatedRateLimitGuard } from '../common/guards/authenticated-rate-limit.guard'
 import { TypedConfigService } from '../config/typed-config.service'
 import { VolumeController } from '../box/controllers/volume.controller'
+import { VolumeAccessGuard } from '../box/guards/volume-access.guard'
 import { VolumeService } from '../box/services/volume.service'
 import { BoxliteVolumeController } from '../boxlite-rest/boxlite-volume.controller'
 import { BoxliteImageController } from '../boxlite-rest/boxlite-image.controller'
@@ -67,11 +68,13 @@ describe('MetricsInterceptor', () => {
   let app: INestApplication
   let catalog: { delete: jest.Mock; deleteAlias: jest.Mock }
   let saveOnboarding: jest.Mock
+  let deleteVolume: jest.Mock
 
   beforeEach(async () => {
     mockCapture.mockReset()
     catalog = { delete: jest.fn().mockResolvedValue(undefined), deleteAlias: jest.fn().mockResolvedValue(undefined) }
 
+    deleteVolume = jest.fn().mockResolvedValue(undefined)
     saveOnboarding = jest.fn(async (_org, submittedBy, input) => ({ ...input, submittedBy, submittedAt: 'now' }))
 
     const moduleRef = await Test.createTestingModule({
@@ -90,7 +93,10 @@ describe('MetricsInterceptor', () => {
         { provide: TypedConfigService, useValue: { get: (key: string) => CONFIG[key] } },
         { provide: ImageCatalogService, useValue: catalog },
         { provide: OnboardingService, useValue: { saveOnboarding } },
-        { provide: VolumeService, useValue: { create: async () => volume, waitForReady: async () => volume } },
+        {
+          provide: VolumeService,
+          useValue: { create: async () => volume, waitForReady: async () => volume, delete: deleteVolume },
+        },
         {
           provide: OrganizationService,
           useValue: {
@@ -140,6 +146,8 @@ describe('MetricsInterceptor', () => {
       .overrideGuard(OrGuard)
       .useValue({ canActivate: () => true })
       .overrideGuard(OrganizationResourceActionGuard)
+      .useValue({ canActivate: () => true })
+      .overrideGuard(VolumeAccessGuard)
       .useValue({ canActivate: () => true })
       .overrideGuard(AuthenticatedRateLimitGuard)
       .useValue({ canActivate: () => true })
@@ -213,6 +221,24 @@ describe('MetricsInterceptor', () => {
         ...(backend && { 'volume.storage_backend': backend }),
       },
     ])
+  })
+
+  it.each([
+    ['a deletion', undefined, 200, '2xx'],
+    ['a refused deletion', new ConflictException('in use by box-1'), 409, '4xx'],
+  ])('sends %s of a volume once, without its ID', async (_name, failure, status, statusClass) => {
+    if (failure) deleteVolume.mockRejectedValue(failure)
+    const address = app.getHttpServer().address() as AddressInfo
+    const response = await fetch(`http://127.0.0.1:${address.port}/api/volumes/private-volume`, {
+      method: 'DELETE',
+      headers: { 'x-test-member': '1' },
+    })
+    expect(response.status).toBe(status)
+    expect(deleteVolume).toHaveBeenCalledWith('private-volume', expect.anything())
+    const events = mockCapture.mock.calls.map(([event]) => event)
+    expect(events.map(({ event }) => event)).toEqual(['cloud.api.operation'])
+    expect(events[0].properties).toMatchObject({ 'api.operation': 'volume.delete', 'http.status_class': statusClass })
+    expect(JSON.stringify(events)).not.toMatch(/private-volume|in use by/)
   })
 
   it('returns the alias response while its PostHog transfer is pending', async () => {

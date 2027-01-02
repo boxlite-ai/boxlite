@@ -2538,7 +2538,7 @@ Status polling, terminal resize frames, credential introspection and local-only 
 
 #### One event per request
 
-Box, API key, volume and image requests reach PostHog as `cloud.api.operation`, whether they succeed or fail. Before adding an event for a new route, check that no existing one answers the question.
+Box, API key, volume and image requests reach PostHog as `cloud.api.operation`, whether they succeed or fail. Requests from platform staff accounts are not counted. Before adding an event for a new route, check that no existing one answers the question.
 
 Earlier events also carry the names below. Count only one column, or each request counts twice. To cover days before `cloud.api.operation` existed, combine both names and count distinct organizations.
 
