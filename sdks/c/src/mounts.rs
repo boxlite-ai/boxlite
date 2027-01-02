@@ -114,6 +114,8 @@ unsafe fn schedule(
                         #[serde(skip_serializing_if = "Option::is_none")]
                         plugged_hotplug_memory_mib: Option<u32>,
                         #[serde(skip_serializing_if = "Option::is_none")]
+                        boot_memory_mib: Option<u32>,
+                        #[serde(skip_serializing_if = "Option::is_none")]
                         pending_memory_mib: Option<u32>,
                     }
                     json(CBoxResources {
@@ -122,6 +124,7 @@ unsafe fn schedule(
                         memory_mib: res.memory_mib,
                         requested_memory_mib: res.requested_memory_mib,
                         plugged_hotplug_memory_mib: res.plugged_hotplug_memory_mib,
+                        boot_memory_mib: res.boot_memory_mib,
                         pending_memory_mib: res.pending_memory_mib,
                     })
                 })

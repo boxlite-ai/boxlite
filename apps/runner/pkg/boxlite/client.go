@@ -214,6 +214,12 @@ func (c *Client) memorySnapshot(ctx context.Context, boxID string) (memorySnapsh
 }
 
 func effectiveHostMemoryMiB(completedMiB int, resources boxlite.BoxResources) int {
+	// PluggedHotplugMemoryMiB is the amount above fixed boot RAM, not a total.
+	// Prefer boot plus the live plugged amount because MemoryMiB can remain at a
+	// larger completed value while a shrink is still converging.
+	if resources.BootMemoryMiB != nil && resources.PluggedHotplugMemoryMiB != nil {
+		return int(*resources.BootMemoryMiB) + int(*resources.PluggedHotplugMemoryMiB)
+	}
 	for _, value := range []*uint32{resources.MemoryMiB, resources.PluggedHotplugMemoryMiB} {
 		if value != nil && int(*value) > completedMiB {
 			completedMiB = int(*value)

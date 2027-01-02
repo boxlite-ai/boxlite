@@ -434,6 +434,7 @@ mod tests {
             memory_mib: Some(512),
             requested_memory_mib: Some(1024),
             plugged_hotplug_memory_mib: Some(256),
+            boot_memory_mib: Some(512),
             pending_memory_mib: Some(1024),
             ..current
         };
@@ -445,6 +446,7 @@ mod tests {
                 "memory_mib": 512,
                 "requested_memory_mib": 1024,
                 "plugged_hotplug_memory_mib": 256,
+                "boot_memory_mib": 512,
                 "pending_memory_mib": 1024,
             })
         );

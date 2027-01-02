@@ -33,6 +33,7 @@ impl MemorySample {
         resources.memory_mib = Some(state.completed_mib);
         resources.requested_memory_mib = Some(self.requested_mib);
         resources.plugged_hotplug_memory_mib = Some(self.plugged_hotplug_mib);
+        resources.boot_memory_mib = Some(self.boot_mib);
         resources.pending_memory_mib = state.pending_mib;
     }
 }

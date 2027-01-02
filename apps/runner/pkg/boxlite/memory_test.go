@@ -78,16 +78,35 @@ func TestEffectiveHostMemoryKeepsLiveResizeTargetAfterSaveRetry(t *testing.T) {
 	completed := uint32(12288)
 	requested := uint32(18432)
 	plugged := uint32(19456)
+	boot := uint32(2048)
 	got := effectiveHostMemoryMiB(int(completed), sdk.BoxResources{
 		MemoryMiB:               &completed,
 		RequestedMemoryMiB:      &requested,
 		PluggedHotplugMemoryMiB: &plugged,
+		BootMemoryMiB:           &boot,
 	})
-	if got != int(plugged) {
-		t.Fatalf("effective host memory = %d MiB, want plugged allocation %d MiB", got, plugged)
+	if got != int(boot)+int(plugged) {
+		t.Fatalf("effective host memory = %d MiB, want live allocation %d MiB", got, int(boot)+int(plugged))
 	}
 	if target := growthAllocationMiB(got, 19300, 19456); target < got {
 		t.Fatalf("growth target %d MiB is below live allocation %d MiB", target, got)
+	}
+}
+
+func TestEffectiveHostMemoryUsesLiveAllocationAfterPartialShrink(t *testing.T) {
+	completed := uint32(16384)
+	boot := uint32(2048)
+	plugged := uint32(2048)
+	got := effectiveHostMemoryMiB(int(completed), sdk.BoxResources{
+		MemoryMiB:               &completed,
+		BootMemoryMiB:           &boot,
+		PluggedHotplugMemoryMiB: &plugged,
+	})
+	if got != 4096 {
+		t.Fatalf("effective host memory = %d MiB, want live 4096 MiB", got)
+	}
+	if target := growthAllocationMiB(got, 3500, 4096); target != 4736 {
+		t.Fatalf("growth target after partial shrink = %d MiB, want 4736 MiB", target)
 	}
 }
 

@@ -26,6 +26,7 @@ type BoxResources struct {
 	MemoryMiB               *uint32  `json:"memory_mib,omitempty"`
 	RequestedMemoryMiB      *uint32  `json:"requested_memory_mib,omitempty"`
 	PluggedHotplugMemoryMiB *uint32  `json:"plugged_hotplug_memory_mib,omitempty"`
+	BootMemoryMiB           *uint32  `json:"boot_memory_mib,omitempty"`
 	PendingMemoryMiB        *uint32  `json:"pending_memory_mib,omitempty"`
 	CPUs                    *float64 `json:"cpus,omitempty"`
 }

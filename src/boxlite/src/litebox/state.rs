@@ -221,6 +221,10 @@ pub struct BoxResources {
     /// Hotplug memory currently plugged in MiB above boot RAM.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub plugged_hotplug_memory_mib: Option<u32>,
+    /// Fixed boot RAM in MiB. This remains stable while online hotplug memory
+    /// is being resized and lets callers calculate the live allocation.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub boot_memory_mib: Option<u32>,
     /// Target VM memory total in MiB recorded before sending to the VMM while completion is still pending.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pending_memory_mib: Option<u32>,
@@ -260,6 +264,7 @@ impl BoxResources {
             memory_mib: None,
             requested_memory_mib: None,
             plugged_hotplug_memory_mib: None,
+            boot_memory_mib: None,
             pending_memory_mib: None,
         }
     }
