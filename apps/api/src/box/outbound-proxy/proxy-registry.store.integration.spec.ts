@@ -381,6 +381,52 @@ describeWithDb('outbound proxy registry (PostgreSQL)', () => {
     )
   })
 
+  it('keeps paused replicas readable after draining an in-flight save', async () => {
+    await overlap(create, () => db.query('UPDATE outbound_proxy_key SET active = false WHERE active'))
+    const replica = new ProxyRegistryStore(db, cipher)
+    await replica.onModuleInit()
+    const saved = await replica.get(org, registration.name)
+    const seal = jest.spyOn(cipher, 'seal')
+    for (const instance of [store, replica]) {
+      await expect(instance.create(org, proxyCreate({ ...registration, name: 'next' }))).rejects.toMatchObject({
+        status: 503,
+      })
+      await expect(
+        instance.update(org, saved.name, { registration_id: saved.registration_id, url: saved.url, credential }),
+      ).rejects.toMatchObject({ status: 503 })
+      await expect(instance.reseal(org, saved.name)).rejects.toMatchObject({ status: 503 })
+    }
+    expect(seal).not.toHaveBeenCalled()
+    expect(await replica.list(org)).toEqual([saved])
+    await expect(replica.activateKey('b', 'other')).rejects.toMatchObject({ status: 409 })
+    await replica.activateKey('b', 'a')
+    expect(await store.rotation()).toEqual({ writer: 'b', candidate: null })
+  })
+
+  it('resumes only from the unique unretired predecessor after rotation', async () => {
+    await store.activateKey('b', 'a')
+    await db.query('UPDATE outbound_proxy_key SET active = false WHERE active')
+    const next = new ProxyRegistryStore(
+      db,
+      new ProxyCredentialCipher(JSON.stringify({ a: keyA, b: keyB, c: randomBytes(32).toString('base64') })),
+    )
+    await next.onModuleInit()
+    for (const id of ['a', 'b']) {
+      await expect(next.activateKey('c', id)).rejects.toMatchObject({ status: 409 })
+    }
+    await next.retireKey('a')
+    await expect(next.activateKey('c', 'a')).rejects.toMatchObject({ status: 409 })
+    const other = new ProxyRegistryStore(
+      db,
+      new ProxyCredentialCipher(JSON.stringify({ b: keyB, d: randomBytes(32).toString('base64') })),
+    )
+    const results = await Promise.allSettled([next.activateKey('c', 'b'), other.activateKey('d', 'b')])
+    expect(results.filter((result) => result.status === 'fulfilled')).toHaveLength(1)
+    expect(await db.query('SELECT id FROM outbound_proxy_key WHERE active')).toEqual([
+      { id: expect.stringMatching(/^[cd]$/) },
+    ])
+  })
+
   it('stops after one fresh lookup if the writer stays absent', async () => {
     await db.query('UPDATE outbound_proxy_key SET active = false')
     const sql = jest.spyOn(db.logger, 'logQuery')

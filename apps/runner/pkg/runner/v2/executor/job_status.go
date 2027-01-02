@@ -5,6 +5,7 @@ package executor
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"math/rand/v2"
@@ -33,9 +34,19 @@ func (e *Executor) reportJobStatus(ctx context.Context, job *apiclient.Job, upda
 	if deadline.IsZero() {
 		deadline = jobDeadline(job)
 	}
-	if !deadline.IsZero() {
-		var cancel context.CancelFunc
+	// A stop that outlived its budget may still report its result
+	// once, without backoff. The API refuses a late result that would
+	// overwrite a settled job.
+	late := heartbeated(job) && !deadline.IsZero() && !time.Now().Before(deadline) && update.Status != apiclient.JOBSTATUS_IN_PROGRESS
+	var cancel context.CancelFunc
+	if late {
+		e.log.WarnContext(ctx, "Job status report is past its budget, making one late attempt",
+			"job_id", job.GetId(), "status", update.Status)
+		ctx, cancel = context.WithTimeout(ctx, lateReportBudget)
+	} else if !deadline.IsZero() {
 		ctx, cancel = context.WithDeadline(ctx, deadline)
+	}
+	if cancel != nil {
 		defer cancel()
 	}
 
@@ -84,7 +95,10 @@ func (e *Executor) reportJobStatus(ctx context.Context, job *apiclient.Job, upda
 			return fmt.Errorf("job status reporting stopped: %w; last request: %w", ctx.Err(), err)
 		}
 		if response != nil && response.StatusCode >= http.StatusBadRequest && response.StatusCode < http.StatusInternalServerError && response.StatusCode != http.StatusTooManyRequests {
-			return fmt.Errorf("HTTP %d: %w", response.StatusCode, err)
+			return &jobStatusRejected{response.StatusCode, err}
+		}
+		if late {
+			return fmt.Errorf("late job status report failed: %w", err)
 		}
 		if deadline.IsZero() {
 			return fmt.Errorf("job status retries require valid updatedAt: %w", err)
@@ -109,6 +123,16 @@ func (e *Executor) reportJobStatus(ctx context.Context, job *apiclient.Job, upda
 	}
 }
 
+// jobStatusRejected is a status report the API refused definitively: the job
+// is settled or no longer this Runner's, so no retry may change the answer.
+type jobStatusRejected struct {
+	status int
+	err    error
+}
+
+func (e *jobStatusRejected) Error() string { return fmt.Sprintf("HTTP %d: %v", e.status, e.err) }
+func (e *jobStatusRejected) Unwrap() error { return e.err }
+
 func jobStatusRetryDelay(response *http.Response, backoff time.Duration) time.Duration {
 	if response != nil {
 		value := strings.TrimSpace(response.Header.Get("Retry-After"))
@@ -123,4 +147,78 @@ func jobStatusRetryDelay(response *http.Response, backoff time.Duration) time.Du
 		}
 	}
 	return backoff/2 + time.Duration(rand.Int64N(int64(backoff/2)))
+}
+
+// jobHeartbeatInterval renews the API's stale budget while native work runs.
+// The API fails a job after ten minutes without an update.
+const jobHeartbeatInterval = 2 * time.Minute
+
+// lateReportBudget bounds the single result report a job may still make once
+// its budget ran out: a stop that finished locally should reach the API once.
+const lateReportBudget = 10 * time.Second
+
+// maxHeartbeatLifetime caps how long a job may keep renewing itself, so a
+// hung operation cannot stay open indefinitely on the API side.
+const maxHeartbeatLifetime = 30 * time.Minute
+
+// heartbeated reports whether a job runs native Box work long enough to
+// outlast the stale budget, and so renews it while it runs. Only the stop
+// qualifies: the API already accepts a repeated IN_PROGRESS for it, while an
+// extended startup treats one as a second claim and must keep its fixed budget.
+func heartbeated(job *apiclient.Job) bool {
+	return job.GetType() == apiclient.JOBTYPE_STOP_BOX
+}
+
+type jobHeartbeat struct {
+	reportBy time.Time
+	cancel   context.CancelFunc
+	done     chan struct{}
+}
+
+// Only the heartbeat goroutine owns reportBy until stop joins it.
+func (e *Executor) startHeartbeat(ctx context.Context, job *apiclient.Job) *jobHeartbeat {
+	hbCtx, cancel := context.WithTimeout(ctx, maxHeartbeatLifetime)
+	hb := &jobHeartbeat{cancel: cancel, done: make(chan struct{})}
+	go func() {
+		defer close(hb.done)
+		defer cancel()
+		stopShutdown := context.AfterFunc(e.reportCtx, cancel)
+		defer stopShutdown()
+		ticker := time.NewTicker(jobHeartbeatInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-hbCtx.Done():
+				return
+			case <-ticker.C:
+			}
+			ping := &jobResult{status: apiclient.JOBSTATUS_IN_PROGRESS, reportBy: hb.reportBy}
+			pingCtx, pingCancel := context.WithTimeout(hbCtx, 30*time.Second)
+			err := e.reportJobStatus(pingCtx, job, apiclient.NewUpdateJobStatus(apiclient.JOBSTATUS_IN_PROGRESS), ping)
+			pingCancel()
+			var rejected *jobStatusRejected
+			if errors.As(err, &rejected) {
+				// The API refused the heartbeat for good: the attempt is no
+				// longer open there, so renewing it again cannot help.
+				e.log.WarnContext(ctx, "Job heartbeat refused, not renewing", "job_id", job.GetId(), "error", err)
+				return
+			}
+			if err != nil {
+				if hbCtx.Err() != nil {
+					return
+				}
+				e.log.WarnContext(ctx, "Job heartbeat failed", "job_id", job.GetId(), "error", err)
+				continue
+			}
+			hb.reportBy = ping.reportBy
+		}
+	}()
+	return hb
+}
+
+// stop ends the loop and returns the deadline the API last confirmed.
+func (hb *jobHeartbeat) stop() time.Time {
+	hb.cancel()
+	<-hb.done
+	return hb.reportBy
 }

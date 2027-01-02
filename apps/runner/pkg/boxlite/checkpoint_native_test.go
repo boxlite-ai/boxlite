@@ -816,7 +816,7 @@ func TestLegacyAgentNativeDiskTransfer(t *testing.T) {
 	image := "example.invalid/app@sha256:" + strings.Repeat("b", 64)
 	seed := checkpointSourceFixture(t, image,
 		map[string]any{"host_path": agentTarget + "/.bundles/" + strings.Repeat("a", 64), "guest_path": agentTarget, "read_only": true},
-		map[string]any{"host_path": "/user", "guest_path": "/workspace", "read_only": false})
+		map[string]any{"host_path": client.testAgentRoot, "guest_path": "/workspace", "read_only": false})
 	// Round-trip through the native exporter so both paths see its actual compressed volume representation.
 	original, err := rt.Import(ctx, seed.Path, "source")
 	if err != nil {
@@ -860,6 +860,121 @@ func TestLegacyAgentNativeDiskTransfer(t *testing.T) {
 			t.Fatal(err)
 		}
 		checkImportedAgent(t, manifest, client.testAgentRoot)
+	}
+}
+
+// A split-layout export keeps the source host's versioned tool directories.
+// The import copy binds this Runner's shared Agent directory instead.
+func TestSplitAgentNativeDiskTransfer(t *testing.T) {
+	ctx := t.Context()
+	home := t.TempDir()
+	rt, err := sdk.NewRuntime(sdk.WithHomeDir(home))
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	installMigrationCodex(t, root)
+	installOpenCodeFixture(t, root)
+	client := &Client{runtime: rt, homeDir: home, boxes: make(map[string]*sdk.Box),
+		logger: slog.New(slog.NewTextHandler(io.Discard, nil)), testAgentRoot: root}
+	defer client.Close()
+	image := "example.invalid/app@sha256:" + strings.Repeat("b", 64)
+	digest := strings.Repeat("a", 64)
+	seed := checkpointSourceFixture(t, image,
+		map[string]any{"host_path": filepath.Join(root, codexTarget, "0.177.4/linux-amd64-"+digest), "guest_path": codexTarget, "read_only": true},
+		map[string]any{"host_path": filepath.Join(root, openCodeTarget, "2.2.2/linux-amd64"), "guest_path": openCodeTarget, "read_only": true})
+	original, err := rt.Import(ctx, seed.Path, "source")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer original.Close()
+	path, err := original.Export(ctx, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	archive := &checkpoint.DownloadedArchive{Path: path, RestoreKey: "restored/1/" + uuid.NewString(), Artifact: checkpoint.Artifact{PinnedImage: image}}
+	recovery := nativeCheckpointRecovery{client: client, target: "restored"}
+	if _, err := recovery.Import(ctx, archive, map[string]string{"BOXLITE_BOX_ID": "restored"}, "restored"); err != nil {
+		t.Fatal(err)
+	}
+	box, err := rt.Get(ctx, "restored")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer box.Close()
+	exported, err := box.Export(ctx, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	options, err := box.Mount().RunnerExportMounts(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var binds []migrationBind
+	if err := json.Unmarshal(options["volumes"], &binds); err != nil || len(binds) != 1 || !binds[0].ReadOnly ||
+		binds[0].Host != filepath.Join(root, agentTarget) || binds[0].Guest != agentTarget {
+		t.Fatalf("source-host Agent paths survived: %v %v", binds, err)
+	}
+	file, err := os.Open(exported)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	reader, closeReader, err := checkpointArchiveReader(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeReader()
+	_, manifest, err := readCheckpointManifest(reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var parsed struct {
+		Options struct {
+			Volumes []migrationBind `json:"volumes"`
+		} `json:"box_options"`
+	}
+	if err := json.Unmarshal(manifest, &parsed); err != nil || len(parsed.Options.Volumes) != 1 || parsed.Options.Volumes[0].Host != filepath.Join(root, agentTarget) {
+		t.Fatalf("re-export kept a source-host path: %v %v", parsed.Options.Volumes, err)
+	}
+}
+
+// An unavailable writable source is refused before native restore, so no
+// error-state candidate survives and the same operation can be replayed.
+func TestCheckpointNativeRestoreRejectsMissingMountBeforeCandidate(t *testing.T) {
+	ctx := t.Context()
+	c := migrationRunner(t)
+	image := "example.invalid/app@sha256:" + strings.Repeat("c", 64)
+	missing := filepath.Join(t.TempDir(), "removed", "share")
+	seed := checkpointSourceFixture(t, image, map[string]any{"host_path": missing, "guest_path": "/share", "read_only": false})
+	data, err := os.ReadFile(seed.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	artifacts := checkpoint.Artifacts{Root: t.TempDir()}
+	store := &nativeArchiveStore{data: data}
+	op, target := uuid.NewString(), uuid.NewString()
+	artifact := checkpoint.Artifact{
+		Reference: checkpoint.Reference{CheckpointID: op, ExportJobID: uuid.NewString(), SourceBoxID: target, ArcPath: "gs://test-bucket/" + op + ".boxlite"},
+		SHA256:    seed.SHA256, SizeBytes: int64(len(data)), PinnedImage: image,
+	}
+	req := checkpoint.RestoreRequest{OperationID: op, Target: target, Sequence: 1, Mode: "create", Archive: artifact, PlatformEnv: map[string]string{"BOXLITE_BOX_ID": target}}
+	if _, err := c.RestoreCheckpoint(ctx, req, uuid.NewString(), artifacts, store); err == nil || !strings.Contains(err.Error(), "/share") || strings.Contains(err.Error(), missing) {
+		t.Fatalf("expected the missing mount to be refused without its host path, got %v", err)
+	}
+	for _, name := range []string{target, req.CandidateName()} {
+		if _, err := c.runtime.GetInfo(ctx, name); !sdk.IsNotFound(err) {
+			t.Fatalf("failed import left native Box %s: %v", name, err)
+		}
+	}
+	if boxes, err := c.ListInfo(ctx); err != nil || len(boxes) != 0 {
+		t.Fatalf("failed import published a Box: %#v %v", boxes, err)
+	}
+	if err := os.MkdirAll(missing, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if result, err := c.RestoreCheckpoint(ctx, req, uuid.NewString(), artifacts, store); err != nil || result.NativeID == "" {
+		t.Fatalf("replay after provisioning failed: %+v %v", result, err)
 	}
 }
 

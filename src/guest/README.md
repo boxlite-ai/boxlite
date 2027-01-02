@@ -35,9 +35,13 @@ confirmed again once the mount changed; a failure then leaves the outcome
 unknown, so the agent reports `INTERNAL` and retains the record. Legacy share
 delivery is read-only.
 
-The agent clones the export with `open_tree`, applies recursive read-only flags
-when requested, and moves the clone into the running container's mount namespace
-with `move_mount`. It refuses destinations containing entries and walks every
+The agent clones the export with `open_tree`. For a writable runtime mount,
+it maps the clone's owner UID and GID to the container user before `move_mount`.
+If only the group differs, the UID stays unchanged. If the kernel cannot apply
+a required mapping, the mount fails before the container sees it. Read-only
+mounts keep their original ownership and enforce read-only access recursively.
+
+The agent refuses destinations containing entries and walks every
 component without following symlinks. Guest writable mode does not override the
 host export's permission policy. A retry must match the incarnation's source,
 mode, destination, and actual mounted tree.
@@ -50,11 +54,12 @@ destination through init's `/proc/<pid>/root` the way the runtime did, keeps an
 `O_PATH` descriptor on the mount point, and reads the mount ID. It also notes
 where the mounts without a record sit, so a later Mount cannot cover them.
 `Detach` then handles it like an attached mount. A `BindMount` with `added` set
-was saved while the box was stopped: its target must be empty and reached
+was saved through the runtime mount API. Its target must be empty and reached
 through no symbolic link. Mounts apply in list order, as on Linux: a saved
 directory may sit below an earlier mount and have later ones below it, but it
-must not cover an earlier mount, and no later mount may cover it. Its owner is
-not remapped. `Ping` advertises this with `records_boot_mounts`, which is set
+must not cover an earlier mount, and no later mount may cover it. On restart,
+writable mounts use the same UID and GID mapping as live mounts.
+`Ping` advertises mount recording with `records_boot_mounts`, which is set
 only where the kernel identifies a mount namespace. A guest without it
 receives the mounts created with the box as declared, without a record.
 

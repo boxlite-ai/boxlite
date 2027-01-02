@@ -190,7 +190,7 @@ func TestPollTreatsTimeoutAndNoContentAsEmptyBatches(t *testing.T) {
 			})}
 			s := Service{client: api.NewAPIClient(cfg)}
 			jobs, err := s.pollJobs(t.Context())
-			if err != nil || jobs == nil || len(jobs) != 0 {
+			if err != nil || jobs == nil || len(jobs.Jobs) != 0 {
 				t.Fatalf("pollJobs = %#v, %v; want empty batch", jobs, err)
 			}
 		})

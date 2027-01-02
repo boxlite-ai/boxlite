@@ -120,7 +120,7 @@ func TestNativeRuntimeLogsLookupDoesNotArmAndPreBootFailureReclaimsSynchronously
 		RuntimeLogs: mgr,
 	})
 	if err != nil {
-		t.Fatalf("NewClient: %v", err)
+		skipOrFailRuntimeStart(t, err)
 	}
 	defer c.Close()
 

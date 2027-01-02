@@ -1,4 +1,5 @@
 import { BoxStartAction } from './box-start.action'
+import { RunnerAdapterV2 } from '../../runner-adapter/runnerAdapter.v2'
 import { Box } from '../../entities/box.entity'
 import { BoxState } from '../../enums/box-state.enum'
 import { BoxDesiredState } from '../../enums/box-desired-state.enum'
@@ -109,6 +110,28 @@ describe('Cloud Box creation policy', () => {
     await f.action.run(f.box, { lockCode: f.lock })
     expect(f.startBox.mock.calls[0][4]).toEqual({ cpus: 32, memoryMib: 98304 })
     expect(f.box).toMatchObject({ cpu: 1, memoryMib: 512 })
+  })
+
+  it('refreshes trusted boot limits when preparing a proxy create and restart', async () => {
+    const f = fixture(false, false, true)
+    const resolve = jest
+      .fn()
+      .mockResolvedValueOnce({ maxCpuPerBox: 8, maxMemoryPerBox: 32 })
+      .mockResolvedValueOnce({ maxCpuPerBox: 4, maxMemoryPerBox: 16 })
+    const adapter = Object.assign(Object.create(RunnerAdapterV2.prototype), {
+      proxyCreatePayload: jest.fn(),
+      assertFilestoreVolumeSupport: jest.fn(),
+    })
+    Object.assign(f.action, {
+      organizationBoxLimits: { resolve },
+      runnerAdapterFactory: { create: jest.fn().mockResolvedValue(adapter) },
+    })
+    const runner = { id: 'runner', capabilities: ['box-resize'] } as any
+    f.box.image = 'alpine'
+    await f.action.proxyPayload({} as any, f.box, runner, false)
+    expect(adapter.proxyCreatePayload.mock.calls[0][4].bootLimits).toEqual({ cpus: 8, memoryMib: 32768 })
+    const restart = await f.action.proxyPayload({} as any, f.box, runner, true)
+    expect(restart).toMatchObject({ bootLimits: { cpus: 4, memoryMib: 16384 } })
   })
 
   it('keeps the shared warm pool on libkrun without a tenant policy', async () => {

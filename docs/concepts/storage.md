@@ -323,6 +323,17 @@ including `null`, is a format error.
 
 ## File copy conflicts
 
+For a single-file upload, the guest replaces the destination only after the
+archive and input stream finish successfully. An extra entry, truncated file,
+or reported stream failure leaves the original file intact. The new file needs
+space alongside the old one until replacement. Both host and guest must support
+upload cancellation to propagate a source failure after the archive end marker.
+
+Directory uploads publish each completed file separately. A later failure can
+leave earlier files in place. Download a regular file or directory instead of a
+FIFO, device or socket. A failed download can leave an incomplete archive at
+the receiver. Discard it if the transfer reports an error.
+
 With `CopyOptions::no_overwrite()`, local copies add new files into existing
 directories and reject existing files, symlinks, and incompatible entry types.
 Existing bytes and directory metadata are preserved. Entries written before a

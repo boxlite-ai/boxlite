@@ -52,7 +52,8 @@ export function BoxPriceSummary({
             side="top"
             align="start"
             aria-label="Price breakdown"
-            className="w-[440px] max-w-[calc(100vw-32px)] max-h-[var(--radix-popover-content-available-height)] overflow-y-auto"
+            tabIndex={0}
+            className="w-[440px] max-w-[calc(100vw-32px)] max-h-[var(--radix-popover-content-available-height)] overflow-y-auto focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
           >
             <div className="mb-3 text-body font-medium">Estimated cost per hour</div>
             <div className="space-y-3">

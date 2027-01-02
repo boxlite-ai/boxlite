@@ -93,6 +93,7 @@ fn bad_destination(destination: &Path) -> BoxliteError {
 /// so a container never has two attach children.
 #[derive(Debug, Default)]
 pub(crate) struct Attacher {
+    user: (u32, u32),
     /// Pidfd of a killed child that had not exited yet.
     straggler: Option<OwnedFd>,
     runtime: HashMap<String, RuntimeMount>,
@@ -304,6 +305,15 @@ fn open_mounted(root: &File, relative: &Path) -> BoxliteResult<File> {
 }
 
 impl Attacher {
+    pub(crate) fn for_user(uid: u32, gid: u32) -> Self {
+        Self {
+            user: (uid, gid),
+            straggler: None,
+            runtime: HashMap::new(),
+            unrecorded: Vec::new(),
+        }
+    }
+
     pub(crate) fn runtime_attached(&self, key: &str) -> bool {
         self.runtime
             .get(key)
@@ -630,6 +640,23 @@ impl Attacher {
         }
         self.reap_straggler()?;
         let fd = clone_detached(source, read_only)?;
+        if runtime_namespace.is_some() && !read_only {
+            // Read ownership from the clone, never re-resolve the export path.
+            let owner = rustix::fs::fstat(&fd).map_err(|e| {
+                BoxliteError::Storage(format!("stat detached mount {}: {e}", source.display()))
+            })?;
+            let (uid, gid) = self.user;
+            if (owner.st_uid, owner.st_gid) != self.user {
+                let uids = super::idmap::build_swap_mapping(owner.st_uid, uid, 65536);
+                let gids = super::idmap::build_swap_mapping(owner.st_gid, gid, 65536);
+                if !super::idmap::remap_tree(&fd, source, &uids, &gids)? {
+                    return Err(BoxliteError::Unsupported(format!(
+                        "cannot map runtime mount {} to {uid}:{gid}",
+                        source.display()
+                    )));
+                }
+            }
+        }
         // A mount keeps its ID when it moves, so the installed mount is identified
         // before anything is published in the container.
         let id = mount_identity(fd.as_raw_fd()).map_err(|code| {

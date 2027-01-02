@@ -8,11 +8,12 @@ import { identityFor } from '../enduser/app-origin'
 import { normalisePath } from '../enduser/paths'
 import { isResponse } from '../http/response'
 import { forwardHeaders } from '../supervisor'
-import { appCookies, isPlatformHeader } from './forward'
-import { balanceError } from '../billing'
+import { appCookies, insufficientBalanceResponse, isPlatformHeader, startupSignal } from './forward'
+import { PUBLIC_HOST_HEADER, publicHostProof } from './public-host'
 import { billingAdmission } from '../../../box/services/billing-admission'
-import { INSUFFICIENT_BALANCE_CODE } from '../../../box/errors/insufficient-balance.error'
 import { accessGate } from './gate'
+import { notRunningPage, startingPage } from './pages'
+import { INSUFFICIENT_BALANCE_CODE } from '../../../box/errors/insufficient-balance.error'
 
 /**
  * WebSocket (and any other HTTP Upgrade) on an app origin: same gate and headers as `forward`,
@@ -25,15 +26,23 @@ export async function handleUpgrade(
   head: Buffer,
   envId: string,
 ): Promise<void> {
+  // The same answers an HTTP request gets (pages.ts bodies, Retry-After, platform markers).
+  const relay = (answer: Response) => {
+    void answer.text().then((body) => {
+      const headers = ['content-type', 'cache-control', 'retry-after', 'x-boxlite-starting', 'x-boxlite-error-code']
+        .map((name) => [name, answer.headers.get(name)] as const)
+        .filter(([, value]) => value !== null)
+        .map(([name, value]) => `${name}: ${value}\r\n`)
+        .join('')
+      socket.end(
+        `HTTP/1.1 ${answer.status} ${answer.statusText}\r\n${headers}Connection: close\r\nContent-Length: ${Buffer.byteLength(body)}\r\n\r\n${body}`,
+      )
+    })
+  }
   const reject = (code: number, text: string) => {
     socket.end(`HTTP/1.1 ${code} ${text}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`)
   }
-  const rejectBalance = () => {
-    const body = JSON.stringify(balanceError().toBody())
-    socket.end(
-      `HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nX-BoxLite-Error-Code: ${INSUFFICIENT_BALANCE_CODE}\r\nConnection: close\r\nContent-Length: ${Buffer.byteLength(body)}\r\n\r\n${body}`,
-    )
-  }
+  const rejectBalance = () => relay(insufficientBalanceResponse())
   const env = await ctx.store.envById(envId)
   if (!env) return reject(404, 'Not Found')
   const app = await ctx.store.appById(env.app_id)
@@ -54,14 +63,16 @@ export async function handleUpgrade(
       identity.status === 401 ? 'Unauthorized' : identity.status === 404 ? 'Not Found' : 'Forbidden',
     )
   if (billingAdmission.isBlocked(app.org_id)) return rejectBalance()
-  // Like an HTTP request, a WebSocket to a sleeping app wakes it; the client reconnects once it runs.
-  if (env.active_box_id && (await ctx.resources.boxStatus(env.active_box_id).catch(() => 'unknown')) === 'stopped') {
+  const boxId = env.active_box_id ?? ''
+  const wake = async () => {
     if (billingAdmission.isBlocked(app.org_id)) return rejectBalance()
-    if (!ctx.resources.wakeFailure(env.active_box_id) && (await ctx.resources.wake(env.active_box_id))) {
-      return rejectBalance()
-    }
-    return reject(503, 'Service Unavailable')
+    const outcome = await ctx.resources.wake(boxId)
+    if (outcome === 'insufficient_balance') return rejectBalance()
+    return relay(
+      outcome === 'failed' ? notRunningPage(ctx, app, env, 'wake_failed', incoming) : startingPage(app, env, incoming),
+    )
   }
+  if (boxId && (await ctx.resources.boxStatus(boxId).catch(() => 'unknown')) === 'stopped') return wake()
   const target = new URL(env.box_url + url.pathname + url.search)
   const origin = new URL(await ctx.resources.appUrl(app.name, env.name))
   const headers: Record<string, string | string[]> = {}
@@ -78,6 +89,8 @@ export async function handleUpgrade(
   Object.assign(headers, await ctx.tunnelHeaders?.(env.box_url), forwardHeaders(env))
   headers['x-forwarded-host'] = req.headers.host ?? origin.host
   headers['x-forwarded-proto'] = origin.protocol.replace(':', '')
+  const proof = publicHostProof(headers['x-forwarded-host'] as string, ctx.config?.proxyApiKey)
+  if (proof) headers[PUBLIC_HOST_HEADER] = proof
   Object.assign(headers, identity.headers)
   const send = target.protocol === 'https:' ? httpsRequest : httpRequest
   if (billingAdmission.isBlocked(app.org_id)) return rejectBalance()
@@ -93,7 +106,9 @@ export async function handleUpgrade(
       socket.destroy()
     }
     const lines = [`HTTP/1.1 ${res.statusCode} ${res.statusMessage}`]
-    for (let i = 0; i < res.rawHeaders.length; i += 2) lines.push(`${res.rawHeaders[i]}: ${res.rawHeaders[i + 1]}`)
+    for (let i = 0; i < res.rawHeaders.length; i += 2) {
+      if (!/^x-boxlite-/i.test(res.rawHeaders[i])) lines.push(`${res.rawHeaders[i]}: ${res.rawHeaders[i + 1]}`)
+    }
     socket.write(lines.join('\r\n') + '\r\n\r\n')
     if (upHead.length) socket.write(upHead)
     if (head.length) upSocket.write(head)
@@ -104,11 +119,30 @@ export async function handleUpgrade(
       s.on('close', close)
     }
   })
-  up.on('response', (res) => {
-    if (res.statusCode === 403 && res.headers['x-boxlite-error-code'] === INSUFFICIENT_BALANCE_CODE) rejectBalance()
-    else reject(res.statusCode ?? 502, res.statusMessage ?? 'Bad Gateway')
-    res.resume()
+  up.on('response', async (res) => {
+    const code = res.statusCode ?? 502
+    try {
+      if (code === 403 && res.headers['x-boxlite-error-code'] === INSUFFICIENT_BALANCE_CODE) return rejectBalance()
+      if (![409, 502, 503, 504].includes(code)) return reject(code, res.statusMessage ?? 'Bad Gateway')
+      const signal = startupSignal(
+        code,
+        res.headers['x-boxlite-error-code']?.toString(),
+        res.headers['x-boxlite-port-closed']?.toString(),
+        env.forward_secret,
+      )
+      if (signal === 'stopped') return await wake()
+      if (signal === 'port_closed' || (signal === 'unreachable' && (await ctx.resources.recentlyWoken(boxId))))
+        return relay(startingPage(app, env, incoming))
+      reject(code, res.statusMessage ?? 'Bad Gateway')
+    } catch {
+      reject(502, 'Bad Gateway')
+    } finally {
+      res.destroy()
+    }
   })
-  up.on('error', () => reject(502, 'Bad Gateway'))
+  up.on('error', async () => {
+    if (await ctx.resources.recentlyWoken(boxId).catch(() => false)) return relay(startingPage(app, env, incoming))
+    reject(502, 'Bad Gateway')
+  })
   up.end()
 }

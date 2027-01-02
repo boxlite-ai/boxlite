@@ -24,7 +24,8 @@ import { ApiKeysApi } from '@boxlite-ai/api-client'
 
 describe('API key authorization', () => {
   const webhook = Permission.WRITE_WEBHOOKS
-  const defaults = Object.values(Permission).filter((scope) => scope !== webhook)
+  const explicit = [webhook, Permission.READ_PROXIES, Permission.WRITE_PROXIES]
+  const defaults = Object.values(Permission).filter((scope) => !explicit.includes(scope))
   let app: INestApplication
   let principal: Record<string, unknown>
   let organizationPermissions: Permission[]
@@ -84,12 +85,12 @@ describe('API key authorization', () => {
     }
   })
 
-  async function create(permissions?: Permission[] | null) {
+  async function create(permissions?: Permission[] | null, proxyPermissions?: Permission[] | null) {
     const address = app.getHttpServer().address() as AddressInfo
     return fetch(`http://127.0.0.1:${address.port}/api-keys`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ name: 'delegated-key', permissions }),
+      body: JSON.stringify({ name: 'delegated-key', permissions, proxyPermissions }),
     })
   }
 
@@ -274,6 +275,35 @@ describe('API key authorization', () => {
     }
 
     expect((await create([Permission.WRITE_BOXES])).status).toBe(201)
+  })
+
+  it('checks proxy delegation and keeps the existing permissions response stable', async () => {
+    const permissions = [Permission.WRITE_BOXES]
+    const proxyPermissions = [Permission.WRITE_PROXIES, Permission.READ_PROXIES]
+    expect((await create(permissions, proxyPermissions)).status).toBe(403)
+    expect(createApiKey).not.toHaveBeenCalled()
+
+    principal.apiKey = { organizationId: 'org-1', permissions: [...permissions, ...proxyPermissions] }
+    const response = await create(permissions, proxyPermissions)
+    expect(response.status).toBe(201)
+    expect(await response.json()).toMatchObject({ permissions, proxyPermissions })
+    expect(createApiKey).toHaveBeenCalledWith(
+      'org-1',
+      'owner-1',
+      'delegated-key',
+      [...permissions, ...proxyPermissions],
+      Context.user({ userId: 'owner-1', authMethod: 'api_key' }),
+      undefined,
+    )
+    expect(await (await create(permissions)).json()).not.toHaveProperty('proxyPermissions')
+  })
+
+  it('rejects null and permissions from the wrong field', async () => {
+    expect((await create([], null)).status).toBe(400)
+    expect((await create([], [Permission.WRITE_BOXES])).status).toBe(400)
+    expect((await create([Permission.WRITE_PROXIES])).status).toBe(400)
+    expect((await create([Permission.READ_PROXIES])).status).toBe(400)
+    expect(createApiKey).not.toHaveBeenCalled()
   })
 
   describe.each(['/api-keys/target-key', '/api-keys/owner-1/target-key'])('revocation through %s', (path) => {

@@ -43,6 +43,15 @@ enum Request {
     Stop {
         owner: Operation,
     },
+    VerifyExit {
+        owner: Operation,
+    },
+    CheckStopped {
+        owner: Operation,
+        #[serde(deserialize_with = "Option::deserialize")]
+        predecessor: Option<Operation>,
+        disk: Option<RestoredDisk>,
+    },
     AbortUpdate {
         owner: Operation,
         previous: String,
@@ -68,6 +77,7 @@ enum Request {
         owner: Operation,
         action: GateAction,
         relay: Option<ManagedRecoveryGateId>,
+        policy: Option<RoutePolicy>,
     },
 }
 
@@ -106,6 +116,23 @@ fn installed(pin: &Pin, live: &RouteReceipt) -> bool {
 }
 
 impl BoxImpl {
+    fn verified_proxy_exit(&self) -> BoxliteResult<BoxState> {
+        use crate::util::{PausedShimState, PidFileReader};
+        let state = self.refresh_state()?;
+        if !matches!(state.status, BoxStatus::Stopped | BoxStatus::Failed) || state.pid.is_some() {
+            return Err(conflict());
+        }
+        let path = self.layout.pid_file_path();
+        let reader = PidFileReader::at(&path);
+        if path.try_exists().map_err(|_| conflict())? {
+            reader.read()?;
+        }
+        if !matches!(reader.inspect_for_pid(None), PausedShimState::Exited) {
+            return Err(conflict());
+        }
+        Ok(state)
+    }
+
     pub(crate) async fn runner_proxy(&self, request: &str) -> BoxliteResult<String> {
         let command: Request = serde_json::from_str(request)
             .map_err(|_| BoxliteError::InvalidArgument("Invalid Runner proxy operation".into()))?;
@@ -123,6 +150,19 @@ impl BoxImpl {
                 }
                 return Ok("{}".into());
             }
+            Request::VerifyExit { owner } => {
+                let _lock = self.enter_operation().await?;
+                let pin = self
+                    .runtime
+                    .box_manager
+                    .store()
+                    .proxy_pin(self.id().as_str())?;
+                if !matches!(pin, Some(Pin::Installed { operation, .. }) if operation == owner) {
+                    return Err(conflict());
+                }
+                self.verified_proxy_exit()?;
+                return Ok("{}".into());
+            }
             Request::Stop { owner } => {
                 let lock = Arc::new(self.enter_operation().await?);
                 let pin = self
@@ -135,6 +175,32 @@ impl BoxImpl {
                 }
                 if self.state.read().status != BoxStatus::Stopped {
                     self.stop_inner_with_guard(None, Some(lock)).await?;
+                }
+                return Ok("{}".into());
+            }
+            Request::CheckStopped {
+                owner,
+                predecessor,
+                disk,
+            } => {
+                let _lock = self.enter_operation().await?;
+                let store = self.runtime.box_manager.store();
+                let state = self.refresh_state()?;
+                if !state.status.can_start() || state.pid.is_some() {
+                    return Err(conflict());
+                }
+                match (store.proxy_pin(self.id().as_str())?, predecessor, disk) {
+                    (Some(Pin::Installed { operation, .. }), Some(old), None)
+                        if operation == old
+                            && old.runner == owner.runner
+                            && old.organization == owner.organization
+                            && old.gate.epoch != owner.gate.epoch
+                            && old.attempt != owner.attempt
+                            && old.binding.is_some() => {}
+                    (None, None, Some(disk))
+                        if disk.native_id == self.id().as_str()
+                            && store.matches_restore(self.id(), &disk.restore_key)? => {}
+                    _ => return Err(conflict()),
                 }
                 return Ok("{}".into());
             }
@@ -164,20 +230,37 @@ impl BoxImpl {
                 if current != Some(&owner) && current != predecessor.as_ref() {
                     return Err(conflict());
                 }
-                if current != Some(&owner) && self.state.read().status == BoxStatus::Running {
+                let running = self.state.read().status == BoxStatus::Running;
+                let released = current.is_none() && owner.binding.is_none();
+                if released && running {
+                    // The stop raced a lost release reply. Reconcile the live
+                    // rules just as a settlement retry would before confirming.
+                    Request::Gate {
+                        owner,
+                        action: GateAction::SettleUnbind,
+                        relay: None,
+                        policy: Some(expected),
+                    }
+                } else if current != Some(&owner) && running {
                     // Authorization raced delivery. Return the normal inspection
                     // receipt so the API can verify that nothing was installed.
                     Request::Inspect
                 } else {
-                    if self.state.read().status == BoxStatus::Running {
+                    if running {
                         self.stop_inner_with_guard(None, Some(lock.clone())).await?;
                     }
-                    let state = self.refresh_state()?;
-                    if state.status != BoxStatus::Stopped || state.pid.is_some() {
+                    let state = self.verified_proxy_exit()?;
+                    let policy = expected.ordinary();
+                    if current.is_none()
+                        && !released
+                        && state
+                            .outbound_policy
+                            .unwrap_or_else(|| self.config.options.outbound_config())
+                            != policy
+                    {
                         return Err(conflict());
                     }
-                    let policy = expected.ordinary();
-                    store.abort_update(id, &owner, predecessor, &policy)?;
+                    store.abort_update(id, &owner, &previous, predecessor, &policy)?;
                     self.state.write().outbound_policy = Some(policy);
                     return Ok(r#"{"stopped":true}"#.into());
                 }
@@ -204,6 +287,17 @@ impl BoxImpl {
                 store.rollback_boot(id, &owner, predecessor)?;
                 return Ok("{}".into());
             }
+            Request::Direct { limits }
+                if matches!(
+                    self.config.options.network,
+                    crate::runtime::options::NetworkSpec::Disabled
+                ) =>
+            {
+                // No NIC means no bridge launch. Cold start still checks the disk pin.
+                self.start_with_network(limits, None).await?;
+                return Ok("{}".into());
+            }
+            Request::Direct { .. } if self.state.read().status == BoxStatus::Running => command,
             Request::Direct { limits } => {
                 let boot = crate::litebox::init::ProxyBoot {
                     organization: String::new(),
@@ -254,11 +348,12 @@ impl BoxImpl {
             }
             c => c,
         };
-        let (_guard, current, _) = self.running_outbound().await?;
+        let (guard, current, control) = self.running_outbound().await?;
         let store = self.runtime.box_manager.store();
         let id = self.id().as_str();
         let saved = current
             .outbound_policy
+            .clone()
             .unwrap_or_else(|| self.config.options.outbound_config());
         let backend = GvproxyBackend::from_config(&NetworkBackendConfig {
             socket_path: self.layout.net_backend_socket_path(),
@@ -273,6 +368,11 @@ impl BoxImpl {
         });
         let live = backend.proxy_receipt().await?;
         let mut pin = store.proxy_pin(id)?;
+        // A replay may only observe the existing managed direct run. Never
+        // settle or promote a pending route on behalf of an ordinary start.
+        if matches!(command, Request::Direct { .. }) && pin.is_some() {
+            return Err(conflict());
+        }
         // A crash after the bridge installed a closed route may have lost
         // its reply. Observe the exact operation without redelivering credentials.
         if let Some(
@@ -311,7 +411,13 @@ impl BoxImpl {
             pin = None;
         }
         match command {
-            Request::Inspect => reply(&live),
+            Request::Direct { .. } => Ok("{}".into()),
+            Request::Inspect => {
+                if pin.is_none() {
+                    store.observe_direct(id, &live)?;
+                }
+                reply(&live)
+            }
             Request::Apply {
                 owner,
                 previous,
@@ -363,13 +469,48 @@ impl BoxImpl {
                 self.state.write().outbound_policy = Some(updated.policy.ordinary());
                 reply(&updated)
             }
+            // Only an already-open direct route can reach this arm without a pin.
+            // A late ordinary PUT can change its rules after the release reply was lost.
+            Request::Gate {
+                owner,
+                action: GateAction::SettleUnbind,
+                relay: None,
+                policy: Some(policy),
+            } if pin.is_none() && owner.matches(&live) && policy.udp.is_none() => {
+                let policy = policy.for_storage();
+                store.verify_direct_release(id, &owner, &policy.ordinary())?;
+                if live.policy == policy {
+                    return reply(&live);
+                }
+                let mut rules = policy.ordinary();
+                // The committed policy is complete, including an empty deny list.
+                rules.deny_net.get_or_insert_default();
+                rules.validate_write()?;
+                let _guard = self
+                    .replace_outbound_locked(guard, current, control, rules)
+                    .await?;
+                let updated = backend.proxy_receipt().await?;
+                if !owner.matches(&updated)
+                    || updated.policy != policy
+                    || updated.recovery_gate != live.recovery_gate
+                {
+                    return Err(conflict());
+                }
+                reply(&updated)
+            }
             Request::Gate {
                 owner,
                 action,
                 relay,
+                policy,
             } => {
                 let installed = pin.as_ref().ok_or_else(conflict)?;
-                if installed.operation() != &owner || !owner.matches(&live) {
+                if installed.operation() != &owner
+                    || !owner.matches(&live)
+                    || policy.is_some_and(|p| {
+                        action != GateAction::SettleUnbind || p.for_storage() != live.policy
+                    })
+                {
                     return Err(conflict());
                 }
                 match action {

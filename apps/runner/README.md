@@ -203,13 +203,25 @@ target path. The saved volume configuration supplies that path on restart and
 disk import. Both ordinary and privileged Boxes use the standard mount
 lifecycle. A privileged process can change its own mount view after startup.
 
-For disk checkpoint restore and migration, the Runner recognizes the old
-read-only local bind from `/opt/boxlite/agents/.bundles/<64 lowercase hex digits>`
-to `/opt/boxlite/agents`. It validates the destination installation and rewrites
-the host path in the import copy. Other volumes keep their original settings.
-A local restart still needs the directory recorded when the Box was created.
+Disk and full checkpoint restores and migrations recognize the source host's
+Agent paths: the old read-only local bind from
+`/opt/boxlite/agents/.bundles/<64 lowercase hex digits>` to
+`/opt/boxlite/agents`, or the split pair of versioned
+`/opt/boxlite/agents/codex` and `/opt/boxlite/agents/opencode` directories.
+The Runner validates the destination installation. Disk restores use one
+read-only bind of the destination's `/opt/boxlite/agents`. Full restores keep
+both split mounts in their saved positions and update only their host paths
+so the VM can reopen each filesystem export. The split layout requires
+both tools on the destination. Other volumes keep their original
+settings. A local restart still needs the directory recorded when the Box was
+created.
 
-A disk restore or migration can assign a new Box ID. Provision the same
+Before importing a checkpoint, the Runner checks that each local bind source
+exists on this host, including writable directories. A missing source stops
+the import before it creates a candidate Box. Provision the directory and
+retry the same operation.
+
+A restore or migration can assign a new Box ID. Provision the same
 Agent directories on the destination Runner. Authorize the caller against
 the destination Box, then look up the saved thread there by its original
 agent ID. Disk copies include conversation history and other home directory

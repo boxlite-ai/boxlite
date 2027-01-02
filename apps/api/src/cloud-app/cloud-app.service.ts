@@ -35,7 +35,10 @@ import { safeEqual, sha256hex } from './engine/auth'
 import { serveAppOrigin } from './engine/proxy/app-origin'
 import { handleUpgrade } from './engine/proxy/upgrade'
 import { ensureSqlParser } from './engine/sqlguard'
+import { InjectRedis } from '@nestjs-modules/ioredis'
+import { Redis } from 'ioredis'
 import { RedisLockProvider, withRedisLockLease } from '../box/common/redis-lock.provider'
+import { RedisWakeState } from './engine/resources/wake'
 
 @Injectable()
 export class CloudAppService implements OnModuleInit {
@@ -53,6 +56,7 @@ export class CloudAppService implements OnModuleInit {
     private readonly domains: CloudAppDomains,
     private readonly organizations: OrganizationService,
     private readonly locks: RedisLockProvider,
+    @InjectRedis() private readonly redis: Redis,
   ) {}
 
   async onModuleInit() {
@@ -80,6 +84,7 @@ export class CloudAppService implements OnModuleInit {
     const ctx = buildCtx(
       {
         publicUrl: settings.publicUrl,
+        proxyApiKey: this.config.get('proxy.apiKey'),
         supervisorUrl: settings.supervisorUrl!,
         managementUrl,
         artifactUrl,
@@ -96,6 +101,7 @@ export class CloudAppService implements OnModuleInit {
       },
       {
         store,
+        wakeState: new RedisWakeState(this.redis),
         blobs: this.sources,
         credentials: this.credentials,
         domains: this.domains,

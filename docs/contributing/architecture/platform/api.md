@@ -292,7 +292,7 @@ and permanent deletion of the entire App require `delete:apps`.
 | `GET` | `/v1/{organizationId}/apps/{app}/envs/{env}/volumes` | List the environment's volume declarations. |
 | `GET`, `PUT`, `DELETE` | `/v1/{organizationId}/apps/{app}/envs/{env}/volumes/{name}/files` | List or stream a mounted path with `read:apps`. Upload and delete require `write:apps`. |
 | `GET` / WebSocket | `/v1/{organizationId}/apps/{app}/envs/{env}/db/connect` | Opens a read-only PostgreSQL session by default. Writes require `write=1` and write permission. The proxy authenticates to the hosted database over TLS using SCRAM-SHA-256 or password authentication. |
-| HTTP / WebSocket | `/internal/apps/ingress/{environmentId}/...` | Proxy-authenticated App ingress. Validates the preview or bound hostname, then applies App access and end-user authentication. |
+| HTTP / WebSocket | `/internal/apps/ingress/{environmentId}/...` | Proxy-authenticated App ingress. Validates the preview or bound hostname, then applies App access and end-user authentication. A stopped Box is woken once per Box across API replicas (wake records in Redis). Only `GET` and `HEAD` retry for up to 4 s while the app's port opens. Deploy the updated Proxy and Supervisor before the API to preserve startup detection. Older versions can return an unmarked `503`, which the API passes through as an application error. The startup page polls with `HEAD`. Pending starts return `503` with `Retry-After: 3` and `X-BoxLite-Starting: 1`, WebSocket upgrades included. A wake that fails at once is `503` `unavailable` with `Retry-After: 60`. Without wake evidence a tunnel `502` stays `502`; an application's own `403`, `404` and `503` pass through unchanged, and `X-BoxLite-Starting` / `X-BoxLite-Error-Code` set by the application are removed. |
 | HTTP | `/internal/apps/sv/v1/...` | Environment-token-authenticated Supervisor callbacks and release data. |
 | `GET` | `/api/apps/auth/start` | Starts a hosted App sign-in on the public API origin and redirects the browser to its provider. |
 | `GET`, `POST` | `/api/apps/auth/callback/{provider}` | Uses the signed state to select the organization and hands the browser back to the App. Apple returns the authorization code by form POST. |
@@ -386,6 +386,11 @@ The issuer must be allowed to grant every requested scope, including when reques
 set. An API key may delegate only scopes it holds. Owners and system administrators are also
 subject to the organization's App grants. A request exceeding either limit returns 403 before
 the key is created. Existing keys retain their stored grants.
+
+Request `read:proxies` or `write:proxies` explicitly in `proxyPermissions`. Both use the
+standard API key issuance flow. Each key has its own expiry, even when another key issued it.
+Revoking the issuing key leaves the other key valid until its own expiry or revocation.
+Proxy operations check the caller's current membership, permissions and key validity.
 
 Both DELETE routes require `write:members` when authenticated with an API key,
 including owner/admin keys and revocation of the calling key itself. A
@@ -600,7 +605,7 @@ See [rotation ordering and recovery](../../../../apps/api/README.md#registry-cre
 </details>
 
 <details>
-<summary><b>Runners and jobs</b> · 11 routes</summary>
+<summary><b>Runners and jobs</b> · 12 routes</summary>
 
 Platform operators register and manage runners through the administrator API. Runners use the endpoints below to report health and process jobs.
 
@@ -609,6 +614,7 @@ Platform operators register and manage runners through the administrator API. Ru
 | `GET`    | `/runners/me`                      | Returns the authenticated runner's identity and configuration. |
 | `POST`   | `/runners/me/cpu-incidents`         | Internal runner-only CPU incident ingestion; excluded from customer OpenAPI and SDKs. |
 | `POST`   | `/runners/me/memory-incidents`      | Internal runner-only top-five memory snapshot ingestion; excluded from customer OpenAPI and SDKs. |
+| `POST`   | `/runners/proxy-work`               | Private HTTPS exchange for the assigned V2 Runner to obtain authorization and submit installation or cleanup receipts. |
 | `GET`    | `/runners/me/images/registry-credentials` | Internal registry-proxy lookup; excluded from customer OpenAPI and SDKs. |
 | `GET`    | `/runners/by-box/{boxId}`          | Resolves the runner assigned to a box.                         |
 | `GET`    | `/runners/{id}/full`               | Gets a runner with its full related data.                      |
@@ -617,6 +623,9 @@ Platform operators register and manage runners through the administrator API. Ru
 | `GET`    | `/jobs/poll`                       | Long-polls for work assigned to the runner.                    |
 | `GET`    | `/jobs/{jobId}`                    | Gets a job by ID.                                              |
 | `POST`   | `/jobs/{jobId}/status`             | Reports job progress, success, or failure. A completed CREATE_BOX may carry `reportedImage.digest` — the build the runner resolved — which pins that image for the reporting runner so later creations skip the registry manifest check. |
+
+The existing `GET /jobs/poll` can announce proxy work to a capable V2 Runner.
+The ticket contains identifiers only. The Runner uses its Bearer token on the private exchange, outside customer OpenAPI and SDKs.
 
 Workers send a comma-separated `capabilities` query on job lists, polls
 and individual reads. Jobs with extended outbound rules require
@@ -1153,6 +1162,14 @@ and are excluded from the delegated business request.
 | Business input changed | `409 idempotency_request_mismatch` |
 | Outcome cannot be confirmed | `503 idempotency_outcome_unknown` when a platform failure caused it, `422 idempotency_outcome_unknown` otherwise; never automatically bypass with a new key |
 | Proven rejection before effects | Allows another attempt with the same key and input |
+
+`POST /api/v1/boxes/{boxId}/stop` is the reference case. Its `409` refusals (a
+change still in progress, a Box that is not started, or a Box that failed on the
+way to another state) precede the only write and the only event, so the same key
+may be retried once the Box has moved on. A stop of an already stopped Box
+succeeds without another job, event or billing period. A stop still running on
+the Runner is not proven effect-free: it keeps `409 invalid_state` and a key
+whose outcome cannot be confirmed stays fenced.
 
 Every attempt checks current authentication and permissions. Keys are scoped to
 organization, user and operation; targets, business query and JSON values bind

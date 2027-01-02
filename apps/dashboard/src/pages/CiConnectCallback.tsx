@@ -79,7 +79,7 @@ export default function CiConnectCallback() {
     return <Navigate replace to={RoutePath.CI_CONNECTS + '?connect=' + encodeURIComponent(result.id)} />
   }
   return (
-    <main className="mx-auto flex min-h-svh w-full max-w-[560px] flex-col justify-center px-6 py-12 font-sans">
+    <main className="mx-auto flex min-h-dvh w-full max-w-[560px] flex-col justify-center px-6 py-12 font-sans">
       <div className="space-y-5">
         {(result?.status !== 'connected' || storageFailed) && (
           <Link

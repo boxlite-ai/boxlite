@@ -618,6 +618,10 @@ The stored credential stays intact. Retry on a replica that has the current key 
 Keep both keys available until re-encryption and the rollback window are complete.
 Retire only inactive, unreferenced keys.
 
+When writes are paused, keep all unretired keys available for reads and bound Box restarts.
+To resume, check that the only unretired key matches the expected predecessor and supply a fresh key ID.
+If two keys remain after an interrupted rotation, keep writes paused until operators verify which key can be retired.
+
 Platform key rotation leaves installed routes and upstream passwords unchanged.
 Running Boxes need no restart.
 Never reuse retired key material under another ID, since the registry cannot detect reuse after removal.
@@ -639,6 +643,11 @@ If the bound is unknown or rotation may run late, operators must pause credentia
 
 The Box stores the confirmed registration ID and UDP choice.
 An internal Job reserves one operation on the assigned V2 Runner.
+Ordinary Job listings, callbacks and retries cannot read or settle that work.
+
+When a V2 Runner supports resize, the API resolves the organization's CPU and
+memory limits for each create or restart. Both direct and proxy launches use
+the same limits to reserve capacity without changing the Box allocation.
 
 Lock the Box before checking the Job and registration.
 Keep the previous installation receipt until its replacement or verified teardown.
@@ -648,7 +657,15 @@ The API commits the binding and policy before authorizing direct traffic or a ne
 If the response is lost, the assigned Runner retries the same operation against the primary database.
 The API checks the boot, registration, operation, policy and relay before accepting the receipt.
 
-For example, a lost reply during unbind keeps direct traffic blocked until the Runner recovers the grant.
+Before the Runner receives an unbind grant, direct traffic stays blocked.
+If the acknowledgement is lost after release, the Runner checks the open direct route against the committed policy.
+It can repair a late direct update only on the same boot and attempt, under the Box lock.
+
+If the guest has exited, the Runtime restores the committed rules only when the saved release receipt matches the operation and policy.
+The next boot clears that receipt.
+
+During a UDP switch, both registrations remain reserved until the new relay is confirmed open.
+Repeated deliveries of one ticket occupy one polling slot while the operation runs.
 
 For a live update, the API keeps the registration reserved until it can
 account for the grant. The proxy job store and Runtime alone cannot reconcile
@@ -663,6 +680,7 @@ grant but cannot receive fresh credentials.
 | --- | --- | --- |
 | Reserved without a grant | No route change authorized | Recheck the reservation under the Box lock |
 | Granted but undelivered | Inspect the running Box without changing its route | Match the previous attempt, boot and full policy |
+| Granted but undelivered before a bound Box exited | Preserve the installed route and UDP relay record, then save the abort receipt | Verify exit, the exact predecessor and the stored policy. A retry must match the receipt |
 | Granted and installed | Stop the matching Box and restore its previous binding and policy | Verify the stop receipt for the exact attempt and predecessor |
 
 If the stop receipt is lost, the Runtime can confirm the same abort again.
@@ -689,11 +707,36 @@ sequenceDiagram
     A->>D: Release the old reference
 ```
 
+The existing timeout sweep also runs when the Runner stops polling.
+It cancels ungranted reservations and retains granted boots for verified cleanup.
+A failed restart keeps the stopped disk and its registration.
+
+Each fresh proxy allocation records its owner with the disk so cleanup can recover from a missing Runner journal.
+Recovery requires the same Box, Runner, boot and attempt, a configured disk and no running process.
+
+An exit report alone cannot release a binding. The assigned Runner verifies the stopped or failed boot before the API accepts the exit.
+
+If the Runner misses the API's boot acknowledgement, it confirms that boot in the journal before returning the exit receipt.
+This also applies when an aborted update provides the only proof of exit.
+The next start can then claim the same disk with a new boot identity.
+
+If a restart grant never arrives, the Runner can prove that the previous boot is still stopped.
+For an imported disk, the native ID and restore key must both match.
+Stop deliveries share the Job retry delay so a missing receipt does not monopolize the Runner.
+
+If a caller loses access before live confirmation, the assigned Runner receives only cleanup instructions.
+It proves the original route is unchanged or stops the affected boot and restores the previous binding and rules.
+
+The disk keeps the exact abort or direct release receipt across a stop, without credentials.
+The next boot or proxy change invalidates that receipt.
+
 ### Application templates on V2
 
 Both direct and proxy-bound starts use the [Native template eligibility rules](../../guides/native-vmm.md#prerequisites-and-eligibility).
-The template supplies guest state. Each new shim starts its own gvproxy with the current network settings before the guest runs.
-A direct start carries no proxy credentials and supports a later live bind.
+The template supplies guest state. With networking enabled, each new shim starts gvproxy with the current settings before the guest runs.
+
+A direct start with a managed bridge carries no proxy credentials and supports a later live bind.
+With networking disabled, a direct Box starts without a bridge and cannot bind a proxy.
 
 For a bound start, the assigned Runner keeps traffic blocked until the API authorizes release.
 The shim lane below represents the current child. A [permitted cold retry](../../guides/native-vmm.md#hit-restore-fallback) starts a new child.
