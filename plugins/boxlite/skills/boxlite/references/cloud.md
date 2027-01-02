@@ -6,14 +6,15 @@ The selected credential determines the granted permissions. Lifecycle and execut
 ## Create and execute
 
 Discover the tools on this connection and read their live schemas before calling them.
-The hosted inventory has 14 logical names. Use the host's advertised spelling.
+The hosted inventory has 15 logical names. Use the host's advertised spelling.
 
 | Task | Tools |
 | --- | --- |
 | Boxes | `createBox`, `listBoxes`, `getBox`, `startBox`, `stopBox`, `removeBox` |
 | Execution | `startExecution`, `getExecution` |
 | Files | `uploadFiles`, `downloadFiles` |
-| Public ports | `updateInboundNetwork`, `prepareTunnel`, `getTunnelUrl`, `revokeTunnel` |
+| Network settings | `updateInboundNetwork`, `updateOutboundNetwork` |
+| Public ports | `prepareTunnel`, `getTunnelUrl`, `revokeTunnel` |
 
 For example, pass this body to `createBox`:
 
@@ -111,13 +112,57 @@ Verify build success before replacing the app; retain the previous release and e
 Start with explicit argv, record the execution ID, and verify guest health and a real feature.
 Updates reuse the same Box and data; restore the previous known app when safe after a failed replacement, and still report failure.
 
+## Network settings
+
+Use `getBox` to inspect `network.inbound` and `network.outbound`.
+Both tools accept a Box ID or name in `box_id`, the REST request in `body` and an optional UUID `Idempotency-Key`.
+Existing OAuth grants and API keys with effective `write:boxes` can update either direction.
+
+### Inbound
+
+Use `updateInboundNetwork` with `mode` set to `enabled` or `disabled`.
+For example, close inbound access while preserving port declarations, private tokens, domain bindings and outbound settings.
+
+```json
+{"box_id":"my-box","body":{"mode":"disabled"}}
+```
+
+Enabling can restore access to existing ports and bound domains without publishing a new port.
+Use [public ports](#public-ports) to manage one service. The API rejects nonempty inbound allowlists.
+
+### Outbound
+
+Use `updateOutboundNetwork` to replace the outbound policy. The API requires a running Box with an existing interface and compatible runner.
+For example, allow a registry on port 443 and retain a specific denial.
+
+```json
+{"box_id":"my-box","body":{"mode":"enabled","allow_net":["packages.example.org:443"],"deny_net":["192.0.2.1"]}}
+```
+
+| Field | REST behavior |
+| --- | --- |
+| `mode` | Required. `disabled` suspends interface traffic including DNS and inbound without changing the inbound setting. |
+| `allow_net` | Optional. With `enabled`, omission and `[]` both remove allowlist restrictions. With `disabled`, omit it or send `[]`. |
+| `deny_net` | Optional. Include active denials or explicitly clear them with `[]`. Omission with active denials fails. |
+
+Denials take precedence. The API accepts hosts, wildcard subdomains, IPs and CIDRs with optional destination ports.
+Each write replaces the complete policy.
+
+A historical `api.example.com:8443` rule may have allowed HTTP on 80 and TLS on 443. Resubmitting it grants port 8443.
+When editing or restoring a policy, never infer ports or automatically copy ambiguous saved rules.
+
+Establish the user's intended destinations and ports before resubmitting those rules.
+Never drop a rule to force a request through.
+
+Call only the requested direction and report the API response. The API decides eligibility.
+Never start a Box, change the other direction or repeat an uncertain write automatically.
+
 ## Public ports
 
 Both existing OAuth grants and API keys with effective `write:boxes` can enable inbound access, publish and withdraw public ports.
 Access can outlive the grant. Keep database, admin and debug ports private.
 
-Use the selected organization and exact `box_id` from `getBox` throughout.
-Resolve a name only at selection. Stop on ID mismatch, missing tools or a guest port outside integer range 1–65535.
+Use the selected organization and Box ID or name. Guest ports must be integers from 1 through 65535.
 
 ### Inspect
 
@@ -132,7 +177,8 @@ Opening the URL can wake the Box and incur costs. Check reachability and a featu
 
 An unambiguous request to make a specific Box port public establishes publication intent.
 Setup, deployment and URL lookup alone grant no such permission.
-Read `getBox` and require `running` or confirmed auto-resume eligibility.
+
+Read the inbound mode with `getBox`. The API determines whether the Box can publish a port.
 
 Before enabling inbound, warn that this can restore other public ports and bound domains.
 Clarify missing permission for that exposure. Stop on refusal or uncertainty.
@@ -141,7 +187,6 @@ Follow the first applicable row. Check transport, `isError` and the returned fie
 
 | Event | Next tool | Action or report |
 | --- | --- | --- |
-| Unknown or ineligible state | Stop | Explain the missing prerequisite. |
 | Unknown inbound mode | Stop | Verify the Box network settings. |
 | Permission missing | Stop | Clarify the requested exposure. |
 | Inbound enabled | `prepareTunnel` | Skip the inbound write. |

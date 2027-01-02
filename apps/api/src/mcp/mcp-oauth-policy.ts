@@ -24,17 +24,18 @@ export const MCP_OAUTH_SCOPES: readonly string[] = [
   P.DELETE_TEMPLATES,
 ]
 
-/** Public ports use the existing Box permissions. Exposure can outlive the grant. */
-export const PUBLIC_TUNNEL_OPERATIONS: ReadonlySet<string> = new Set([
+/** Network changes use existing Box permissions and can outlive the grant. */
+const BOX_NETWORK_OPERATIONS: ReadonlySet<string> = new Set([
   'updateInboundNetwork',
+  'updateOutboundNetwork',
   'prepareTunnel',
   'getTunnelUrl',
   'revokeTunnel',
 ])
 
-/** OAuth is default-deny. Domain management and outbound rules stay outside this list. */
+/** OAuth is default-deny. Domain management stays outside this list. */
 export const MCP_OAUTH_OPERATIONS: ReadonlySet<string> = new Set([
-  ...PUBLIC_TUNNEL_OPERATIONS,
+  ...BOX_NETWORK_OPERATIONS,
   'getConfig',
   'getCurrentPrincipal',
   'createVolume',

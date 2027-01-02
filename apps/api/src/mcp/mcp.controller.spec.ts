@@ -233,6 +233,7 @@ const BOX_TOOL_HINTS = {
   getExecution: { ...read, openWorldHint: false },
   getTunnelUrl: { ...read, openWorldHint: false },
   updateInboundNetwork: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: true },
+  updateOutboundNetwork: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: true },
   prepareTunnel: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
   revokeTunnel: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: true },
   downloadFiles: { ...read, openWorldHint: true },
@@ -334,24 +335,24 @@ describe('/mcp', () => {
     const schemas = Object.fromEntries(
       list.json.result.tools.map((tool: { name: string; inputSchema: object }) => [tool.name, tool.inputSchema]),
     )
-    for (const [name, field, value] of [
-      ['updateInboundNetwork', 'mode', 'enabled'],
-      ['prepareTunnel', 'isPublic', true],
-    ] as const) {
+    for (const name of ['updateInboundNetwork', 'updateOutboundNetwork', 'prepareTunnel']) {
       const schema = schemas[name]
-      expect(schema.required).toContain('body')
-      expect(schema.properties.body).toMatchObject({
-        required: [field],
-        additionalProperties: false,
-        properties: { [field]: { const: value } },
-      })
+      expect(schema.required).toEqual(expect.arrayContaining(['box_id', 'body']))
+      expect(schema.properties.body.additionalProperties).toBe(false)
     }
+    expect(schemas.prepareTunnel.properties.body).toMatchObject({
+      required: ['isPublic'],
+      properties: { isPublic: { const: true } },
+    })
+    const network = spec('box.openapi.yaml').components.schemas
+    expect(schemas.updateInboundNetwork.properties.body).toEqual(network.InboundNetworkSpec)
+    expect(schemas.updateOutboundNetwork.properties.body).toEqual(network.OutboundNetworkSpec)
     for (const name of ['prepareTunnel', 'getTunnelUrl', 'revokeTunnel']) {
       expect(schemas[name].properties.port).toMatchObject({ type: 'integer', minimum: 1, maximum: 65535 })
       expect(schemas[name].required).toEqual(expect.arrayContaining(['box_id', 'port']))
     }
     expect(schemas.prepareTunnel.properties).not.toHaveProperty('Idempotency-Key')
-    for (const name of ['updateInboundNetwork', 'revokeTunnel']) {
+    for (const name of ['updateInboundNetwork', 'updateOutboundNetwork', 'revokeTunnel']) {
       expect(schemas[name].properties['Idempotency-Key']).toMatchObject({ format: 'uuid' })
     }
   })

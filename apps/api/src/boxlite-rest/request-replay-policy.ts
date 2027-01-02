@@ -86,11 +86,7 @@ export function replayIdentity(req: Request): { operation: string; fingerprint: 
   // Keep the reservation key shared so crossing the two authority boundaries
   // yields a mismatch before the interceptor can return a historical success.
   const input: unknown[] = [method, params, req.query, req.body]
-  if (
-    (operation === 'PUT /api/v1/boxes/*/network/inbound' || operation === 'DELETE /api/v1/boxes/*/network/tunnel') &&
-    delegatedSource(req) === 'mcp'
-  )
-    input.push('mcp')
+  if (operation === 'DELETE /api/v1/boxes/*/network/tunnel' && delegatedSource(req) === 'mcp') input.push('mcp')
   const fingerprint = `v2:${createHash('sha256').update(stable(input)).digest('hex')}`
   return { operation, fingerprint }
 }

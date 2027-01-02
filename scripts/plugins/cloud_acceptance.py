@@ -94,7 +94,7 @@ def exercise(client, report):
                                   if not (tool.get('title') or tool.get('annotations', {}).get('title'))]
     required = ['createBox', 'listBoxes', 'getBox', 'startBox', 'stopBox', 'removeBox',
                 'startExecution', 'getExecution', 'uploadFiles', 'downloadFiles',
-                'updateInboundNetwork', 'prepareTunnel', 'getTunnelUrl', 'revokeTunnel']
+                'updateInboundNetwork', 'prepareTunnel', 'getTunnelUrl', 'revokeTunnel', 'updateOutboundNetwork']
     if sorted(report['tools']) != sorted(required):
         raise RuntimeError('Unexpected MCP tools')
     name = 'plugin-check-' + uuid.uuid4().hex[:12]

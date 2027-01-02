@@ -33,12 +33,15 @@ import { MCP_DELEGATION_HEADER, McpDelegation } from '../auth/mcp-delegation'
 import { Box } from '../box/entities/box.entity'
 import { BoxLastActivity } from '../box/entities/box-last-activity.entity'
 import { BoxMigration } from '../box/entities/box-migration.entity'
+import { Job } from '../box/entities/job.entity'
 import { Tunnel } from '../box/entities/tunnel.entity'
 import { BoxState } from '../box/enums/box-state.enum'
 import { BoxDesiredState } from '../box/enums/box-desired-state.enum'
 import { BoxRepository } from '../box/repositories/box.repository'
 import { BoxService } from '../box/services/box.service'
+import { BoxLookupCacheInvalidationService } from '../box/services/box-lookup-cache-invalidation.service'
 import { TunnelService } from '../box/services/tunnel.service'
+import { EXTENDED_OUTBOUND } from '../box/utils/extended-outbound'
 import { CustomNamingStrategy } from '../common/utils/naming-strategy.util'
 import { OrganizationService } from '../organization/services/organization.service'
 import { OrganizationUserService } from '../organization/services/organization-user.service'
@@ -54,7 +57,7 @@ jest.mock('http-proxy-middleware', () =>
 
 const withStores = process.env.DB_HOST && process.env.REDIS_HOST ? describe : describe.skip
 
-withStores('Public tunnel management over HTTP, Postgres and Redis', () => {
+withStores('Box network management over HTTP, Postgres and Redis', () => {
   const schema = 'tunnels_' + randomUUID().replaceAll('-', '')
   const organizationId = randomUUID()
   const caller = {
@@ -68,6 +71,7 @@ withStores('Public tunnel management over HTTP, Postgres and Redis', () => {
   let db: DataSource
   let ownsSchema = false
   let redis: Redis
+  let lookups: BoxLookupCacheInvalidationService
   let app: INestApplication
   let boxes: BoxService
   let tunnels: TunnelService
@@ -78,6 +82,10 @@ withStores('Public tunnel management over HTTP, Postgres and Redis', () => {
   const issuer = 'https://issuer.example.test/'
   const audience = 'https://api.example.test/mcp'
   let jwks: Server
+  let runner: Server
+  let capabilities: string[]
+  let runnerReply: number | 'disconnect'
+  const runnerRequests: { method?: string; path?: string; body: unknown }[] = []
   let signingKey: KeyLike
   let existingGrant: string
   function grant(scope = 'write:boxes', age = 0) {
@@ -97,12 +105,26 @@ withStores('Public tunnel management over HTTP, Postgres and Redis', () => {
       res.end(JSON.stringify({ keys: [jwk] }))
     })
     await new Promise<void>((resolve) => jwks.listen(0, '127.0.0.1', resolve))
+    runner = createServer(async (req, res) => {
+      let body = ''
+      for await (const chunk of req) body += chunk
+      runnerRequests.push({ method: req.method, path: req.url, body: JSON.parse(body) })
+      if (runnerReply === 'disconnect') return res.destroy()
+      res.writeHead(runnerReply).end()
+    })
+    await new Promise<void>((resolve) => runner.listen(0, '127.0.0.1', resolve))
     const jwt = new JwtStrategy(
       { issuer, audience: 'dashboard', jwksUri: `http://127.0.0.1:${(jwks.address() as AddressInfo).port}/jwks` },
       { findOne: async () => ({ id: caller.userId, email: caller.email, role: 'admin' }) } as never,
       { get: jest.fn(), getOrThrow: jest.fn() } as never,
       { recordFirstUse: async () => undefined } as never,
     )
+    const redisOptions = {
+      host: process.env.REDIS_HOST,
+      port: Number(process.env.REDIS_PORT || 6379),
+      username: process.env.REDIS_USERNAME || undefined,
+      password: process.env.REDIS_PASSWORD || undefined,
+    }
     db = await new DataSource({
       type: 'postgres',
       host: process.env.DB_HOST,
@@ -111,29 +133,28 @@ withStores('Public tunnel management over HTTP, Postgres and Redis', () => {
       password: process.env.DB_PASSWORD,
       database: process.env.DB_DATABASE,
       schema,
-      entities: [Box, BoxLastActivity, BoxMigration, Tunnel],
+      entities: [Box, BoxLastActivity, BoxMigration, Tunnel, Job],
       namingStrategy: new CustomNamingStrategy(),
       entitySkipConstructor: true,
-      cache: true,
+      cache: { type: 'ioredis', options: { ...redisOptions, keyPrefix: 'typeorm:' } },
       extra: { options: `-c search_path=${schema},public` },
     }).initialize()
     await db.query(`CREATE SCHEMA "${schema}"`)
     ownsSchema = true
     await db.synchronize()
-    redis = new Redis({
-      host: process.env.REDIS_HOST,
-      port: Number(process.env.REDIS_PORT || 6379),
-      username: process.env.REDIS_USERNAME || undefined,
-      password: process.env.REDIS_PASSWORD || undefined,
-    })
+    redis = new Redis(redisOptions)
     await redis.ping()
+    lookups = new BoxLookupCacheInvalidationService(db, redis)
     boxes = Object.assign(Object.create(BoxService.prototype), {
-      boxRepository: new BoxRepository(
-        db,
-        { emit: jest.fn() } as never,
-        { invalidateAndWait: async () => undefined } as never,
-      ),
+      boxRepository: new BoxRepository(db, { emit: jest.fn() } as never, lookups),
       updateLastActivityAt: jest.fn().mockResolvedValue(undefined),
+      runnerService: {
+        findOne: async () => ({
+          apiVersion: '2',
+          capabilities,
+          apiUrl: `http://127.0.0.1:${(runner.address() as AddressInfo).port}`,
+        }),
+      },
       toBoxDtoWithExitCode: async (box: Box) => BoxDto.fromBox(box),
       configService: { getOrThrow: (key: string) => (key === 'proxy.domain' ? 'fallback.test' : 'https') },
       regionService: {
@@ -205,6 +226,7 @@ withStores('Public tunnel management over HTTP, Postgres and Redis', () => {
 
   afterAll(async () => {
     jwks?.close()
+    runner?.close()
     await app?.close()
     if (redis) {
       const keys = await redis.keys(`replay:${organizationId}:*`)
@@ -231,6 +253,9 @@ withStores('Public tunnel management over HTTP, Postgres and Redis', () => {
   beforeEach(async () => {
     member = true
     writer = true
+    runnerRequests.length = 0
+    runnerReply = 204
+    capabilities = [EXTENDED_OUTBOUND]
     jest.clearAllMocks()
     target = await createBox()
   })
@@ -245,11 +270,19 @@ withStores('Public tunnel management over HTTP, Postgres and Redis', () => {
       mcp = true,
       key = '',
       port = 3000,
+      direction = 'inbound',
       id = target.id,
       body = method === 'PUT' ? { mode: 'enabled' } : method === 'POST' ? { isPublic: true } : undefined,
-    }: { mcp?: boolean; key?: string; port?: number; id?: string; body?: unknown } = {},
+    }: {
+      mcp?: boolean
+      key?: string
+      port?: number
+      direction?: 'inbound' | 'outbound'
+      id?: string
+      body?: unknown
+    } = {},
   ) {
-    const path = method === 'PUT' ? 'inbound' : `tunnel?port=${port}`
+    const path = method === 'PUT' ? direction : `tunnel?port=${port}`
     return fetch(`${base}/api/v1/boxes/${id}/network/${path}`, {
       method,
       headers: {
@@ -261,7 +294,10 @@ withStores('Public tunnel management over HTTP, Postgres and Redis', () => {
       body: JSON.stringify(body),
     })
   }
-  const change = (data: Partial<Box>) => db.getRepository(Box).update(target.id, data)
+  async function change(data: Partial<Box>) {
+    await db.getRepository(Box).update(target.id, data)
+    await lookups.invalidateAndWait(target)
+  }
   const current = () => db.getRepository(Box).findOneByOrFail({ id: target.id })
   const row = () => db.getRepository(Tunnel).findOneByOrFail({ boxId: target.id, port: 3000 })
 
@@ -289,14 +325,17 @@ withStores('Public tunnel management over HTTP, Postgres and Redis', () => {
       error: message.error,
     }
   }
+  const unrestricted = { mode: 'enabled', allow_net: [] }
   const writes = [
     ['updateInboundNetwork', { body: { mode: 'enabled' } }],
     ['prepareTunnel', { port: 3000, body: { isPublic: true } }],
     ['revokeTunnel', { port: 3000 }],
+    ['updateOutboundNetwork', { body: unrestricted }],
+    ['updateInboundNetwork', { body: { mode: 'disabled' } }],
   ] as const
 
   it.each(['existing grant', 'new grant', 'key-writer', 'admin-writer', 'admin-reader'])(
-    'runs the four tools with %s',
+    'runs all five network tools with %s',
     async (kind) => {
       // A system administrator keeps the same REST exemption as on getBox.
       if (kind === 'admin-reader') member = false
@@ -322,6 +361,16 @@ withStores('Public tunnel management over HTTP, Postgres and Redis', () => {
       await call(...writes[1])
       expect(await revoke()).toMatchObject(ack)
       expect((await row()).revokedAt).toBeNull()
+      expect(await call('updateOutboundNetwork', { body: unrestricted })).toMatchObject({
+        structuredContent: unrestricted,
+      })
+      expect(runnerRequests).toEqual([
+        { method: 'PUT', path: `/v1/boxes/${target.id}/network/outbound`, body: unrestricted },
+      ])
+      expect(await call('updateInboundNetwork', { body: { mode: 'disabled' } })).toMatchObject({
+        structuredContent: { mode: 'disabled' },
+      })
+      expect((await current()).inboundEnabled).toBe(false)
     },
   )
   it('checks the OAuth scope before dispatch and permits members to look up URLs', async () => {
@@ -340,7 +389,7 @@ withStores('Public tunnel management over HTTP, Postgres and Redis', () => {
     const credential = kind === 'oauth' ? existingGrant : kind
     writer = false
     await tunnels.prepare(target.id, 3000)
-    const lookup = jest.spyOn(boxes, 'findNetworkBoxById')
+    const lookup = jest.spyOn(boxes, 'findOneByIdOrName')
     for (const [name, args] of writes) {
       expect((await rpc(name, args, credential)).result).toMatchObject({
         isError: true,
@@ -359,7 +408,15 @@ withStores('Public tunnel management over HTTP, Postgres and Redis', () => {
     const dispatch = jest.spyOn(app.get(McpDispatcher), 'call')
     for (const [name, args] of [
       ['updateInboundNetwork', {}],
-      ['updateInboundNetwork', { body: { mode: 'disabled' } }],
+      ['updateInboundNetwork', { body: { mode: 'enabled', port: 3000 } }],
+      ['updateInboundNetwork', { body: { mode: 'on' } }],
+      ['updateOutboundNetwork', {}],
+      ['updateOutboundNetwork', { body: { ...unrestricted, allow_net: null } }],
+      ['updateOutboundNetwork', { body: { ...unrestricted, deny_net: null } }],
+      ['updateOutboundNetwork', { body: { ...unrestricted, deny_net: [1] } }],
+      ['updateOutboundNetwork', { body: { ...unrestricted, proxy: 'corp' } }],
+      ['updateOutboundNetwork', { body: { ...unrestricted, udp: true } }],
+      ['updateOutboundNetwork', { body: unrestricted, 'Idempotency-Key': 'bad' }],
       ['prepareTunnel', { port: 3000 }],
       ['prepareTunnel', { port: 3000, body: {} }],
       ['prepareTunnel', { port: 3000, body: { isPublic: false } }],
@@ -372,6 +429,116 @@ withStores('Public tunnel management over HTTP, Postgres and Redis', () => {
     }
     expect(dispatch).not.toHaveBeenCalled()
   })
+
+  it('disables a stopped Box, preserving its declarations and outbound policy', async () => {
+    await tunnels.prepare(target.id, 3000)
+    await tunnels.prepare(target.id, 8080, false)
+    const declarations = () => db.getRepository(Tunnel).findBy({ boxId: target.id })
+    const before = await declarations()
+    const saved = { state: BoxState.STOPPED, outboundAllowNet: ['registry.example.org'] }
+    await change(saved)
+    expect((await send('GET')).status).toBe(200)
+    const result = await rpc('updateInboundNetwork', { body: { mode: 'disabled' }, 'Idempotency-Key': randomUUID() })
+    expect(result.result.structuredContent).toEqual({ mode: 'disabled' })
+    expect(await current()).toMatchObject({ ...saved, inboundEnabled: false })
+    expect((await send('GET')).status).toBe(404)
+    expect(await declarations()).toEqual(before)
+    expect(boxes.updateLastActivityAt).not.toHaveBeenCalled()
+    expect(runnerRequests).toHaveLength(0)
+  })
+
+  it.each([
+    { mode: 'enabled' },
+    { mode: 'disabled' },
+    { mode: 'disabled', allow_net: [] },
+    { mode: 'enabled', allow_net: ['api.example.org:8443'], deny_net: [] },
+  ])('applies the same outbound body through REST and MCP (%j)', async (body) => {
+    const initial = { outboundEnabled: true, outboundAllowNet: ['old.example.org'], outboundDenyNet: null }
+    await change(initial)
+    const direct = await send('PUT', { direction: 'outbound', mcp: false, id: target.name, body })
+    expect(direct.status).toBe(200)
+    const { outboundEnabled, outboundAllowNet, outboundDenyNet } = await current()
+    await change(initial)
+    const { result } = await rpc('updateOutboundNetwork', { box_id: target.name, body })
+    expect(result.structuredContent).toEqual(await direct.json())
+    expect(runnerRequests).toHaveLength(2)
+    expect(runnerRequests[1]).toEqual(runnerRequests[0])
+    expect(await current()).toMatchObject({ outboundEnabled, outboundAllowNet, outboundDenyNet })
+  })
+
+  it.each([
+    ['inbound', 'updateInboundNetwork', { mode: 'enabled', allow_net: ['example.org'] }],
+    ['outbound', 'updateOutboundNetwork', { mode: 'disabled', allow_net: ['example.org'] }],
+  ] as const)('reports the REST validation error for %s', async (direction, tool, body) => {
+    const direct = await send('PUT', { direction, mcp: false, body })
+    expect(direct.status).toBe(400)
+    const { result } = await rpc(tool, { body })
+    expect(result.isError).toBe(true)
+    expect(result.structuredContent).toEqual(await direct.json())
+    expect(runnerRequests).toHaveLength(0)
+  })
+
+  it('replaces the whole policy and never clears a new denial by omission', async () => {
+    const allow_net = ['packages.example.org:1', '*.example.org:65535', '10.0.0.0/8']
+    const deny_net = ['blocked.example.org:443']
+    const policy = { mode: 'enabled', allow_net, deny_net }
+    const replace = async (body: object) => (await rpc('updateOutboundNetwork', { body })).result
+    expect((await replace(policy)).structuredContent).toEqual(policy)
+    expect(runnerRequests[0].body).toEqual({ outbound: policy })
+    expect((await rpc('getBox', {})).result.structuredContent.network.outbound).toEqual(policy)
+    const suspend = { mode: 'disabled', allow_net: [], deny_net }
+    expect((await replace(suspend)).structuredContent).toEqual(suspend)
+    expect(runnerRequests[1].body).toEqual({ outbound: suspend })
+    expect(await current()).toMatchObject({
+      outboundEnabled: false,
+      outboundAllowNet: null,
+      outboundDenyNet: deny_net,
+      inboundEnabled: true,
+    })
+    expect(await replace(unrestricted)).toMatchObject({ isError: true, structuredContent: { statusCode: 409 } })
+    expect(runnerRequests).toHaveLength(2)
+    expect((await current()).outboundDenyNet).toEqual(deny_net)
+    const clear = { ...unrestricted, deny_net: [] }
+    expect((await replace(clear)).structuredContent).toEqual(clear)
+    expect(runnerRequests[2].body).toEqual({ outbound: clear })
+    expect(await current()).toMatchObject({ outboundEnabled: true, outboundAllowNet: null, outboundDenyNet: null })
+  })
+
+  it('rejects invalid destinations, incompatible runners and stopped Boxes before application', async () => {
+    const replace = async (body: object) => (await rpc('updateOutboundNetwork', { body })).result
+    for (const rule of ['pkg.example:0', 'pkg.example:65536', 'bad..host', '10.0.0.0/33']) {
+      expect(await replace({ mode: 'enabled', allow_net: [rule] })).toMatchObject({
+        isError: true,
+        structuredContent: { statusCode: 400 },
+      })
+    }
+    expect(await replace({ mode: 'enabled', allow_net: ['2001:db8::1'] })).toMatchObject({
+      isError: true,
+      structuredContent: { statusCode: 409 },
+    })
+    capabilities = []
+    expect(await replace({ ...unrestricted, deny_net: [] })).toMatchObject({
+      isError: true,
+      structuredContent: { statusCode: 409 },
+    })
+    await change({ state: BoxState.STOPPED })
+    expect(await replace(unrestricted)).toMatchObject({ isError: true, structuredContent: { statusCode: 409 } })
+    expect(runnerRequests).toHaveLength(0)
+  })
+
+  it.each([409, 'disconnect'] as const)(
+    'stops after a runner failure (%s), preserving a completed inbound change',
+    async (reply) => {
+      runnerReply = reply
+      await change({ outboundAllowNet: ['old.example.org'] })
+      const inbound = await rpc('updateInboundNetwork', { body: { mode: 'disabled' } })
+      expect(inbound.result.structuredContent.mode).toBe('disabled')
+      const outbound = await rpc('updateOutboundNetwork', { body: unrestricted })
+      expect(outbound.result.isError).toBe(true)
+      expect(runnerRequests).toHaveLength(1)
+      expect(await current()).toMatchObject({ inboundEnabled: false, outboundAllowNet: ['old.example.org'] })
+    },
+  )
 
   // A deterministic local host follows the packaged skill's decision table.
   // Inject missing observations at the host boundary, after real tool calls.
@@ -394,8 +561,7 @@ withStores('Public tunnel management over HTTP, Postgres and Redis', () => {
     ['enabled', ['prepareTunnel'], /proxy.eu.test/],
     ['disabled', ['updateInboundNetwork', 'prepareTunnel'], /proxy.eu.test/],
     ['unknown mode', [], /network settings/],
-    ['unknown state', [], /prerequisite/],
-    ['stopped', [], /prerequisite/],
+    ['stopped', ['updateInboundNetwork', 'prepareTunnel'], /enabled but publication failed/],
     ['permission missing', [], /exposure/],
     ['denied', ['updateInboundNetwork'], /denial/],
     ['lost enable', ['updateInboundNetwork'], /may be enabled/],
@@ -413,7 +579,6 @@ withStores('Public tunnel management over HTTP, Postgres and Redis', () => {
     } = await rpc('getBox', {})
     expect(box.box_id).toBe(target.id)
     const mode = scenario === 'unknown mode' ? undefined : box.network.inbound.mode
-    const status = scenario === 'unknown state' ? undefined : box.status
     const dispatch = jest.spyOn(app.get(McpDispatcher), 'call')
     async function run() {
       if (scenario === 'lost withdrawal') {
@@ -421,13 +586,11 @@ withStores('Public tunnel management over HTTP, Postgres and Redis', () => {
         return next('Withdrawal uncertain')
       }
       let step = next(
-        status !== 'running'
-          ? 'Unknown or ineligible state'
-          : !['enabled', 'disabled'].includes(mode)
-            ? 'Unknown inbound mode'
-            : scenario === 'permission missing'
-              ? 'Permission missing'
-              : 'Inbound ' + mode,
+        !['enabled', 'disabled'].includes(mode)
+          ? 'Unknown inbound mode'
+          : scenario === 'permission missing'
+            ? 'Permission missing'
+            : 'Inbound ' + mode,
       )
       if (step.action === 'updateInboundNetwork') {
         const { result } = await rpc(step.action, { body: { mode: 'enabled' }, 'Idempotency-Key': randomUUID() })
@@ -486,23 +649,36 @@ withStores('Public tunnel management over HTTP, Postgres and Redis', () => {
     expect(await db.getRepository(Tunnel).countBy({ boxId: target.id })).toBe(0)
   })
 
-  it('requires explicit publication and never delegates disable or private mode', async () => {
-    for (const body of [{}, { mode: 'disabled' }]) expect((await send('PUT', { body })).status).toBe(400)
+  it('requires a valid inbound body and explicit public publication', async () => {
+    for (const body of [{}, { mode: 'disabled', port: 3000 }]) expect((await send('PUT', { body })).status).toBe(400)
     for (const body of [{}, { isPublic: false }]) expect((await send('POST', { body })).status).toBe(400)
     expect((await current()).inboundEnabled).toBe(true)
     expect(await db.getRepository(Tunnel).countBy({ boxId: target.id })).toBe(0)
+    expect((await send('PUT', { mcp: false, body: { mode: 'disabled', allow_net: [] } })).status).toBe(200)
   })
 
-  it.each([
-    [BoxState.ARCHIVED, true],
-    [BoxState.STOPPED, false],
-  ] as const)('refuses to restore other exposures on %s with autoResume=%s', async (state, autoResume) => {
-    await tunnels.prepare(target.id, 8080)
-    await change({ state, autoResume, inboundEnabled: false })
-    expect((await send('PUT')).status).toBe(409)
-    expect((await current()).inboundEnabled).toBe(false)
-    expect((await send('GET', { port: 8080 })).status).toBe(404)
-  })
+  it.each([BoxState.ARCHIVED, BoxState.STOPPED])(
+    'lets REST decide inbound and publication eligibility on %s',
+    async (state) => {
+      await change({
+        state,
+        desiredState: state === BoxState.ARCHIVED ? BoxDesiredState.DESTROYED : BoxDesiredState.STOPPED,
+        autoResume: false,
+        inboundEnabled: false,
+      })
+      for (const mode of ['enabled', 'disabled']) {
+        const body = { mode, allow_net: [] }
+        const direct = await send('PUT', { body, mcp: false })
+        expect(direct.status).toBe(200)
+        await change({ inboundEnabled: mode !== 'enabled' })
+        const { result } = await rpc('updateInboundNetwork', { box_id: target.name, body })
+        expect(result.structuredContent).toEqual(await direct.json())
+        expect(await current()).toMatchObject({ state, inboundEnabled: mode === 'enabled' })
+        if (mode === 'enabled') expect((await send('POST')).status).toBe(409)
+      }
+    },
+  )
+
   it('enables an eligible stopped Box, exposing the other port even on a private conflict', async () => {
     await tunnels.prepare(target.id, 8080)
     const privatePort = await send('POST', { mcp: false, id: target.name, body: { isPublic: false } })
@@ -533,43 +709,30 @@ withStores('Public tunnel management over HTTP, Postgres and Redis', () => {
     expect(await row()).toMatchObject({ accessMode: 'public', tokenHash: null, tokenMask: null })
   })
 
-  it.each(['deleted', 'foreign'])('does not follow cached or reused %s IDs', async (cause) => {
-    await boxes.findOneByIdOrName(target.id, organizationId)
-    if (cause === 'deleted') await db.getRepository(Box).delete(target.id)
-    else await change({ organizationId: randomUUID() })
-    const other = await createBox(target.id)
-    await tunnels.prepare(other.id, 3000)
-    for (const method of ['GET', 'POST', 'DELETE', 'PUT'] as const) expect((await send(method)).status).toBe(404)
-    expect(await tunnels.hasPublicDeclaration(other.id, organizationId, 3000)).toBe(true)
-    expect(boxes.updateLastActivityAt).not.toHaveBeenCalled()
+  it('accepts a Box name for public port operations like REST', async () => {
+    const args = { box_id: target.name, port: 3000 }
+    const published = await rpc('prepareTunnel', { ...args, body: { isPublic: true } })
+    expect(published.result.structuredContent.uri).toContain('proxy.eu.test')
+    expect((await rpc('getTunnelUrl', args)).result.structuredContent.uri).toBe(published.result.structuredContent.uri)
+    expect((await rpc('revokeTunnel', args)).result.isError).toBeFalsy()
+    expect((await row()).revokedAt).not.toBeNull()
   })
 
-  it.each([true, false])(
-    'separates both fingerprints and replays only the original result (MCP first=%s)',
-    async (mcp) => {
-      const putKey = randomUUID()
-      const deleteKey = randomUUID()
-      await change({ inboundEnabled: false })
-      expect((await send('PUT', { mcp, key: putKey })).status).toBe(200)
-      expect((await current()).inboundEnabled).toBe(true)
-      await change({ inboundEnabled: false })
-      expect((await send('PUT', { mcp: !mcp, key: putKey })).status).toBe(409)
-      expect(await (await send('PUT', { mcp, key: putKey })).json()).toEqual({ mode: 'enabled' })
-      expect((await current()).inboundEnabled).toBe(false)
-      await change({ inboundEnabled: true })
-      await tunnels.prepare(target.id, 3000)
-      expect((await send('DELETE', { mcp, key: deleteKey })).status).toBe(204)
-      expect((await row()).revokedAt).not.toBeNull()
-      expect((await send('POST')).status).toBe(200)
-      const republished = await row()
-      expect((await send('DELETE', { mcp: !mcp, key: deleteKey })).status).toBe(409)
-      expect((await send('DELETE', { mcp, key: deleteKey })).status).toBe(204)
-      expect(await row()).toEqual(republished)
-      expect((await send('GET')).status).toBe(200)
-    },
-  )
+  it.each([true, false])('isolates public-only withdrawal from direct REST (MCP first=%s)', async (mcp) => {
+    const deleteKey = randomUUID()
+    await tunnels.prepare(target.id, 3000)
+    expect((await send('DELETE', { mcp, key: deleteKey })).status).toBe(204)
+    expect((await row()).revokedAt).not.toBeNull()
+    expect((await send('POST')).status).toBe(200)
+    const republished = await row()
+    expect((await send('DELETE', { mcp: !mcp, key: deleteKey })).status).toBe(409)
+    expect((await send('DELETE', { mcp, key: deleteKey })).status).toBe(204)
+    expect(await row()).toEqual(republished)
+    expect((await send('GET')).status).toBe(200)
+  })
   it.each([
     ['PUT', 'inbound', {}, { mode: 'enabled' }, '["PUT",{"boxId":"box"},{},{"mode":"enabled"}]'],
+    ['PUT', 'outbound', {}, unrestricted, '["PUT",{"boxId":"box"},{},{"allow_net":[],"mode":"enabled"}]'],
     ['DELETE', 'tunnel', { port: '3000' }, undefined, '["DELETE",{"boxId":"box"},{"port":"3000"},undefined]'],
   ] as const)(
     'preserves the direct %s key and fingerprint despite spoofed headers',

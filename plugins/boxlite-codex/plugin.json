@@ -2,7 +2,7 @@
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "boxlite",
   "version": "0.3.0",
-  "description": "Run local or cloud Boxes and transfer files. Existing OAuth and API key writers can publish cloud ports.",
+  "description": "Run local or cloud Boxes and transfer files. Cloud writers can manage network policies and public ports.",
   "author": {
     "name": "BoxLite",
     "url": "https://boxlite.ai"
@@ -16,7 +16,7 @@
       "interface": {
         "displayName": "BoxLite",
         "shortDescription": "Run cloud or local sandboxes",
-        "longDescription": "Run commands and transfer files in BoxLite sandboxes. Connect with Cloud OAuth in the directory or configure a Cloud API key privately in a native host. Existing cloud writers with write:boxes can enable inbound access, publish a guest port and withdraw it. Public access can outlive the grant. Members can look up public URLs without publishing. Local mode uses shell execution and virtualization on your computer and has no cloud tunnels.",
+        "longDescription": "Run commands and transfer files in BoxLite sandboxes. Connect with Cloud OAuth in the directory or configure a Cloud API key privately in a native host. Existing cloud writers with write:boxes can change inbound access, replace outbound rules, publish a guest port and withdraw it. Public access can outlive the grant. Members can look up public URLs without publishing. Local mode uses shell execution and virtualization on your computer and has no cloud tunnels.",
         "developerName": "BoxLite",
         "category": "Developer Tools",
         "capabilities": [

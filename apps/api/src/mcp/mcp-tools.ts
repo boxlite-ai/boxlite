@@ -23,7 +23,6 @@ import {
   type McpRestResponse,
 } from './mcp-dispatcher'
 import { routeShape } from './mcp-routes'
-import { PUBLIC_TUNNEL_OPERATIONS } from './mcp-oauth-policy'
 
 type ToolResult = {
   content: { type: 'text'; text: string }[]
@@ -100,9 +99,15 @@ const DIRECT_TOOLS: Record<string, { title: string; description: string; annotat
     annotations: { ...READ, openWorldHint: true },
   },
   updateInboundNetwork: {
-    title: 'Enable Box inbound access',
+    title: 'Set Box inbound access',
     description:
-      'Enable inbound only with permission on a running or auto-resumable Box. This can restore other public ports and bound domains. Skip if already enabled. Do not retry uncertain writes.',
+      'Enable or disable inbound access for the entire Box. Enabling can restore previously declared ports and bound domains. Disabling keeps their declarations. Use revokeTunnel to withdraw a single public port.',
+    annotations: { ...WRITE, destructiveHint: true, idempotentHint: true },
+  },
+  updateOutboundNetwork: {
+    title: 'Replace Box outbound policy',
+    description:
+      'Replace the outbound policy of a running Box. When enabled, omitted or empty allow_net removes allowlist restrictions. Include active denials or explicitly clear them with deny_net: []. Disabling suspends DNS and inbound traffic too.',
     annotations: { ...WRITE, destructiveHint: true, idempotentHint: true },
   },
   prepareTunnel: {
@@ -280,25 +285,20 @@ export class McpTools {
 
 function toolParameters({ operationId, inputSchema: schema }: McpOperation): Record<string, unknown> {
   if (operationId === 'startExecution') return withWait(schema)
-  if (!PUBLIC_TUNNEL_OPERATIONS.has(operationId)) return schema
-  const properties: Record<string, unknown> = {
-    ...(schema.properties as Record<string, unknown>),
-    box_id: { type: 'string', minLength: 1, description: 'Exact Box ID returned by getBox' },
+  if (operationId !== 'prepareTunnel') return schema
+  return {
+    ...schema,
+    required: [...new Set([...(schema.required as string[]), 'body'])],
+    properties: {
+      ...(schema.properties as Record<string, unknown>),
+      body: {
+        type: 'object',
+        properties: { isPublic: { type: 'boolean', const: true } },
+        required: ['isPublic'],
+        additionalProperties: false,
+      },
+    },
   }
-  const required = new Set(schema.required as string[])
-  if (operationId === 'updateInboundNetwork' || operationId === 'prepareTunnel') {
-    const enable = operationId === 'updateInboundNetwork'
-    required.add('body')
-    properties.body = {
-      type: 'object',
-      properties: enable
-        ? { mode: { type: 'string', const: 'enabled' } }
-        : { isPublic: { type: 'boolean', const: true } },
-      required: [enable ? 'mode' : 'isPublic'],
-      additionalProperties: false,
-    }
-  }
-  return { ...schema, properties, required: [...required] }
 }
 
 function withWait(schema: Record<string, unknown>): Record<string, unknown> {

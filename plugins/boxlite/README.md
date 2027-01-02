@@ -11,10 +11,15 @@ Create and run isolated Linux sandboxes from Codex or Claude Code. Choose a mode
 For installation and connection checks, follow the [setup guide](skills/boxlite-setup/SKILL.md).
 Once setup succeeds, use the [Box operations guide](skills/boxlite/SKILL.md) to run commands and transfer files in the selected mode.
 
-## Cloud ports
+## Cloud networking
 
-Existing OAuth grants and API keys with effective `write:boxes` can enable inbound access, publish a guest port and withdraw it.
+Existing OAuth grants and API keys with effective `write:boxes` can change [network settings](skills/boxlite/references/cloud.md#network-settings), publish a guest port and withdraw it.
 Enabling inbound can restore other ports and bound domains. Public access can outlive your grant.
+
+Disabling inbound preserves your ports.
+
+An outbound update replaces the policy on a running Box.
+With outbound enabled, an omitted or empty allowlist permits destinations outside the deny list. Disabling outbound suspends the interface, including DNS and inbound traffic.
 
 Ask for a [public URL lookup](skills/boxlite/references/cloud.md#public-ports) to inspect a port without publishing it.
 Local mode has no cloud tunnels.

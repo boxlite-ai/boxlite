@@ -16,7 +16,8 @@ Local ------------------------> local launcher --> embedded runtime
 Both cloud modes follow [cloud operations](references/cloud.md) through the selected host MCP connection.
 Local follows [local operations](references/local.md) through the independent runtime launcher.
 
-For cloud publication, lookup or withdrawal, follow [public ports](references/cloud.md#public-ports).
+For cloud inbound and outbound policy, follow [network settings](references/cloud.md#network-settings).
+For publication, lookup or withdrawal, follow [public ports](references/cloud.md#public-ports).
 Deployment alone does not authorize public access.
 
 For cloud files, use the current Claude session’s BoxLite upload/download tools or the packaged Codex helper. Pass the selected MCP connection, Box ID and both paths.

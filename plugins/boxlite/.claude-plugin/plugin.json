@@ -1,7 +1,7 @@
 {
   "name": "boxlite",
   "version": "0.3.0",
-  "description": "Run local or cloud Boxes and transfer files. Existing OAuth and API key writers can publish cloud ports.",
+  "description": "Run local or cloud Boxes and transfer files. Cloud writers can manage network policies and public ports.",
   "author": {
     "name": "BoxLite",
     "url": "https://boxlite.ai"

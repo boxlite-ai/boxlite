@@ -137,10 +137,10 @@ Publishing packages preserves the existing OpenAI submission and Claude director
 ## Real acceptance
 
 Start the acceptance process with `BOXLITE_API_KEY` already supplied by a private environment; never pass the value on argv.
-The cloud smoke test checks for exactly the [14 named tools](../../plugins/boxlite/skills/boxlite/references/cloud.md#create-and-execute) before creating a small Python Box.
+The cloud smoke test checks for exactly the [15 named tools](../../plugins/boxlite/skills/boxlite/references/cloud.md#create-and-execute) before creating a small Python Box.
 It uploads and downloads a synthetic file, verifies updated contents inside the same Box and removes that Box.
 
-It also checks nonzero exits, absent IDs and cleanup. It never enables inbound or publishes a tunnel.
+It also checks nonzero exits, absent IDs and cleanup. It never changes network settings or publishes a tunnel.
 
 ```sh
 make plugin:boxlite:smoke:cloud
@@ -207,8 +207,8 @@ References: [OpenAI submission](https://developers.openai.com/plugins/deploy/sub
 
 ## Plugin rollout
 
-1. Deploy the API first and verify all 14 names through `tools/list` before submitting the plugin.
-2. Explain that existing OAuth and API key writers with effective `write:boxes` can enable inbound and publish public ports that outlive the grant.
+1. Deploy the API first and verify all 15 names through `tools/list` before submitting the plugin.
+2. Explain that existing OAuth and API key writers with effective `write:boxes` can change network policies and publish public ports that outlive the grant.
 3. Check that both `logo` and `composerIcon` in the ZIP use the approved Scout tile from `plugins/boxlite/assets/boxlite-icon.png`.
 4. After publication, verify both installed icons, the installed version and a byte-for-byte file round trip on the selected thread.
 

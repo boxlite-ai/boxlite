@@ -56,11 +56,7 @@ import { AuthContext } from '../common/decorators/auth-context.decorator'
 import { OrganizationAuthContext } from '../common/interfaces/auth-context.interface'
 import { BoxService, ProxyAdmission } from '../box/services/box.service'
 import { RunnerService } from '../box/services/runner.service'
-import {
-  AUTO_RESUMABLE_STATES,
-  BoxAutoResumeService,
-  requireTunnelReadiness,
-} from '../box/services/box-auto-resume.service'
+import { AUTO_RESUMABLE_STATES, BoxAutoResumeService } from '../box/services/box-auto-resume.service'
 import { BoxState } from '../box/enums/box-state.enum'
 import { BoxDesiredState } from '../box/enums/box-desired-state.enum'
 import { isBoxCommerciallyAdmitted } from '../box/utils/box-admission.util'
@@ -1029,13 +1025,9 @@ export class BoxliteProxyController {
     @AuthContext() authContext: OrganizationAuthContext,
     @Param('boxId') boxId: string,
     @Query('port', ReplayParseIntPipe) port: number,
-    @Req() request: Request,
   ) {
     const { organizationId } = authContext
-    const box =
-      delegatedSource(request) === 'mcp'
-        ? await this.boxService.findNetworkBoxById(boxId, organizationId)
-        : await this.boxService.findOneByIdOrName(boxId, organizationId, false, undefined, false)
+    const box = await this.boxService.findOneByIdOrName(boxId, organizationId)
     if (!(await this.tunnelService.hasPublicDeclaration(box.id, organizationId, port))) {
       throw new NotFoundException('Tunnel not found')
     }
@@ -1062,9 +1054,7 @@ export class BoxliteProxyController {
   ) {
     const mcp = request && delegatedSource(request) === 'mcp'
     if (mcp && options.isPublic !== true) throw new BadRequestException('MCP requires explicit public access')
-    const box = mcp
-      ? await this.boxService.findNetworkBoxById(boxId, authContext.organizationId)
-      : await this.boxService.findOneByIdOrName(boxId, authContext.organizationId)
+    const box = await this.boxService.findOneByIdOrName(boxId, authContext.organizationId)
     if (request) request[AUDIT_TARGET_ID] = box.id
     return recordOutcomes(
       { name: 'tunnel.create', correlationId: box.id, organizationId: box.organizationId, ctx },
@@ -1099,7 +1089,10 @@ export class BoxliteProxyController {
     // Refuse at once a box the CONNECT could never wake. A box it can wake
     // gets its URI as it is: the proxy wakes it on the CONNECT, and waits for
     // the service to listen, so waking it here would only hold the caller.
-    requireTunnelReadiness(box)
+    if (box.state !== BoxState.STARTED && (!box.autoResume || !AUTO_RESUMABLE_STATES.includes(box.state))) {
+      throw new ConflictException(`Box ${boxId} is not running (state: ${box.state})`)
+    }
+
     const uri = await this.boxService.networkTunnelUrlFor(box, port)
     const access = await this.tunnelService.prepare(box.id, port, options.isPublic ?? true)
     return { uri, ...access }
@@ -1123,9 +1116,7 @@ export class BoxliteProxyController {
     @Req() request?: Request,
   ): Promise<void> {
     const mcp = request && delegatedSource(request) === 'mcp'
-    const box = mcp
-      ? await this.boxService.findNetworkBoxById(boxId, authContext.organizationId)
-      : await this.boxService.findOneByIdOrName(boxId, authContext.organizationId)
+    const box = await this.boxService.findOneByIdOrName(boxId, authContext.organizationId)
     if (request) request[AUDIT_TARGET_ID] = box.id
     await this.tunnelService.revoke(box.id, port, mcp ? 'public' : 'all')
   }

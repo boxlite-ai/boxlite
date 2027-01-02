@@ -1435,12 +1435,6 @@ export class BoxService {
     return copyEntity(box)
   }
 
-  /** Network actions must never fall back to a reused name or a cached owner. */
-  async findNetworkBoxById(id: string, organizationId: string): Promise<Box> {
-    if (!id || !organizationId) throw new NotFoundException('Box not found')
-    return this.findOneByIdOrName(id, organizationId, false, undefined, false, 'id')
-  }
-
   private async loadOneByIdOrName(
     boxIdOrName: string,
     organizationId: string | undefined,
@@ -1927,10 +1921,6 @@ export class BoxService {
 
   async updateInboundEnabled(boxIdOrName: string, inboundEnabled: boolean, organizationId?: string): Promise<Box> {
     const box = await this.findOneByIdOrName(boxIdOrName, organizationId)
-    return this.setInboundEnabled(box, inboundEnabled)
-  }
-
-  async setInboundEnabled(box: Box, inboundEnabled: boolean): Promise<Box> {
     this.assertCommerciallyAdmitted(box)
 
     const updateData: Partial<Box> = {

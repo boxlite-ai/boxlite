@@ -96,7 +96,7 @@ describe('McpTools.register', () => {
     }
   })
 
-  it('exposes only the fourteen direct tools', async () => {
+  it('exposes only the fifteen direct tools', async () => {
     const { tools } = await registered()
     expect(tools.map((tool) => tool.name).sort()).toEqual([
       'createBox',
@@ -112,6 +112,7 @@ describe('McpTools.register', () => {
       'startExecution',
       'stopBox',
       'updateInboundNetwork',
+      'updateOutboundNetwork',
       'uploadFiles',
     ])
   })
@@ -181,7 +182,6 @@ const API_KEY_ONLY = [
   'getBoxMountByTarget',
   'removeBoxMountByTarget',
   'attachBox',
-  'updateOutboundNetwork',
   'listDomains',
   'claimDomain',
   'bindDomain',

@@ -70,8 +70,9 @@ Confirm the intended organization and a successful `listBoxes` response before w
 
 Stop on missing credentials or denial. Keep secrets out of chat, logs, and project files.
 
-Existing OAuth and API key writers with effective `write:boxes` can expose cloud ports.
-Never enable inbound or publish as a setup check. Follow [public ports](../boxlite/references/cloud.md#public-ports) for an explicit request.
+Existing OAuth and API key writers with effective `write:boxes` can change network policies and expose cloud ports.
+Never change network settings or publish a port as a setup check.
+For explicit requests follow [network settings](../boxlite/references/cloud.md#network-settings) or [public ports](../boxlite/references/cloud.md#public-ports).
 
 ## Local
 
