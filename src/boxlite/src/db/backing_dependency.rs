@@ -26,10 +26,32 @@ impl BackingDependencyStore {
 
     /// Record a pending edge before creating or publishing the child disk.
     pub(crate) fn begin(&self, child: &Path, backing: &Path) -> BoxliteResult<BackingIntent> {
+        self.begin_inner(child, backing, true)
+    }
+
+    /// Record a new Box's rootfs edge even when legacy backfill is unavailable.
+    /// Read-side graph operations remain fail-closed until the damaged legacy
+    /// disk is repaired and the complete index is rebuilt.
+    pub(crate) fn begin_for_new_disk(
+        &self,
+        child: &Path,
+        backing: &Path,
+    ) -> BoxliteResult<BackingIntent> {
+        self.begin_inner(child, backing, false)
+    }
+
+    fn begin_inner(
+        &self,
+        child: &Path,
+        backing: &Path,
+        require_initialized: bool,
+    ) -> BoxliteResult<BackingIntent> {
         let child = stored_path(child)?;
         let backing = stored_path(backing)?;
         let conn = self.db.conn();
-        ensure_initialized(&conn)?;
+        if require_initialized {
+            ensure_initialized(&conn)?;
+        }
         let id = with_full_sync(&conn, || {
             db_err!(conn.query_row(
                 "INSERT INTO backing_dependency (child_path, backing_path, state)
@@ -81,7 +103,6 @@ impl BackingDependencyStore {
     /// Publish an edge and replace the prior backing edge for this child.
     pub(crate) fn commit(&self, intent: BackingIntent) -> BoxliteResult<()> {
         let conn = self.db.conn();
-        ensure_initialized(&conn)?;
         with_full_sync(&conn, || {
             let tx = db_err!(conn.unchecked_transaction())?;
             let child: String = db_err!(tx.query_row(
@@ -365,7 +386,6 @@ impl BackingDependencyStore {
         };
 
         let conn = self.db.conn();
-        ensure_initialized(&conn)?;
         // Recovery has already moved the file into its final location. Keep
         // the matching index update durable before later cleanup trusts this
         // edge and considers the old backing path unreferenced.
@@ -1032,6 +1052,49 @@ mod tests {
                 .is_err()
         );
         assert!(dependencies.has_dependents(&backing).is_err());
+    }
+
+    #[test]
+    fn disk_edge_writes_remain_available_while_legacy_index_is_unavailable() {
+        let dir = TempDir::new().unwrap();
+        let boxes = dir.path().join("boxes");
+        let bases = dir.path().join("bases");
+        let disks = boxes.join("box-1/disks");
+        std::fs::create_dir_all(&disks).unwrap();
+        std::fs::create_dir_all(&bases).unwrap();
+        let broken = disks.join("broken.qcow2");
+        std::fs::write(&broken, b"QFI\xfb").unwrap();
+
+        let dependencies = store(&dir);
+        assert!(
+            dependencies
+                .initialize_from_filesystem(&boxes, &bases)
+                .is_err()
+        );
+
+        let child = boxes.join("box-2/disks/disk.qcow2");
+        let backing = bases.join("healthy.qcow2");
+        std::fs::write(&backing, b"healthy").unwrap();
+        let intent = dependencies.begin_for_new_disk(&child, &backing).unwrap();
+        dependencies.commit(intent).unwrap();
+
+        let conn = dependencies.db.conn();
+        let state: bool = conn
+            .query_row(
+                "SELECT initialized FROM backing_dependency_state WHERE id = 1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(!state);
+        let rows: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM backing_dependency WHERE child_path = ?1 AND state = 'committed'",
+                [dependencies.normalized_path(&child).unwrap().to_string_lossy().as_ref()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(rows, 1);
     }
 
     #[test]

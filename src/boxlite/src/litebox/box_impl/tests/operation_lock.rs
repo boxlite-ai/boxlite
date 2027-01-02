@@ -1287,7 +1287,7 @@ async fn snapshot_box_removal_clone_then_source_reclaims_backing_chain() {
     assert!(chain.contains(&snapshot.disk_info.as_path().canonicalize().unwrap()));
 
     runtime.remove_box(clone.id(), false).unwrap();
-    runtime.remove_box(source.id(), false).unwrap();
+    runtime.remove_box(source.id(), true).unwrap();
     assert!(!base.exists(), "unreferenced clone base was not reclaimed");
     assert!(!snapshot.disk_info.as_path().exists());
     assert!(
@@ -1452,7 +1452,7 @@ async fn snapshot_box_removal_retries_retained_source_after_clone_removed_in_sam
 }
 
 #[tokio::test]
-async fn snapshot_box_removal_retries_after_other_disk_admission_is_released() {
+async fn snapshot_box_removal_retries_after_dependent_disk_admission_is_released() {
     let home = TempDir::new_in("/tmp").unwrap();
     let runtime = RuntimeImpl::new_for_test(BoxliteOptions {
         home_dir: home.path().to_owned(),
@@ -1467,21 +1467,36 @@ async fn snapshot_box_removal_retries_after_other_disk_admission_is_released() {
         .await
         .unwrap();
     let source_home = disk_test_backend(&source).config.box_home.clone();
-    let other = persistent_disk_test_box(&runtime).await;
-    let other_lock_id = runtime
+    let clone = source.clone_box(Default::default(), None).await.unwrap();
+    let clone_lock_id = runtime
         .box_manager
-        .box_by_id(other.id())
+        .box_by_id(clone.id())
         .unwrap()
         .unwrap()
         .1
         .lock_id
         .unwrap();
-    let other_disk_lock = runtime.disk_lock_manager.retrieve(other_lock_id).unwrap();
-    let busy_guard = LockGuard::new(other_disk_lock.as_ref());
+    let clone_disk_lock = runtime.disk_lock_manager.retrieve(clone_lock_id).unwrap();
+    let busy_guard = LockGuard::new(clone_disk_lock.as_ref());
 
-    runtime.remove_box(source.id(), false).unwrap();
+    runtime.remove_box(source.id(), true).unwrap();
     assert!(source_home.exists());
     drop(busy_guard);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            match runtime.remove_box(clone.id(), false) {
+                Ok(()) => break,
+                Err(BoxliteError::InvalidState(error))
+                    if error.contains("disk operation in progress") =>
+                {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                Err(error) => panic!("failed to remove dependent clone: {error}"),
+            }
+        }
+    })
+    .await
+    .expect("dependent clone removal did not acquire its disk admission");
 
     tokio::time::timeout(Duration::from_secs(3), async {
         while source_home.exists() {
@@ -1489,7 +1504,9 @@ async fn snapshot_box_removal_retries_after_other_disk_admission_is_released() {
         }
     })
     .await
-    .expect("pending storage cleanup did not retry after the other disk admission was released");
+    .expect(
+        "pending storage cleanup did not retry after the dependent disk admission was released",
+    );
     assert!(!snapshot.disk_info.as_path().exists());
 }
 

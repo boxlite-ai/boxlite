@@ -467,7 +467,7 @@ fn stage_cow_disk_impl(
             let cow_disk_path = layout.disk_path();
             let temp_path = temp_cow_disk_path(&cow_disk_path)?;
             let backing_intent = dependencies
-                .map(|dependencies| dependencies.begin(&cow_disk_path, base_disk_path))
+                .map(|dependencies| dependencies.begin_for_new_disk(&cow_disk_path, base_disk_path))
                 .transpose()?;
             let temp_disk = match Qcow2Helper::create_cow_child_disk_unsynced(
                 base_disk_path,
