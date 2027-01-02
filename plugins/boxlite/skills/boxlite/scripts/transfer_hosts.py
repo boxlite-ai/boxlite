@@ -53,6 +53,31 @@ def tool_result(name, value):
     return value
 
 
+def installed_connector_id():
+    # Marketplace adds this descriptor at installation. The working directory
+    # belongs to the project whose files we are about to send.
+    descriptor = Path(__file__).resolve().parents[3] / '.app.json'
+    try:
+        owner = json.loads(descriptor.read_text(encoding='utf-8'))['apps']['boxlite']['id']
+    except (OSError, ValueError, KeyError, TypeError, RecursionError):
+        owner = None
+    if not isinstance(owner, str) or not owner.strip():
+        raise TransferError('Cannot verify the installed BoxLite Marketplace connector')
+    return owner
+
+
+def catalog_tools(entry):
+    if not isinstance(entry, dict) or not isinstance(entry.get('name'), str) or not entry['name']:
+        raise TransferError('Invalid Codex server entry')
+    tools = entry.get('tools')
+    if entry.get('toolsError') is not None or not isinstance(tools, dict):
+        raise TransferError('Codex tool discovery failed')
+    for key, tool in tools.items():
+        if not key or not isinstance(tool, dict) or tool.get('name') != key:
+            raise TransferError('Invalid Codex tool name')
+    return tools
+
+
 class HostProcess:
     """Own one child process group and deadline-limited JSON-lines I/O."""
     def __init__(self, command, cwd):
@@ -137,7 +162,7 @@ class CodexHost:
     def __enter__(self):
         try:
             self.channel = HostProcess(['codex', 'app-server', '--stdio'], self.cwd)
-            self.request('initialize', {'clientInfo': {'name': 'boxlite-file-transfer', 'version': '0.2.0'},
+            self.request('initialize', {'clientInfo': {'name': 'boxlite-file-transfer', 'version': '0.3.0'},
                                         'capabilities': {'experimentalApi': True}})
             self.channel.send({'method': 'initialized'})
             result = self.request('thread/start', {'cwd': self.cwd, 'ephemeral': True,
@@ -152,9 +177,9 @@ class CodexHost:
         if self.channel:
             self.channel.close()
 
-    def request(self, method, params):
+    def request(self, method, params, *, deadline=None):
         self.sequence += 1
-        self.channel.deadline = time.monotonic() + TIMEOUT
+        self.channel.deadline = time.monotonic() + TIMEOUT if deadline is None else deadline
         self.channel.send({'id': self.sequence, 'method': method, 'params': params})
         while True:
             value = self.channel.receive()
@@ -168,7 +193,49 @@ class CodexHost:
                 raise TransferError(f'Codex request {method} failed; check the selected connection and host version')
             return value['result']
 
+    def catalog_entries(self):
+        params = {'threadId': self.thread, 'serverName': self.server}
+        deadline = time.monotonic() + TIMEOUT
+        seen = set()
+        while True:
+            page = self.request('mcpServerStatus/list', params, deadline=deadline)
+            if not isinstance(page, dict) or not isinstance(page.get('data'), list) or 'nextCursor' not in page:
+                raise TransferError('Invalid Codex catalog page')
+            yield from page['data']
+            cursor = page['nextCursor']
+            if cursor is None:
+                break
+            if not isinstance(cursor, str) or not cursor or cursor in seen:
+                raise TransferError('Invalid Codex catalog cursor')
+            seen.add(cursor)
+            params['cursor'] = cursor
+        if time.monotonic() >= deadline:
+            raise TransferError('Codex tool discovery timed out')
+
     def call(self, name, arguments):
-        result = self.request('mcpServer/tool/call', {'threadId': self.thread, 'server': self.server,
-                                                      'tool': name, 'arguments': arguments})
+        owner = installed_connector_id() if self.server == 'codex_apps' else None
+        wire_name = f'boxlite.{name}' if owner else name
+        registration = None
+        # A later page can invalidate an earlier match. Never dispatch inside the loop.
+        for entry in self.catalog_entries():
+            tools = catalog_tools(entry)
+            if entry['name'] != self.server:
+                continue
+            if registration is not None or wire_name not in tools:
+                raise TransferError(f'Cannot uniquely identify {name} on the selected Codex server')
+            if owner:
+                meta = tools[wire_name].get('_meta')
+                if (not isinstance(meta, dict) or meta.get('connector_id') != owner
+                        or meta.get('connectorId', owner) != owner):
+                    raise TransferError('Cannot verify the BoxLite tool owner')
+            registration = entry
+        if registration is None:
+            raise TransferError(f'Cannot find {name} on the selected Codex server')
+        params = {'threadId': self.thread, 'server': self.server, 'tool': wire_name, 'arguments': arguments}
+        environment = registration.get('environmentId')
+        if environment is not None:
+            if not isinstance(environment, str) or not environment:
+                raise TransferError('Invalid Codex registration')
+            params['environmentId'] = environment
+        result = self.request('mcpServer/tool/call', params)
         return tool_result(name, result)

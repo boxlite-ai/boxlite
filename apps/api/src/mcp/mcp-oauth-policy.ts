@@ -24,14 +24,18 @@ export const MCP_OAUTH_SCOPES: readonly string[] = [
   P.DELETE_TEMPLATES,
 ]
 
-/**
- * The catalog operations an OAuth caller may run; every other operation answers
- * 403 and needs an API key. Default deny: an operation added to the API stays
- * API-key only until it is listed here. Left out on purpose: SSH keys, tunnels,
- * inbound and outbound network rules, domains, export and import, registries,
- * members and invitations, since each grants access that outlives the token.
- */
+/** Network changes use existing Box permissions and can outlive the grant. */
+const BOX_NETWORK_OPERATIONS: ReadonlySet<string> = new Set([
+  'updateInboundNetwork',
+  'updateOutboundNetwork',
+  'prepareTunnel',
+  'getTunnelUrl',
+  'revokeTunnel',
+])
+
+/** OAuth is default-deny. Domain management stays outside this list. */
 export const MCP_OAUTH_OPERATIONS: ReadonlySet<string> = new Set([
+  ...BOX_NETWORK_OPERATIONS,
   'getConfig',
   'getCurrentPrincipal',
   'createVolume',

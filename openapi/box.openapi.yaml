@@ -1699,6 +1699,47 @@ paths:
     parameters:
       - $ref: "#/components/parameters/prefix"
       - $ref: "#/components/parameters/boxId"
+    get:
+      operationId: getTunnelUrl
+      summary: Look up a public tunnel URL
+      description: |
+        Returns only the generated regional URI of an active public declaration.
+        Private, absent, revoked or inbound-disabled tunnels return 404.
+        Lookup never publishes, wakes the box or extends activity. The URI
+        does not confirm that the guest service is listening.
+      tags: [Network]
+      parameters:
+        - name: port
+          in: query
+          required: true
+          description: TCP port inside the box
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 65535
+      responses:
+        "200":
+          description: Public tunnel URL
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [uri]
+                properties:
+                  uri:
+                    type: string
+                    format: uri
+        "400":
+          $ref: "#/components/responses/BadRequestError"
+        "403":
+          description: The caller cannot access the organization
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          $ref: "#/components/responses/NotFoundError"
     post:
       operationId: prepareTunnel
       summary: Prepare a box service tunnel
@@ -1768,9 +1809,10 @@ paths:
       summary: Revoke a box service tunnel
       description: |
         Withdraws access to one public or private box port that `prepareTunnel`
-        opened. New requests and `CONNECT`s to its URI get `404` within
-        3 seconds; connections already open run until they close. Other
-        ports of the box are unaffected.
+        opened. Revocation evicts the proxy cache. A concurrent lookup can
+        refill stale access for three seconds from that fill. Open connections
+        continue. Other ports of the box are unaffected. A replayed 204
+        describes the original withdrawal even if the port has since reopened.
 
         Safe to repeat, and succeeds for a port that was never opened.
         Calling `prepareTunnel` again reopens the port at the same URI. A

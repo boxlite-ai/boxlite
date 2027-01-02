@@ -1,8 +1,8 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "boxlite",
-  "version": "0.2.0",
-  "description": "Run BoxLite with Cloud OAuth, Cloud API key, or an independent local runtime.",
+  "version": "0.3.0",
+  "description": "Run local or cloud Boxes and transfer files. Cloud writers can manage network policies and public ports.",
   "author": {
     "name": "BoxLite",
     "url": "https://boxlite.ai"
@@ -16,7 +16,7 @@
       "interface": {
         "displayName": "BoxLite",
         "shortDescription": "Run cloud or local sandboxes",
-        "longDescription": "Choose Cloud OAuth or Cloud API key through the same BoxLite MCP service, or use an independent local runtime. OAuth is the public-directory connection. API-key setup requires a native host supporting private MCP configuration; Local requires shell execution and virtualization. OAuth cannot create public tunnels. Preserve Box identity and data across updates, inspect failures, and clean up explicit resources.",
+        "longDescription": "Run commands and transfer files in BoxLite sandboxes. Connect with Cloud OAuth in the directory or configure a Cloud API key privately in a native host. Existing cloud writers with write:boxes can change inbound access, replace outbound rules, publish a guest port and withdraw it. Public access can outlive the grant. Members can look up public URLs without publishing. Local mode uses shell execution and virtualization on your computer and has no cloud tunnels.",
         "developerName": "BoxLite",
         "category": "Developer Tools",
         "capabilities": [

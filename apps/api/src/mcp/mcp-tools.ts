@@ -98,6 +98,36 @@ const DIRECT_TOOLS: Record<string, { title: string; description: string; annotat
     description: 'Download a path from a box as a base64-encoded tar archive.',
     annotations: { ...READ, openWorldHint: true },
   },
+  updateInboundNetwork: {
+    title: 'Set Box inbound access',
+    description:
+      'Enable or disable inbound access for the entire Box. Enabling can restore previously declared ports and bound domains. Disabling keeps their declarations. Use revokeTunnel to withdraw a single public port.',
+    annotations: { ...WRITE, destructiveHint: true, idempotentHint: true },
+  },
+  updateOutboundNetwork: {
+    title: 'Replace Box outbound policy',
+    description:
+      'Replace the outbound policy of a running Box. When enabled, omitted or empty allow_net removes allowlist restrictions. Include active denials or explicitly clear them with deny_net: []. Disabling suspends DNS and inbound traffic too.',
+    annotations: { ...WRITE, destructiveHint: true, idempotentHint: true },
+  },
+  prepareTunnel: {
+    title: 'Publish a Box port',
+    description:
+      'Make a guest port public at its regional URL. Confirm public intent and enabled inbound first. Access can outlive the grant. An error may follow publication. Do not retry automatically.',
+    annotations: { ...WRITE, destructiveHint: true, idempotentHint: false },
+  },
+  getTunnelUrl: {
+    title: 'Look up a public Box URL',
+    description:
+      'Read the regional URL without publishing or waking the Box. A 404 can mean inbound is disabled. A URL does not confirm service health.',
+    annotations: { ...READ, openWorldHint: false },
+  },
+  revokeTunnel: {
+    title: 'Withdraw a public Box port',
+    description:
+      'Withdraw only public access for one guest port. Existing connections stay open. Use a fresh key per intent. A replay reports history. Do not retry an uncertain withdrawal automatically.',
+    annotations: { ...WRITE, destructiveHint: true, idempotentHint: true },
+  },
 }
 
 /** Only DIRECT_TOOLS are callable. The catalog also supplies schemas and internal attach operations. */
@@ -142,7 +172,7 @@ export class McpTools {
         title,
         description,
         annotations,
-        parameters: operationId === 'startExecution' ? withWait(op.inputSchema) : op.inputSchema,
+        parameters: toolParameters(op),
         handler: (args, _ctx, request: Request) => this.invoke(op, args, request),
       })
     }
@@ -250,6 +280,24 @@ export class McpTools {
       }
     }
     return ids
+  }
+}
+
+function toolParameters({ operationId, inputSchema: schema }: McpOperation): Record<string, unknown> {
+  if (operationId === 'startExecution') return withWait(schema)
+  if (operationId !== 'prepareTunnel') return schema
+  return {
+    ...schema,
+    required: [...new Set([...(schema.required as string[]), 'body'])],
+    properties: {
+      ...(schema.properties as Record<string, unknown>),
+      body: {
+        type: 'object',
+        properties: { isPublic: { type: 'boolean', const: true } },
+        required: ['isPublic'],
+        additionalProperties: false,
+      },
+    },
   }
 }
 

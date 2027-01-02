@@ -25,6 +25,7 @@ import {
   Next,
   UseGuards,
   Logger,
+  BadRequestException,
   ConflictException,
   type RawBodyRequest,
   InternalServerErrorException,
@@ -47,6 +48,7 @@ import { Request, Response, NextFunction } from 'express'
 import { STATUS_CODES, type IncomingMessage } from 'node:http'
 import { context, propagation, type Context as TelemetryContext } from '@opentelemetry/api'
 import { CombinedAuthGuard } from '../auth/combined-auth.guard'
+import { delegatedSource } from '../auth/mcp-delegation'
 import { OrganizationResourceActionGuard } from '../organization/guards/organization-resource-action.guard'
 import { RequiredOrganizationResourcePermissions } from '../organization/decorators/required-organization-resource-permissions.decorator'
 import { OrganizationResourcePermission } from '../organization/enums/organization-resource-permission.enum'
@@ -1017,6 +1019,21 @@ export class BoxliteProxyController {
     )
   }
 
+  @Get(':boxId/network/tunnel')
+  @Header('Cache-Control', 'no-store')
+  async getTunnelUrl(
+    @AuthContext() authContext: OrganizationAuthContext,
+    @Param('boxId') boxId: string,
+    @Query('port', ReplayParseIntPipe) port: number,
+  ) {
+    const { organizationId } = authContext
+    const box = await this.boxService.findOneByIdOrName(boxId, organizationId)
+    if (!(await this.tunnelService.hasPublicDeclaration(box.id, organizationId, port))) {
+      throw new NotFoundException('Tunnel not found')
+    }
+    return { uri: await this.boxService.networkTunnelUrlFor(box, port) }
+  }
+
   @Post(':boxId/network/tunnel')
   @Header('Cache-Control', 'no-store')
   @RequiredOrganizationResourcePermissions([OrganizationResourcePermission.WRITE_BOXES])
@@ -1035,7 +1052,8 @@ export class BoxliteProxyController {
     @Body(new ReplayValidationPipe({ whitelist: true, forbidNonWhitelisted: true })) options: PrepareTunnelDto = {},
     @Req() request?: Request,
   ) {
-    // findOneByIdOrName already 404s for a missing/destroyed box.
+    const mcp = request && delegatedSource(request) === 'mcp'
+    if (mcp && options.isPublic !== true) throw new BadRequestException('MCP requires explicit public access')
     const box = await this.boxService.findOneByIdOrName(boxId, authContext.organizationId)
     if (request) request[AUDIT_TARGET_ID] = box.id
     return recordOutcomes(
@@ -1075,7 +1093,7 @@ export class BoxliteProxyController {
       throw new ConflictException(`Box ${boxId} is not running (state: ${box.state})`)
     }
 
-    const uri = await this.boxService.getNetworkTunnelUrl(boxId, organizationId, port)
+    const uri = await this.boxService.networkTunnelUrlFor(box, port)
     const access = await this.tunnelService.prepare(box.id, port, options.isPublic ?? true)
     return { uri, ...access }
   }
@@ -1097,9 +1115,10 @@ export class BoxliteProxyController {
     @Query('port', ReplayParseIntPipe) port: number,
     @Req() request?: Request,
   ): Promise<void> {
+    const mcp = request && delegatedSource(request) === 'mcp'
     const box = await this.boxService.findOneByIdOrName(boxId, authContext.organizationId)
     if (request) request[AUDIT_TARGET_ID] = box.id
-    await this.tunnelService.revoke(box.id, port)
+    await this.tunnelService.revoke(box.id, port, mcp ? 'public' : 'all')
   }
 
   private async proxyToRunner(

@@ -51,7 +51,7 @@ function makeHarness() {
       inboundEnabled: true,
     }),
     updateLastActivityAt: jest.fn().mockResolvedValue(undefined),
-    getNetworkTunnelUrl: jest.fn().mockResolvedValue('https://3000-box.proxy.test'),
+    networkTunnelUrlFor: jest.fn().mockResolvedValue('https://3000-box.proxy.test'),
   }
   const runnerService = {
     findOne: jest.fn().mockResolvedValue({ apiUrl: 'http://runner.local', apiKey: 'runner-key' }),
@@ -243,7 +243,7 @@ describe('BoxliteProxyController', () => {
     await controller.revokeNetworkTunnel(activeAuth as never, 'public-box', 3000)
 
     expect(boxService.findOneByIdOrName).toHaveBeenCalledWith('public-box', 'org-1')
-    expect(tunnelService.revoke).toHaveBeenCalledWith('box-uuid', 3000)
+    expect(tunnelService.revoke).toHaveBeenCalledWith('box-uuid', 3000, 'all')
   })
 
   it('does not revoke anything for a box outside the organization', async () => {
@@ -423,9 +423,9 @@ describe('BoxliteProxyController', () => {
 
     const result = await controller.proxyNetworkTunnel(activeAuth as never, 'public-box', 3000, Context.user())
 
-    expect(boxService.getNetworkTunnelUrl).toHaveBeenCalledWith('public-box', 'org-1', 3000)
+    expect(boxService.networkTunnelUrlFor).toHaveBeenCalledWith(expect.objectContaining({ id: 'box-uuid' }), 3000)
     expect(tunnelService.prepare).toHaveBeenCalledWith('box-uuid', 3000, true)
-    expect(boxService.getNetworkTunnelUrl.mock.invocationCallOrder[0]).toBeLessThan(
+    expect(boxService.networkTunnelUrlFor.mock.invocationCallOrder[0]).toBeLessThan(
       tunnelService.prepare.mock.invocationCallOrder[0],
     )
     expect(result).toEqual({ uri: 'https://3000-box.proxy.test', isPublic: true, token: null })
@@ -438,12 +438,12 @@ describe('BoxliteProxyController', () => {
     await expect(
       controller.proxyNetworkTunnel(activeAuth as never, 'public-box', 3000, Context.user()),
     ).rejects.toThrow('database unavailable')
-    expect(boxService.getNetworkTunnelUrl).toHaveBeenCalledWith('public-box', 'org-1', 3000)
+    expect(boxService.networkTunnelUrlFor).toHaveBeenCalledWith(expect.objectContaining({ id: 'box-uuid' }), 3000)
   })
 
   it('does not declare a public port when tunnel URL resolution fails', async () => {
     const { controller, boxService, tunnelService } = makeHarness()
-    boxService.getNetworkTunnelUrl.mockRejectedValue(new Error('region unavailable'))
+    boxService.networkTunnelUrlFor.mockRejectedValue(new Error('region unavailable'))
 
     await expect(
       controller.proxyNetworkTunnel(activeAuth as never, 'public-box', 3000, Context.user()),
@@ -466,7 +466,7 @@ describe('BoxliteProxyController', () => {
     ).rejects.toMatchObject({
       status: 409,
     })
-    expect(boxService.getNetworkTunnelUrl).not.toHaveBeenCalled()
+    expect(boxService.networkTunnelUrlFor).not.toHaveBeenCalled()
   })
 
   it('rejects a tunnel request for a stopped, non-autoResume box with 409', async () => {
@@ -488,7 +488,7 @@ describe('BoxliteProxyController', () => {
       message: expect.stringContaining('is not running'),
     })
     expect(autoResume.ensureReady).not.toHaveBeenCalled()
-    expect(boxService.getNetworkTunnelUrl).not.toHaveBeenCalled()
+    expect(boxService.networkTunnelUrlFor).not.toHaveBeenCalled()
   })
 
   it('hands a stopped autoResume box its tunnel URI without waking it', async () => {
@@ -554,7 +554,7 @@ describe('BoxliteProxyController', () => {
         controller.proxyNetworkTunnel(activeAuth as never, 'public-box', 3000, Context.user()),
       ).rejects.toMatchObject({ status: 409 })
       expect(autoResume.ensureReady).not.toHaveBeenCalled()
-      expect(boxService.getNetworkTunnelUrl).not.toHaveBeenCalled()
+      expect(boxService.networkTunnelUrlFor).not.toHaveBeenCalled()
     },
   )
 
@@ -573,7 +573,7 @@ describe('BoxliteProxyController', () => {
       await controller.proxyNetworkTunnel(activeAuth as never, 'public-box', 3000, Context.user())
 
       expect(autoResume.ensureReady).not.toHaveBeenCalled()
-      expect(boxService.getNetworkTunnelUrl).toHaveBeenCalled()
+      expect(boxService.networkTunnelUrlFor).toHaveBeenCalled()
     },
   )
 
@@ -595,7 +595,7 @@ describe('BoxliteProxyController', () => {
         status: 409,
         message: expect.stringContaining('is not running'),
       })
-      expect(boxService.getNetworkTunnelUrl).not.toHaveBeenCalled()
+      expect(boxService.networkTunnelUrlFor).not.toHaveBeenCalled()
     },
   )
 

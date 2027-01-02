@@ -1305,6 +1305,7 @@ A stopped handle returns `409` and exhausted host resources return `429`.
 | `PUT`    | `/v1[/{prefix}]/boxes/{boxId}/files?path={path}`          | Uploads a tar stream into a box path.                   |
 | `GET`    | `/v1[/{prefix}]/boxes/{boxId}/files?path={path}`          | Downloads a box path as a tar stream.                   |
 | `GET`    | `/v1[/{prefix}]/boxes/{boxId}/metrics`                    | Returns metrics for one box without marking it active.  |
+| `GET`    | `/v1[/{prefix}]/boxes/{boxId}/network/tunnel?port={port}` | Reads only the regional `uri` from an active public declaration. Bypasses proxy cache, never wakes the Box and returns 404 for disabled, absent, revoked or private access. |
 | `POST`   | `/v1[/{prefix}]/boxes/{boxId}/network/tunnel?port={port}` | Prepares a tunnel with optional `isPublic` (default true); returns `uri`, `isPublic`, `token`. Private tokens are complete once, then masked. |
 | `DELETE` | `/v1[/{prefix}]/boxes/{boxId}/network/tunnel?port={port}` | Revokes either access mode; `204`, idempotent. |
 | `GET`    | `/v1[/{prefix}]/domains`                                  | Lists all full hostnames, URLs, typed targets and the platform-only allowance; no short `name` field. |
@@ -1800,11 +1801,14 @@ scope. Clients with narrower grants may need to request additional scopes.
 Check each client's step-up flow on the dev tenant. API-key callers skip both
 OAuth checks and use the key's own REST permissions.
 
-**Tools.** `tools/list` returns 10 tools, each with a display title and complete behavior hints:
+**Tools.** `tools/list` returns 15 tools, each with a display title and complete behavior hints.
 
 | Tools | What they do |
 | --- | --- |
 | `createBox`, `listBoxes`, `getBox`, `startBox`, `stopBox`, `removeBox` | The box operations of the same `operationId` |
+| `updateInboundNetwork`, `updateOutboundNetwork` | Set Box-wide inbound mode or replace the outbound policy on a running Box |
+| `prepareTunnel` | Publish a public guest port |
+| `getTunnelUrl`, `revokeTunnel` | Inspect a public URL without publishing or withdraw a public declaration |
 | `startExecution`, `getExecution` | Run a command; with `wait` (default) the result carries `stdout`, `stderr`, `exit_code` and `complete` |
 | `uploadFiles`, `downloadFiles` | Tar archives as base64 (`body_base64`), up to 8 MiB; `/mcp` accepts JSON bodies up to 12 MiB for this, read only after the caller is authenticated, so an unauthenticated call gets its `401` (or `403` if it carries an `Origin` header) before any of the body is buffered; every other route keeps the default limit |
 
@@ -1814,12 +1818,12 @@ calls and keep the read-only ones in a read-only mode:
 
 | Tool | Read-only | Destructive | Idempotent | Open world |
 | --- | --- | --- | --- | --- |
-| `listBoxes`, `getBox`, `getExecution` | yes | no | yes | no |
+| `listBoxes`, `getBox`, `getExecution`, `getTunnelUrl` | yes | no | yes | no |
 | `downloadFiles` | yes | no | yes | yes |
 | `createBox` | no | no | no | yes |
 | `startBox` | no | no | yes | yes |
-| `stopBox`, `removeBox`, `uploadFiles` | no | yes | yes | yes |
-| `startExecution` | no | yes | no | yes |
+| `stopBox`, `removeBox`, `uploadFiles`, `updateInboundNetwork`, `updateOutboundNetwork`, `revokeTunnel` | no | yes | yes | yes |
+| `startExecution`, `prepareTunnel` | no | yes | no | yes |
 
 The schema ignores the destructive and idempotent hints on read-only tools. Idempotent
 describes the effect on the box, so a repeated `removeBox` counts even though it answers
@@ -1829,10 +1833,36 @@ Only entries in `DIRECT_TOOLS` are callable with either credential. The internal
 catalog supplies schemas for these tools and the attach ticket operation used by
 `startExecution`. Adding a REST route or granting a scope does not register a tool.
 
+**Network settings and public ports.** All five tools accept a Box ID or name and delegate the same caller as other Box tools.
+URL lookup can return 403 for denied access and skips the balance check.
+
+OAuth and ordinary API keys require membership for lookup and effective `write:boxes` for changes.
+System administrator API keys retain the REST exemption, including when the key lacks `write:boxes`.
+
+Read saved settings with `getBox`. The two setters use the OpenAPI request bodies and existing REST routes.
+REST handles Box state, validation and replay.
+
+| Setting | Behavior |
+| --- | --- |
+| Inbound | Set either mode without changing port declarations. |
+| Outbound enabled | Replace the policy. Omitting `allow_net` or passing `[]` removes allowlist restrictions. |
+| Outbound disabled | Omit `allow_net` or pass `[]`. Suspension also stops DNS and inbound traffic. |
+| Denials | Include active denials or explicitly clear them with `deny_net: []`. |
+
+See [network settings](../../../../plugins/boxlite/skills/boxlite/references/cloud.md#network-settings) for sample calls.
+
+Delegated publication requires enabled inbound and explicit `isPublic: true`.
+Withdrawal targets only public declarations. Direct REST retains name lookup and private tunnels.
+
+Public access can outlive a grant. The [host workflow](../../../../plugins/boxlite/skills/boxlite/references/cloud.md#public-ports) guides consent and uncertain outcomes.
+The service checks authorization independently of host prompts.
+
 The catalog is built at startup from [`openapi/box.openapi.yaml`](../../../../openapi/box.openapi.yaml),
 [`openapi/admin.openapi.yaml`](../../../../openapi/admin.openapi.yaml) and the product Swagger
-document. Tool names and argument schemas are the operations' own; the v1 specs win
-an `operationId` both define. An operation is in the catalog only when this API
+document. Tools use operation names and narrow inputs where needed.
+The v1 specs take precedence for shared operation IDs.
+
+An operation is in the catalog only when this API
 registered a route for it, so spec operations only `boxlite serve` implements
 (snapshots, clone, export, import, `attachBox`) are left out. A product route must
 also sit behind `CombinedAuthGuard` with no runner or proxy guard: runner, proxy,

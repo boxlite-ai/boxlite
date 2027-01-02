@@ -5,7 +5,17 @@ The selected credential determines the granted permissions. Lifecycle and execut
 
 ## Create and execute
 
-Discover lifecycle, execution, and file tools and read their live schemas before calling them.
+Discover the tools on this connection and read their live schemas before calling them.
+The hosted inventory has 15 logical names. Use the host's advertised spelling.
+
+| Task | Tools |
+| --- | --- |
+| Boxes | `createBox`, `listBoxes`, `getBox`, `startBox`, `stopBox`, `removeBox` |
+| Execution | `startExecution`, `getExecution` |
+| Files | `uploadFiles`, `downloadFiles` |
+| Network settings | `updateInboundNetwork`, `updateOutboundNetwork` |
+| Public ports | `prepareTunnel`, `getTunnelUrl`, `revokeTunnel` |
+
 For example, pass this body to `createBox`:
 
 ```json
@@ -48,6 +58,13 @@ The worker accepts a saved result only when it can identify a single matching do
 
 Use the packaged helper with the selected server in the Codex app-server configuration.
 Resolve `SKILL_DIR` to this installed skill.
+
+For Marketplace transfers select `codex_apps` only when the installed BoxLite connector is the intended connection.
+The helper checks `boxlite.uploadFiles` or `boxlite.downloadFiles` against the connector ID in the installed plugin's `.app.json`.
+Dedicated servers advertise bare names and need no descriptor.
+
+The helper reads every catalog page on the selected thread before sending files.
+If discovery fails or ownership is ambiguous, stop and verify the installation and selected connection.
 
 ```sh
 python3 SKILL_DIR/scripts/transfer.py --host codex --server SELECTED_SERVER upload --box BOX_ID --source /absolute/reviewed-source --destination /workspace/new-release
@@ -95,9 +112,108 @@ Verify build success before replacing the app; retain the previous release and e
 Start with explicit argv, record the execution ID, and verify guest health and a real feature.
 Updates reuse the same Box and data; restore the previous known app when safe after a failed replacement, and still report failure.
 
-Neither cloud connection provides a tool for creating a public tunnel.
-For an existing public URL, verify authorization, reachability and a feature externally before reporting success.
-Keep database/admin/debug ports private and explain running-resource costs and idle-stop behavior.
+## Network settings
+
+Use `getBox` to inspect `network.inbound` and `network.outbound`.
+Both tools accept a Box ID or name in `box_id`, the REST request in `body` and an optional UUID `Idempotency-Key`.
+Existing OAuth grants and API keys with effective `write:boxes` can update either direction.
+
+### Inbound
+
+Use `updateInboundNetwork` with `mode` set to `enabled` or `disabled`.
+For example, close inbound access while preserving port declarations, private tokens, domain bindings and outbound settings.
+
+```json
+{"box_id":"my-box","body":{"mode":"disabled"}}
+```
+
+Enabling can restore access to existing ports and bound domains without publishing a new port.
+Use [public ports](#public-ports) to manage one service. The API rejects nonempty inbound allowlists.
+
+### Outbound
+
+Use `updateOutboundNetwork` to replace the outbound policy. The API requires a running Box with an existing interface and compatible runner.
+For example, allow a registry on port 443 and retain a specific denial.
+
+```json
+{"box_id":"my-box","body":{"mode":"enabled","allow_net":["packages.example.org:443"],"deny_net":["192.0.2.1"]}}
+```
+
+| Field | REST behavior |
+| --- | --- |
+| `mode` | Required. `disabled` suspends interface traffic including DNS and inbound without changing the inbound setting. |
+| `allow_net` | Optional. With `enabled`, omission and `[]` both remove allowlist restrictions. With `disabled`, omit it or send `[]`. |
+| `deny_net` | Optional. Include active denials or explicitly clear them with `[]`. Omission with active denials fails. |
+
+Denials take precedence. The API accepts hosts, wildcard subdomains, IPs and CIDRs with optional destination ports.
+Each write replaces the complete policy.
+
+A historical `api.example.com:8443` rule may have allowed HTTP on 80 and TLS on 443. Resubmitting it grants port 8443.
+When editing or restoring a policy, never infer ports or automatically copy ambiguous saved rules.
+
+Establish the user's intended destinations and ports before resubmitting those rules.
+Never drop a rule to force a request through.
+
+Call only the requested direction and report the API response. The API decides eligibility.
+Never start a Box, change the other direction or repeat an uncertain write automatically.
+
+## Public ports
+
+Both existing OAuth grants and API keys with effective `write:boxes` can enable inbound access, publish and withdraw public ports.
+Access can outlive the grant. Keep database, admin and debug ports private.
+
+Use the selected organization and Box ID or name. Guest ports must be integers from 1 through 65535.
+
+### Inspect
+
+For an existing URL use only `getTunnelUrl` with `box_id` and `port`.
+Members can inspect without publishing, waking the Box or extending activity.
+A 404 can mean absent, revoked, private or inbound-disabled access.
+
+Report the returned `uri` separately from service health.
+Opening the URL can wake the Box and incur costs. Check reachability and a feature only when authorized.
+
+### Publish
+
+An unambiguous request to make a specific Box port public establishes publication intent.
+Setup, deployment and URL lookup alone grant no such permission.
+
+Read the inbound mode with `getBox`. The API determines whether the Box can publish a port.
+
+Before enabling inbound, warn that this can restore other public ports and bound domains.
+Clarify missing permission for that exposure. Stop on refusal or uncertainty.
+
+Follow the first applicable row. Check transport, `isError` and the returned fields before proceeding.
+
+| Event | Next tool | Action or report |
+| --- | --- | --- |
+| Unknown inbound mode | Stop | Verify the Box network settings. |
+| Permission missing | Stop | Clarify the requested exposure. |
+| Inbound enabled | `prepareTunnel` | Skip the inbound write. |
+| Inbound disabled | `updateInboundNetwork` | Send `body.mode="enabled"` once. |
+| Enable confirmed | `prepareTunnel` | Record that inbound is enabled. |
+| Enable denied | Stop | Report denial without publishing. |
+| Enable uncertain | Stop | Inbound may be enabled. |
+| Publish refused after enable | Stop | Inbound is enabled but publication failed. |
+| Publish uncertain after enable | Stop | Inbound is enabled and the port may be public. |
+| Publish uncertain | Stop | The port may be public. |
+| Withdrawal uncertain | Stop | Withdrawal remains unresolved even after a 404. |
+
+For port 3000, send `prepareTunnel` once with `{"box_id":"RETURNED_ID","port":3000,"body":{"isPublic":true}}`.
+Require `isPublic=true` and a returned `uri`. Report refusal separately from any confirmed inbound change.
+
+Never convert a private tunnel on conflict or roll back inbound automatically.
+A lost response or server error can follow a committed write. Never repeat an uncertain PUT, POST or DELETE automatically.
+
+### Withdraw
+
+For an authorized withdrawal, call `revokeTunnel` with `box_id` and `port` even when stopped or inbound-disabled.
+Only public declarations are affected. Use a fresh UUID `Idempotency-Key` for each new enable or withdrawal intent and none for preparation.
+
+A fresh HTTP 204 confirms withdrawal at that instant. A replayed 204 reports history and may follow republication.
+Disabled inbound can hide a declaration that will return when re-enabled.
+
+Existing connections remain open. A racing proxy lookup can cache stale access for three seconds from its fill.
 
 ## Diagnose and clean up
 

@@ -58,6 +58,15 @@ class PackageTests(unittest.TestCase):
             })
             self.assertNotIn('hooks/transfer.js', zipped.namelist())
             self.assertIn('plugin.json', zipped.namelist())
+            codex = json.loads(zipped.read('plugin.json'))
+            claude = json.loads((self.claude / '.claude-plugin/plugin.json').read_bytes())
+            self.assertEqual(codex['version'], claude['version'])
+            interface = codex['extensions']['com.openai']['interface']
+            for field in ('logo', 'composerIcon'):
+                self.assertEqual(interface[field], claude['icon'])
+                self.assertEqual(zipped.read(interface[field].removeprefix('./')),
+                                 (self.claude / 'assets/boxlite-icon.png').read_bytes())
+            self.assertNotIn('.app.json', zipped.namelist())
             self.assertIn('skills/boxlite/SKILL.md', zipped.namelist())
             self.assertNotIn('.claude-plugin/plugin.json', zipped.namelist())
             self.assertNotIn('.codex-plugin/plugin.json', zipped.namelist())

@@ -19,8 +19,8 @@ They do not prove host OAuth login, a running VM, or directory approval.
 
 | Artifact under `target/plugins` | Use |
 | --- | --- |
-| `boxlite-0.2.0.zip` | OpenAI plugin ZIP; root `plugin.json`, one remote MCP, shared skills, local launcher, icon, license |
-| `boxlite-marketplace-0.2.0.zip` | Extractable marketplace for native Codex and Claude Code installation |
+| `boxlite-0.3.0.zip` | OpenAI plugin ZIP; root `plugin.json`, one remote MCP, shared skills, local launcher, icon, license |
+| `boxlite-marketplace-0.3.0.zip` | Extractable marketplace for native Codex and Claude Code installation |
 | `SHA256SUMS` | SHA-256 of both installable archives |
 
 Archive names follow the synchronized manifest version.
@@ -71,19 +71,19 @@ Check that the repository’s Latest Release contains the runtime `install.sh` b
 
 Update the version in the Codex and Claude manifests. Build the submission and review its contents. Actions builds the ZIP from the tagged source and the publisher uses that build attempt’s uploaded ZIP.
 
-After the change merges, tag the intended commit on `main` and push the tag. For example, if the manifests contain version `0.2.0`:
+After the change merges, tag the intended commit on `main` and push the tag. For example, if the manifests contain version `0.3.0`:
 
 ```sh
 make plugin:boxlite:submission
-git tag boxlite-plugin-v0.2.0
-git push origin boxlite-plugin-v0.2.0
+git tag boxlite-plugin-v0.3.0
+git push origin boxlite-plugin-v0.3.0
 ```
 
-The publisher stores the verified Codex ZIP in one OCI artifact at `ghcr.io/boxlite-ai/boxlite-plugin:0.2.0`.
+The publisher stores the verified Codex ZIP in one OCI artifact at `ghcr.io/boxlite-ai/boxlite-plugin:0.3.0`.
 Retry a failed build by rerunning the read-only workflow on the matching tag:
 
 ```sh
-gh workflow run build-plugins.yml --ref boxlite-plugin-v0.2.0
+gh workflow run build-plugins.yml --ref boxlite-plugin-v0.3.0
 ```
 
 After an interrupted push, a retry can attest an identical artifact without replacing it. A different manifest at the same version stops the run.
@@ -98,7 +98,7 @@ Resolve the artifact by version and verify the publisher's signed build commit a
 (
   set -eu
   image=ghcr.io/boxlite-ai/boxlite-plugin
-  version=0.2.0
+  version=0.3.0
   digest="$(oras resolve "$image:$version")"
   reference="$image@$digest"
   commit="$(gh api "repos/boxlite-ai/boxlite/commits/tags%2Fboxlite-plugin-v$version" --jq .sha)"
@@ -137,10 +137,10 @@ Publishing packages preserves the existing OpenAI submission and Claude director
 ## Real acceptance
 
 Start the acceptance process with `BOXLITE_API_KEY` already supplied by a private environment; never pass the value on argv.
-The cloud smoke test checks for exactly the ten named tools before creating a small Python Box.
+The cloud smoke test checks for exactly the [15 named tools](../../plugins/boxlite/skills/boxlite/references/cloud.md#create-and-execute) before creating a small Python Box.
 It uploads and downloads a synthetic file, verifies updated contents inside the same Box and removes that Box.
 
-It also checks nonzero exits, absent IDs, and cleanup, and fails if any required check fails.
+It also checks nonzero exits, absent IDs and cleanup. It never changes network settings or publishes a tunnel.
 
 ```sh
 make plugin:boxlite:smoke:cloud
@@ -205,10 +205,16 @@ Claude requires companion plugin and connector listings, and its connector revie
 
 References: [OpenAI submission](https://developers.openai.com/plugins/deploy/submission), [OpenAI local execution](https://developers.openai.com/plugins/deploy/desktop-only), [Claude publishing](https://claude.com/docs/directory/publish), [Claude connector review](https://claude.com/docs/connectors/building/review-criteria).
 
-## Transfer rollout
+## Plugin rollout
 
-No BoxLite API or MCP server deployment is required; the helper uses existing file tools.
-Codex requires an installed app-server exposing `mcpServer/tool/call` and the selected server in its loaded configuration.
+1. Deploy the API first and verify all 15 names through `tools/list` before submitting the plugin.
+2. Explain that existing OAuth and API key writers with effective `write:boxes` can change network policies and publish public ports that outlive the grant.
+3. Check that both `logo` and `composerIcon` in the ZIP use the approved Scout tile from `plugins/boxlite/assets/boxlite-icon.png`.
+4. After publication, verify both installed icons, the installed version and a byte-for-byte file round trip on the selected thread.
+
+Codex requires `mcpServerStatus/list` and `mcpServer/tool/call` on the same app-server connection.
+Marketplace injects the installed `.app.json` used to verify the BoxLite connector on `codex_apps`.
+The submission ZIP omits the descriptor.
 
 Claude Code requires plugin tool registration and a post-permission `tool.run` handler. The handler calls the selected MCP connection directly after the session authorizes the transfer.
 

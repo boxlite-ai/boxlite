@@ -74,6 +74,7 @@ const EXPECTED: Record<string, OrganizationResourcePermission[] | null> = {
   getFileUpload: [WRITE_BOXES],
   completeFileUpload: [WRITE_BOXES],
   cancelFileUpload: [WRITE_BOXES],
+  getTunnelUrl: null,
   proxyNetworkTunnel: [WRITE_BOXES],
   revokeNetworkTunnel: [WRITE_BOXES],
   configureSsh: [WRITE_BOXES],

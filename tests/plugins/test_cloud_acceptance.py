@@ -23,9 +23,10 @@ class CloudAcceptanceTests(unittest.TestCase):
 
     def test_inventory_is_checked_before_creating_a_box(self):
         names = ['createBox', 'listBoxes', 'getBox', 'startBox', 'stopBox', 'removeBox',
-                 'startExecution', 'getExecution', 'uploadFiles', 'downloadFiles']
+                 'startExecution', 'getExecution', 'uploadFiles', 'downloadFiles',
+                 'updateInboundNetwork', 'prepareTunnel', 'getTunnelUrl', 'revokeTunnel', 'updateOutboundNetwork']
         generic = ['list_api_endpoints', 'get_api_endpoint_schema', 'read_api_endpoint', 'write_api_endpoint']
-        for inventory in (names, names + generic, names[:-1], names + ['getBox']):
+        for inventory in (names, names[:10], names + generic, names[:-1], names + ['getBox']):
             with self.subTest(inventory=inventory):
                 tools = [{'name': name, 'title': name} for name in inventory]
                 with patch.object(self.client, 'connect', return_value=tools), patch.object(

@@ -1568,13 +1568,16 @@ export class BoxService {
   }
 
   async getNetworkTunnelUrl(boxIdOrName: string, organizationId: string, port: number): Promise<string> {
-    if (port < 1 || port > 65535) {
+    return this.networkTunnelUrlFor(await this.findOneByIdOrName(boxIdOrName, organizationId), port)
+  }
+
+  async networkTunnelUrlFor(box: Pick<Box, 'id' | 'region'>, port: number): Promise<string> {
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
       throw new BadRequestError('Invalid port')
     }
 
     const proxyDomain = this.configService.getOrThrow('proxy.domain')
     const proxyProtocol = this.configService.getOrThrow('proxy.protocol')
-    const box = await this.findOneByIdOrName(boxIdOrName, organizationId)
     const endpointId = encodeDirectPreviewBoxId(box.id)
 
     let url = `${proxyProtocol}://${port}-${endpointId}.${proxyDomain}`
