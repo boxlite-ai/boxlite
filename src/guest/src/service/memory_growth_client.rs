@@ -98,6 +98,10 @@ impl ResizeTimer {
         )
     }
 
+    fn monitor_shrink() -> Self {
+        Self::Shrinking(resize_interval(SHRINK_SAMPLE_INTERVAL))
+    }
+
     async fn tick(&mut self) -> Wake {
         let (timer, wake) = match self {
             Self::Growing(timer) => (timer, Wake::GrowthTick),
@@ -547,10 +551,7 @@ async fn run_session(demand: &mut ResizeDemand) -> Result<(), String> {
                 ?event,
                 usage_percent, "guest armed memory resize timer after recheck"
             );
-        } else if matches!(demand.timer, ResizeTimer::Growing(_))
-            && u128::from(sample.working_set_bytes) * 100
-                < u128::from(sample.total_bytes) * STOP_PERCENT
-        {
+        } else if matches!(demand.timer, ResizeTimer::Growing(_)) && growth_should_stop(sample) {
             demand.timer = ResizeTimer::Idle;
             demand.growth_target = None;
             demand.retry = ResizeRetry::default();
@@ -565,7 +566,7 @@ async fn run_session(demand: &mut ResizeDemand) -> Result<(), String> {
         {
             match tracker.observe(sample) {
                 MemoryShrinkDecision::StartShrink => {
-                    demand.timer = ResizeTimer::Shrinking(resize_interval(SHRINK_SAMPLE_INTERVAL));
+                    demand.timer = ResizeTimer::monitor_shrink();
                     info!(
                         usage_percent,
                         "guest memory usage stayed below 35 percent for ten one-second samples"
@@ -585,9 +586,7 @@ async fn run_session(demand: &mut ResizeDemand) -> Result<(), String> {
         if (matches!(wake, Wake::ShrinkTick) || run_queued_shrink)
             && matches!(demand.timer, ResizeTimer::Shrinking(_))
         {
-            if u128::from(sample.working_set_bytes) * 100
-                > u128::from(sample.total_bytes) * SHRINK_STOP_PERCENT
-            {
+            if shrink_should_stop(sample) {
                 if demand.shrink_target.is_some() {
                     // A Host-side shrink rejection keeps the absolute target
                     // pending. Do not issue a VMM request while the safety
@@ -790,6 +789,18 @@ fn above_high_threshold(sample: MemoryObservation) -> bool {
     u128::from(sample.working_set_bytes) * 100 > u128::from(sample.total_bytes) * HIGH_PERCENT
 }
 
+fn growth_should_stop(sample: MemoryObservation) -> bool {
+    sample.total_bytes > 0
+        && u128::from(sample.working_set_bytes) * 100
+            < u128::from(sample.total_bytes) * STOP_PERCENT
+}
+
+fn shrink_should_stop(sample: MemoryObservation) -> bool {
+    sample.total_bytes > 0
+        && u128::from(sample.working_set_bytes) * 100
+            > u128::from(sample.total_bytes) * SHRINK_STOP_PERCENT
+}
+
 fn accumulate_growth_target_mib(
     previous_target_mib: Option<u64>,
     sample: MemoryObservation,
@@ -853,6 +864,81 @@ mod tests {
         let mut demand = ResizeDemand::default();
         assert_eq!(demand.rearm(sample(20), &ResizeRequests::default()), None);
         assert!(matches!(demand.timer, ResizeTimer::Idle));
+    }
+
+    #[test]
+    fn high_recheck_requires_more_than_fifty_percent_and_arms_twenty_ms_growth() {
+        let mut demand = ResizeDemand::default();
+        let requests = ResizeRequests::default();
+
+        demand.begin_recheck(MemoryPressureEvent::High, &mut ResizeRequests::default());
+        assert_eq!(demand.rearm(usage(50), &requests), None);
+        assert!(matches!(demand.timer, ResizeTimer::Idle));
+
+        demand.begin_recheck(MemoryPressureEvent::High, &mut ResizeRequests::default());
+        assert_eq!(
+            demand.rearm(usage(51), &requests),
+            Some(MemoryPressureEvent::High)
+        );
+        assert!(matches!(
+            &demand.timer,
+            ResizeTimer::Growing(timer) if timer.period() == SAMPLE_INTERVAL
+        ));
+    }
+
+    #[test]
+    fn low_recheck_requires_less_than_thirty_five_percent_and_arms_one_second_monitoring() {
+        let mut demand = ResizeDemand::default();
+        let requests = ResizeRequests::default();
+
+        demand.begin_recheck(MemoryPressureEvent::Low, &mut ResizeRequests::default());
+        assert_eq!(demand.rearm(usage(35), &requests), None);
+        assert!(matches!(demand.timer, ResizeTimer::Idle));
+
+        demand.begin_recheck(MemoryPressureEvent::Low, &mut ResizeRequests::default());
+        assert_eq!(
+            demand.rearm(usage(34), &requests),
+            Some(MemoryPressureEvent::Low)
+        );
+        assert!(matches!(
+            &demand.timer,
+            ResizeTimer::MonitoringLow(timer, _) if timer.period() == LOW_SAMPLE_INTERVAL
+        ));
+    }
+
+    #[test]
+    fn growth_and_shrink_stop_thresholds_are_strict() {
+        assert!(growth_should_stop(usage(49)));
+        assert!(!growth_should_stop(usage(50)));
+        assert!(!shrink_should_stop(usage(40)));
+        assert!(shrink_should_stop(usage(41)));
+    }
+
+    #[test]
+    fn shrink_monitor_uses_a_five_millisecond_timer() {
+        assert!(matches!(
+            ResizeTimer::monitor_shrink(),
+            ResizeTimer::Shrinking(timer) if timer.period() == SHRINK_SAMPLE_INTERVAL
+        ));
+    }
+
+    #[test]
+    fn recheck_replaces_timer_and_clears_stale_resize_targets() {
+        let mut demand = ResizeDemand {
+            timer: ResizeTimer::monitor_shrink(),
+            growth_target: Some(8192),
+            shrink_target: Some(4096),
+            ..Default::default()
+        };
+        let mut requests = ResizeRequests::default();
+        demand.begin_recheck(MemoryPressureEvent::High, &mut requests);
+
+        assert!(matches!(
+            demand.timer,
+            ResizeTimer::Recheck(MemoryPressureEvent::High)
+        ));
+        assert_eq!(demand.growth_target, None);
+        assert_eq!(demand.shrink_target, None);
     }
 
     #[test]
