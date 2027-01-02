@@ -23,6 +23,7 @@ import {
   type Person,
   type Provider,
 } from './agent-accounts.service'
+import { CLAUDE_PLAN, claudePlan, type PlanTarget } from './claude-plan'
 import { checkedFields, keyModels } from './key-provider.client'
 import {
   agentModels,
@@ -35,6 +36,8 @@ import {
 } from './key-providers'
 import { CredentialRefused, OPENAI_API, OpenAiClient } from './openai.client'
 
+type NamedAccount = KeyAccount | typeof CLAUDE_PLAN
+export type StartAccount = Provider | typeof CLAUDE_PLAN
 type Scope = 'organization' | 'personal'
 type Usage = { limit?: number; remaining?: number; reset_at?: string }
 type Status = 'active' | 'quota' | 'expired'
@@ -50,17 +53,18 @@ type KeyInput = {
 }
 type Selection = {
   agent: string
-  account: Provider
+  account: StartAccount
   model: string
   credential_id: string
   fallback_ids?: string[] | null
 }
 type Launcher = Person & Pick<OrganizationAuthContext, 'apiKey'>
-type Identity = { id: string; org_id: string; user_id: string | null; provider: KeyAccount }
+type Identity = { id: string; org_id: string | null; user_id: string | null; provider: NamedAccount }
 type IdentityWithSecret = Identity & { credential: string }
 type Row = IdentityWithSecret & {
   label: string
   connected_at: Date
+  expires_at?: Date | null
   expired: boolean
   models: string[]
   allowed_models: string[] | null
@@ -70,7 +74,7 @@ type Row = IdentityWithSecret & {
 type Payer = Row & { key_hash: string; position: number; generation: number; quota_version: number; status: Status }
 export type NamedGrant = Person & {
   boxId: string
-  provider: KeyAccount
+  provider: NamedAccount
   credential: Credential
   agent: string
   model: string
@@ -83,10 +87,11 @@ export type NamedGrant = Person & {
 const binding = (row: Identity) => JSON.stringify(['agent_key', row.org_id, row.user_id, row.provider, row.id])
 const scope = (row: Identity): Scope => (row.user_id === null ? 'organization' : 'personal')
 const sharedPlan = (row: Identity) => row.provider === 'opencode-go' && row.user_id === null
+const expired = (row: Row) => row.expired || !!(row.expires_at && row.expires_at.getTime() <= Date.now())
 const rawModel = (agent: string, model: string) => (agent === 'opencode' ? model.slice(model.indexOf('/') + 1) : model)
 
 /** The picker and launcher must agree even when only one Foundry deployment has a different format. */
-function route(agent: string, provider: KeyAccount, model: string, fields: Fields = {}) {
+function route(agent: string, provider: NamedAccount, model: string, fields: Fields = {}) {
   const format = wireFormat(agent, provider, rawModel(agent, model), fields)
   return JSON.stringify([agent, provider, model, fields.address, fields.resource, fields.region, format])
 }
@@ -107,10 +112,13 @@ export class AgentKeysService {
   ) {}
 
   async list(who: OrganizationAuthContext) {
+    const offer = this.enabled(CLAUDE_PLAN) && !who.apiKey
+    const personalOnly = offer && (await this.personalOnly(who.organizationId))
     const keys: Row[] = await this.db.query(
-      `SELECT k.*, (SELECT usage FROM agent_key_grant g WHERE g.org_id = k.org_id AND g.user_id = $2
+      `SELECT k.*, (SELECT usage FROM agent_key_grant g WHERE g.org_id = $1 AND g.user_id = $2
         AND g.key_ids[g.position+1] = k.id AND g.usage IS NOT NULL ORDER BY g.reported_at DESC LIMIT 1) AS usage
-       FROM agent_key k WHERE org_id = $1 AND (user_id = $2 OR user_id IS NULL)
+       FROM agent_key k WHERE (org_id = $1 AND (user_id = $2 OR user_id IS NULL))
+         OR (org_id IS NULL AND user_id=$2 AND provider='claude-plan')
        ORDER BY user_id NULLS LAST, is_default DESC, label`,
       [who.organizationId, who.userId],
     )
@@ -121,10 +129,11 @@ export class AgentKeysService {
         const value = this.open(row)
         const status: AgentAccount['status'] = !this.enabled(row.provider)
           ? 'unavailable'
-          : row.expired || !value
+          : expired(row) || !value
             ? 'expired'
             : 'connected'
-        const models = status === 'connected' && value ? this.models(row, value.fields) : {}
+        const suppressed = personalOnly && row.provider === CLAUDE_PLAN && row.user_id === null
+        const models = status === 'connected' && value && !suppressed ? this.models(row, value.fields) : {}
         const alternatives: Record<string, string[]> = {}
         if (value && status === 'connected' && row.provider !== 'opencode-go') {
           for (const [agent, names] of Object.entries(models)) {
@@ -150,13 +159,99 @@ export class AgentKeysService {
           is_default: row.is_default,
           status,
           connected_at: row.connected_at.toISOString(),
+          ...(row.expires_at && { expires_at: row.expires_at.toISOString() }),
           ...(row.allowed_models && { allowed_models: row.allowed_models }),
           ...(row.usage && { usage: row.usage }),
           models,
           fallback_ids_by_model: alternatives,
         }
       })
-    return { items, can_manage: !who.apiKey && who.organizationUser?.role === 'owner' }
+    return {
+      items: offer ? [...items, { provider: CLAUDE_PLAN, status: 'none' as const, models: {} }] : items,
+      can_manage: !who.apiKey && who.organizationUser?.role === 'owner',
+      ...(offer && { claude_personal_only: personalOnly }),
+    }
+  }
+
+  private async personalOnly(org: string, tx?: EntityManager) {
+    const [policy] = await (tx ?? this.db).query('SELECT personal_only FROM agent_claude_policy WHERE org_id=$1', [org])
+    return policy?.personal_only === true
+  }
+
+  async setClaudePolicy(who: OrganizationAuthContext, personalOnly: boolean) {
+    if (!this.enabled(CLAUDE_PLAN)) throw new AccountNotConnected()
+    await this.db.transaction(async (tx) => {
+      await this.manage(who, null, tx)
+      // Serialize policy changes with grant creation, including the first time the policy is set.
+      await tx.query('SELECT 1 FROM organization WHERE id=$1 FOR UPDATE', [who.organizationId])
+      await tx.query(
+        `INSERT INTO agent_claude_policy(org_id,personal_only) VALUES ($1,$2)
+         ON CONFLICT (org_id) DO UPDATE SET personal_only=EXCLUDED.personal_only`,
+        [who.organizationId, personalOnly],
+      )
+      if (personalOnly)
+        await tx.query(
+          `DELETE FROM agent_key_grant g USING agent_key k WHERE g.org_id=$1 AND k.org_id=$1
+           AND k.provider='claude-plan' AND k.id=ANY(g.key_ids)`,
+          [who.organizationId],
+        )
+    })
+  }
+
+  async authorizeClaude(who: OrganizationAuthContext, target: PlanTarget, tx?: EntityManager) {
+    if (!this.enabled(CLAUDE_PLAN)) throw new AccountNotConnected()
+    const owner = target.scope === 'organization' ? null : who.userId
+    await this.manage(who, owner, tx)
+    if (target.id) {
+      const row = await this.find(who, target.id, tx)
+      if (row.provider !== CLAUDE_PLAN || row.user_id !== owner || row.label !== target.label)
+        throw new NotFoundException('No such subscription.')
+      return row
+    }
+  }
+
+  /** A renewal names the connection it replaces. An imported token can already be months old. */
+  async saveClaude(who: OrganizationAuthContext, target: PlanTarget, token: string, issued = false) {
+    const previous = await this.authorizeClaude(who, target)
+    const value = { key: token }
+    const models = await keyModels(claudePlan, value).catch((error) => {
+      if (error instanceof CredentialRefused) throw new BadRequestException('Claude refused this sign-in.')
+      throw error
+    })
+    if (!models.length) throw new ConflictException('No Claude Code models are available.')
+    const personal = target.scope === 'personal'
+    const identity: Identity = {
+      provider: CLAUDE_PLAN,
+      id: previous?.id ?? randomUUID(),
+      org_id: personal ? null : who.organizationId.toLowerCase(),
+      user_id: personal ? who.userId : null,
+    }
+    const sealed = this.keys().seal(JSON.stringify(value), binding(identity))
+    return this.db.transaction(async (tx) => {
+      const locked = await this.authorizeClaude(who, target, tx)
+      if (locked?.credential !== previous?.credential)
+        throw new ConflictException('The subscription changed during sign-in.')
+      const values = [identity.id, identity.org_id, identity.user_id, target.label, sealed, models, issued]
+      const expiry = "CASE WHEN $7 THEN now()+interval '365 days' END"
+      if (locked) {
+        await tx.query(
+          `UPDATE agent_key SET label=$4,credential=$5,models=$6,connected_at=now(),expired=false,expires_at=${expiry}
+           WHERE id=$1 AND org_id IS NOT DISTINCT FROM $2::uuid AND user_id IS NOT DISTINCT FROM $3::varchar`,
+          values,
+        )
+        // A replacement could be a different person. Never transfer an existing Box's spending authority.
+        await tx.query('DELETE FROM agent_key_grant WHERE $1=ANY(key_ids)', [identity.id])
+      } else {
+        const saved = await tx.query(
+          `INSERT INTO agent_key (id,org_id,user_id,label,credential,models,expires_at,provider,is_default)
+           VALUES ($1,$2,$3,$4,$5,$6,${expiry},'claude-plan',false) ON CONFLICT DO NOTHING RETURNING id`,
+          values,
+        )
+        if (!saved.length)
+          throw new ConflictException('Choose a different subscription name or renew the existing connection.')
+      }
+      return { id: identity.id }
+    })
   }
 
   /** Check ownership before a provider call and again under lock before saving its result. */
@@ -233,7 +328,7 @@ export class AgentKeysService {
 
   async test(who: OrganizationAuthContext, id: string) {
     const row = await this.find(who, id)
-    if (sharedPlan(row)) throw new AccountNotConnected()
+    if (sharedPlan(row) || row.provider === CLAUDE_PLAN) throw new AccountNotConnected()
     await this.manage(who, row.user_id)
     const value = this.open(row)
     if (!value || !this.enabled(row.provider)) throw new AccountNotConnected()
@@ -249,12 +344,13 @@ export class AgentKeysService {
     })
   }
 
-  async remove(who: OrganizationAuthContext, id: string) {
+  async remove(who: OrganizationAuthContext, id: string, plan = false) {
     await this.db.transaction(async (tx) => {
       const row = await this.find(who, id, tx)
+      if (plan !== (row.provider === CLAUDE_PLAN)) throw new NotFoundException('No such connection.')
       await this.manage(who, row.user_id, tx)
       // Revoking any approved step ends the entire grant. Never silently pick a different payer.
-      await tx.query('DELETE FROM agent_key_grant WHERE org_id=$1 AND $2=ANY(key_ids)', [who.organizationId, id])
+      await tx.query('DELETE FROM agent_key_grant WHERE $1=ANY(key_ids)', [id])
       await tx.query('DELETE FROM agent_key WHERE id=$1', [id])
     })
   }
@@ -272,13 +368,28 @@ export class AgentKeysService {
 
   async get(who: Launcher, boxId: string) {
     const row = await this.payer(who, boxId)
-    if (!row) return null
+    if (!row) {
+      // A teammate can see who pays without receiving the owner's account label, usage or switch controls.
+      const [other] = await this.db.query(
+        `SELECT k.user_id IS NULL AS shared, g.status FROM agent_key_grant g
+         JOIN agent_key k ON k.id=g.key_ids[g.position+1] AND k.provider='claude-plan'
+         WHERE g.org_id=$1 AND g.box_id=$2`,
+        [who.organizationId, boxId],
+      )
+      if (!other) return null
+      return {
+        label: other.shared ? 'Organization' : 'Workspace owner',
+        scope: other.shared ? 'organization' : 'personal',
+        status: other.status,
+        switched: false,
+      }
+    }
     const choice = await this.choice(row)
     return {
       label: row.label,
       scope: scope(row),
       switched: row.position > 0,
-      status: !this.enabled(row.provider) ? 'revoked' : row.expired ? 'expired' : row.status,
+      status: !this.enabled(row.provider) ? 'revoked' : expired(row) ? 'expired' : row.status,
       ...(row.usage && { usage: row.usage, reset_at: row.usage.reset_at }),
       ...(choice && { next: choice.preview }),
     }
@@ -342,8 +453,9 @@ export class AgentKeysService {
   ): Promise<{ grant: NamedGrant; label: string; scope: Scope; connection: string } | undefined> {
     const [row] = await (tx ?? this.db).query(
       `SELECT k.*,extract(epoch FROM k.connected_at)::text AS connection,
-       g.box_id,g.user_id AS actor,g.agent,g.model,g.position,g.generation,g.quota_version FROM agent_key_grant g
-       JOIN agent_key k ON k.id=g.key_ids[g.position+1+$2] AND k.org_id=g.org_id AND (k.user_id=g.user_id OR k.user_id IS NULL)
+       g.box_id,g.org_id AS workspace_org,g.user_id AS actor,g.agent,g.model,g.position,g.generation,g.quota_version FROM agent_key_grant g
+       JOIN agent_key k ON k.id=g.key_ids[g.position+1+$2] AND ((k.org_id=g.org_id AND (k.user_id=g.user_id OR k.user_id IS NULL))
+         OR (k.org_id IS NULL AND k.provider='claude-plan' AND k.user_id=g.user_id))
        JOIN organization_user u ON u."organizationId"=g.org_id AND u."userId"=g.user_id
        JOIN organization o ON o.id=g.org_id
        JOIN box b ON b.id=g.box_id AND b."organizationId"=g.org_id AND b.state='started' AND b."desiredState"<>'destroyed'
@@ -351,13 +463,14 @@ export class AgentKeysService {
        ${tx ? 'FOR SHARE OF u,b,o' : ''}`,
       [hash, offset],
     )
-    if (!row || sharedPlan(row) || !this.enabled(row.provider)) return
+    if (!row || sharedPlan(row) || !this.enabled(row.provider) || expired(row)) return
+    if (row.provider === CLAUDE_PLAN && row.user_id === null && (await this.personalOnly(row.workspace_org, tx))) return
     const value = this.open(row)
     const model = row.agent === 'opencode' ? `${openCodeProvider(row.provider)}/${row.model}` : row.model
     if (!value || !this.models(row, value.fields)[row.agent]?.includes(model)) return
     const grant: NamedGrant = {
       boxId: row.box_id,
-      organizationId: row.org_id,
+      organizationId: row.workspace_org,
       userId: row.actor,
       provider: row.provider,
       credential: this.credential(row.provider, value),
@@ -435,6 +548,8 @@ export class AgentKeysService {
 
   private async select(who: Person, input: Selection, tx?: EntityManager) {
     const { agent, account, credential_id } = input
+    if (account === CLAUDE_PLAN && tx)
+      await tx.query('SELECT 1 FROM organization WHERE id=$1 FOR SHARE', [who.organizationId])
     const ids = [credential_id, ...(input.fallback_ids ?? [])]
     if (
       !this.enabled(account) ||
@@ -445,14 +560,21 @@ export class AgentKeysService {
     )
       throw new ConflictException('Choose compatible API keys without duplicates.')
     const rows: Row[] = await (tx ?? this.db).query(
-      `SELECT * FROM (SELECT k.* FROM agent_key k JOIN organization o ON o.id=k.org_id
-       JOIN organization_user u ON u."organizationId"=k.org_id AND u."userId"=$2
-       WHERE k.org_id=$1 AND (k.user_id=$2 OR k.user_id IS NULL) AND k.id=ANY($3::uuid[])
+      `SELECT * FROM (SELECT k.* FROM agent_key k JOIN organization o ON o.id=$1
+       JOIN organization_user u ON u."organizationId"=o.id AND u."userId"=$2
+       WHERE ((k.org_id=$1 AND (k.user_id=$2 OR k.user_id IS NULL))
+         OR (k.org_id IS NULL AND k.provider='claude-plan' AND k.user_id=$2)) AND k.id=ANY($3::uuid[])
        AND k.provider=$4 AND NOT k.expired AND ${maySpend}
        ORDER BY k.id FOR SHARE OF k,u) locked ORDER BY array_position($3::uuid[],locked.id)`,
       [who.organizationId, who.userId, ids, account],
     )
-    if (rows.length !== ids.length || rows.some(sharedPlan)) throw new AccountNotConnected()
+    if (rows.length !== ids.length || rows.some(sharedPlan) || rows.some(expired)) throw new AccountNotConnected()
+    if (
+      account === CLAUDE_PLAN &&
+      rows.some((row) => row.user_id === null) &&
+      (await this.personalOnly(who.organizationId, tx))
+    )
+      throw new ConflictException('This organization requires a personal Claude subscription.')
     const model = rawModel(agent, input.model)
     const values = rows.map((row) => {
       const value = this.open(row)
@@ -468,7 +590,8 @@ export class AgentKeysService {
 
   private async find(who: Person, id: string, tx?: EntityManager): Promise<Row> {
     const [row] = await (tx ?? this.db).query(
-      'SELECT * FROM agent_key WHERE org_id=$1 AND id=$2 AND (user_id=$3 OR user_id IS NULL) FOR UPDATE',
+      `SELECT * FROM agent_key WHERE id=$2 AND ((org_id=$1 AND (user_id=$3 OR user_id IS NULL))
+       OR (org_id IS NULL AND provider='claude-plan' AND user_id=$3)) FOR UPDATE`,
       [who.organizationId, id, who.userId],
     )
     if (!row) throw new NotFoundException('No such key.')
@@ -497,7 +620,8 @@ export class AgentKeysService {
     return (
       !!this.config.get('agentAccounts.encryptionKeys') &&
       (provider === 'openai' ||
-        (isKeyProvider(provider) && !!this.config.get('agentAccounts.types')?.includes(provider)))
+        ((isKeyProvider(provider) || provider === CLAUDE_PLAN) &&
+          !!this.config.get('agentAccounts.types')?.includes(provider)))
     )
   }
 
@@ -506,7 +630,7 @@ export class AgentKeysService {
     return agentModels(row.provider, offered, fields, this.config.get('agentAccounts.pairs'))
   }
 
-  private credential(provider: KeyAccount, value: KeyCredential): Credential {
+  private credential(provider: NamedAccount, value: KeyCredential): Credential {
     return {
       api: provider === 'openai' ? (this.config.get('agentAccounts.openaiApiUrl') ?? OPENAI_API) : '',
       token: value.key,

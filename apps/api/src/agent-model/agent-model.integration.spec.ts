@@ -15,6 +15,7 @@ import { KEY_PROVIDERS } from '../agent-accounts/key-providers'
 import { AgentKeysService } from '../agent-accounts/agent-keys.service'
 import type { OrganizationAuthContext } from '../common/interfaces/auth-context.interface'
 import { AddAgentKeys1798502400000 } from '../migrations/pre-deploy/1798502400000-add-agent-keys-migration'
+import { ClaudePlans1798862400000 } from '../migrations/pre-deploy/1798862400000-claude-plans-migration'
 import { OpenAiClient } from '../agent-accounts/openai.client'
 import * as sending from '../agent-accounts/provider-request'
 import { BoxEvents } from '../box/constants/box-events.constants'
@@ -93,11 +94,17 @@ describeWithServices('model relay (real PostgreSQL and Redis, a provider on loca
     await new AddAgentAccountsAndStarts1798210800000().up(runner)
     await new AddAgentAccountTypes1798416000000().up(runner)
     await new AddAgentKeys1798502400000().up(runner)
+    await db.query(`CREATE TABLE "user"(id varchar PRIMARY KEY); INSERT INTO "user" VALUES ('ana')`)
+    await new ClaudePlans1798862400000().up(runner)
     await runner.release()
     const encryption = randomBytes(32).toString('base64')
     const config = {
       get: (name: string) =>
-        ({ 'agentAccounts.encryptionKeys': encryption, 'agentAccounts.openaiApiUrl': providerUrl })[name],
+        ({
+          'agentAccounts.encryptionKeys': encryption,
+          'agentAccounts.openaiApiUrl': providerUrl,
+          'agentAccounts.types': ['claude-plan'],
+        })[name],
     } as unknown as TypedConfigService
     keys = new AgentKeysService(db, config, new OpenAiClient())
     redis = new Redis({ host: process.env.REDIS_HOST, port: Number(process.env.REDIS_PORT || 6379) })
@@ -163,6 +170,48 @@ describeWithServices('model relay (real PostgreSQL and Redis, a provider on loca
       ...init,
       headers: { 'content-type': 'application/json', authorization: `Bearer ${key}`, ...init.headers },
     })
+
+  it('uses only the selected Claude model and plan at the Messages endpoint across replicas', async () => {
+    const send = sending.sendToProvider
+    const destinations: string[] = []
+    const probe = jest.spyOn(sending, 'sendToProvider').mockImplementation(async (request) => {
+      const url = new URL(request.url)
+      destinations.push(url.origin + url.pathname)
+      return send({ ...request, url: providerUrl + url.pathname.slice(3) })
+    })
+    const token = 'sk-ant-oat01-local-fixture'
+    const model = 'claude-sonnet-4-6'
+    const actor = ana as OrganizationAuthContext
+    try {
+      reply = (res) => res.writeHead(200).end(JSON.stringify({ data: [{ id: model }, { id: 'other' }] }))
+      const { id } = await keys.saveClaude(actor, { scope: 'organization', label: 'Team' }, token)
+      key = await keys.issue(actor, box, { credential_id: id, account: 'claude-plan', agent: 'claude', model })
+      const call = (selected: string) =>
+        ask(
+          {
+            body: JSON.stringify({ model: selected, messages: [] }),
+            headers: { 'anthropic-beta': 'claude-code-20250219' },
+          },
+          bases[1],
+          '/messages',
+        )
+      expect((await call('other')).status).toBe(403)
+      expect((await ask()).status).toBe(404)
+      reply = (res) => res.writeHead(200, { 'content-type': 'text/event-stream' }).end('data: {}\\n\\n')
+      expect(await (await call(model)).text()).toBe('data: {}\\n\\n')
+      expect(destinations).toEqual(['https://api.anthropic.com/v1/models', 'https://api.anthropic.com/v1/messages'])
+      expect(received[1].headers).toMatchObject({
+        authorization: 'Bearer ' + token,
+        'anthropic-beta': 'claude-code-20250219',
+      })
+      expect(received[1].headers).not.toHaveProperty('x-api-key')
+      await keys.remove(actor, id, true)
+      expect((await call(model)).status).toBe(401)
+      expect(received).toHaveLength(2)
+    } finally {
+      probe.mockRestore()
+    }
+  })
 
   describe('named billing and recovery', () => {
     const json = { 'content-type': 'application/json' }

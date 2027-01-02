@@ -27,6 +27,7 @@ import {
 } from '../agent-accounts/agent-accounts.service'
 import { fill, type Format, FORMATS, keyProvider } from '../agent-accounts/key-providers'
 import { openAiRequest } from '../agent-accounts/openai.client'
+import { CLAUDE_PLAN, claudePlan } from '../agent-accounts/claude-plan'
 import { AgentKeysService, type NamedGrant } from '../agent-accounts/agent-keys.service'
 import { namedRequest } from './named-request'
 import { type ProviderRequest, sendToProvider } from '../agent-accounts/provider-request'
@@ -324,8 +325,8 @@ const boxKey = ({ authorization, 'x-api-key': plain }: IncomingMessage['headers'
   /^Bearer (.+)$/.exec(authorization ?? '')?.[1] ?? String(plain ?? '')
 
 /** Where a request goes with which credential, or `404` when this account does not serve the path. */
-function route(provider: Provider, path: RelayPath): Route {
-  const keyed = keyProvider(provider)
+function route(provider: Provider | typeof CLAUDE_PLAN, path: RelayPath): Route {
+  const keyed = provider === CLAUDE_PLAN ? claudePlan : keyProvider(provider)
   const unknown = () => new NotFoundException('This account does not serve this request.')
   if (!keyed) {
     if (path !== '/responses' && path !== '/models') throw unknown()

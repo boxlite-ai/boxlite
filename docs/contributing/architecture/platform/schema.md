@@ -253,6 +253,8 @@ then point at an id that no longer resolves.
 | `organization_role_assignment_invitation`| `roleId`                     | `organization_role.id`         | foreign key | `NO ACTION` |
 | `agent_account`                          | `org_id`                     | `organization.id`              | foreign key | `CASCADE` |
 | `agent_account_attempt`                  | `org_id`                     | `organization.id`              | foreign key | `CASCADE` |
+| `agent_claude_policy`                    | `org_id`                     | `organization.id`              | foreign key | `CASCADE` |
+| `agent_key`                              | `user_id`                    | `user.id`                      | foreign key | `CASCADE` |
 | `agent_key`                              | `org_id`                     | `organization.id`              | foreign key | `CASCADE` |
 | `agent_key`                              | `org_id`, `user_id`          | `organization_user` (PK)       | foreign key | `CASCADE` |
 | `agent_key_grant`                        | `org_id`, `user_id`          | `organization_user` (PK)       | foreign key | `CASCADE` |
@@ -711,6 +713,15 @@ The row of a deleted Box stays, so the API deletes its key when the deletion is 
 stores a named encrypted credential, provider model list and optional allowlist. Organization keys have
 a null `user_id`, while personal keys reference their owner's membership. Names and the single default
 are unique within each organization, owner and provider.
+
+[Claude subscriptions](../../../../apps/api/src/migrations/pre-deploy/1798862400000-claude-plans-migration.ts)
+use the same encrypted storage. A personal `claude-plan` has a user and a null `org_id`.
+It follows the user across organizations, with unique labels per user. A shared subscription belongs to one organization.
+`expires_at` is unknown for imported tokens. Other providers always require an organization.
+
+`agent_claude_policy.personal_only` prevents members from using organization subscriptions.
+Turning this on revokes grants containing a shared subscription, including fallback entries.
+Removing or replacing a personal subscription revokes its grants in every organization.
 
 `agent_key_grant` ties a Box to its launcher's membership, a hashed relay key, an agent, a model and approved key IDs.
 The zero-based position identifies the payer in that list.

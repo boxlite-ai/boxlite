@@ -13,6 +13,7 @@ import type { TypedConfigService } from '../config/typed-config.service'
 import { AgentConsole1798000000000 } from '../migrations/pre-deploy/1798000000000-agent-console-migration'
 import { AddAgentAccountsAndStarts1798210800000 } from '../migrations/pre-deploy/1798210800000-add-agent-accounts-and-starts-migration'
 import { AddAgentKeys1798502400000 } from '../migrations/pre-deploy/1798502400000-add-agent-keys-migration'
+import { ClaudePlans1798862400000 } from '../migrations/pre-deploy/1798862400000-claude-plans-migration'
 import { OrganizationResourceActionGuard } from '../organization/guards/organization-resource-action.guard'
 import { AgentModelService } from '../agent-model/agent-model.service'
 import { BoxModels } from '../agent-model/box-models.service'
@@ -84,6 +85,8 @@ describeIfDatabase('named agent keys', () => {
     jest.spyOn(api, 'models').mockResolvedValue(['gpt-6', 'gpt-5'])
     await new AgentAccountsService(db, config, api).connectKey(ana, 'openai', 'personal-before-migration')
     await migration.up(runner)
+    await db.query(`CREATE TABLE "user"(id varchar PRIMARY KEY); INSERT INTO "user" VALUES ('ana'), ('ben')`)
+    await new ClaudePlans1798862400000().up(runner)
     await runner.release()
     service = new AgentKeysService(db, config, api)
   })
@@ -131,6 +134,91 @@ describeIfDatabase('named agent keys', () => {
       await app.close()
     }
   }
+
+  describe('managed Claude plans', () => {
+    const personal = { scope: 'personal', label: 'My Claude' } as const
+    const team = { ...personal, scope: 'organization' } as const
+    const model = 'claude-sonnet-4-6'
+    const use = (credential_id: string) => ({ credential_id, model, account: 'claude-plan' as const, agent: 'claude' })
+    const token = 'sk-ant-oat01-fixture'
+    const types = values['agentAccounts.types']
+    beforeEach(async () => {
+      values['agentAccounts.types'] = ['claude-plan']
+      jest.spyOn(provider, 'keyModels').mockResolvedValue([model])
+      await db.query('DELETE FROM agent_claude_policy')
+    })
+    afterEach(() => {
+      values['agentAccounts.types'] = types
+      jest.mocked(provider.keyModels).mockRestore()
+    })
+
+    it('uses one sealed personal connection across organizations, then revokes both Boxes', async () => {
+      const other = { ...ana, organizationId: randomUUID() }
+      await db.query('INSERT INTO organization(id) VALUES ($1)', [other.organizationId])
+      await db.query(`INSERT INTO organization_user VALUES ($1,'ana','owner')`, [other.organizationId])
+      await db.query(`INSERT INTO box(id,"organizationId") VALUES ('other',$1)`, [other.organizationId])
+      const { id } = await service.saveClaude(ana, personal, token, true)
+      const listing = await service.list(other)
+      expect(listing.items).toMatchObject([
+        { id, scope: 'personal', models: { claude: [model] }, expires_at: expect.any(String) },
+        { provider: 'claude-plan', status: 'none' },
+      ])
+      expect(JSON.stringify(listing)).not.toContain(token)
+      expect((await db.query('SELECT credential FROM agent_key'))[0].credential).not.toContain(token)
+      expect((await service.list(ben)).items).toHaveLength(1)
+      await expect(service.prepare(ben, use(id))).rejects.toMatchObject({ status: 409 })
+      await expect(service.prepare(ana, { ...use(id), agent: 'codex' })).rejects.toMatchObject({ status: 409 })
+      const a = hash(await service.issue(ana, 'box', use(id)))
+      const b = hash(await service.issue(other, 'other', use(id)))
+      expect(await service.resolve(a)).toMatchObject({ organizationId: org, credential: { token } })
+      expect(await service.resolve(b)).toMatchObject({ organizationId: other.organizationId, credential: { token } })
+      expect(await service.get(ben, 'box')).toEqual({
+        label: 'Workspace owner',
+        scope: 'personal',
+        switched: false,
+        status: 'active',
+      })
+      await expect(service.remove(ben, id, true)).rejects.toMatchObject({ status: 404 })
+      await service.remove(other, id, true)
+      expect(await service.resolve(a)).toBeUndefined()
+      expect(await service.resolve(b)).toBeUndefined()
+      expect(await db.query('SELECT 1 FROM agent_key_grant')).toHaveLength(0)
+    })
+
+    it('requires a signed-in owner to share, blocks policy violations and never silently reactivates a grant', async () => {
+      await expect(service.saveClaude(ben, team, token)).rejects.toMatchObject({ status: 403 })
+      await expect(
+        service.saveClaude({ ...ana, apiKey: {} } as OrganizationAuthContext, team, token),
+      ).rejects.toMatchObject({ status: 403 })
+      expect(provider.keyModels).not.toHaveBeenCalled()
+      const { id } = await service.saveClaude(ana, team, token)
+      const account = (await service.list(ben)).items[0]
+      expect(account).toMatchObject({ scope: 'organization', models: { claude: [model] } })
+      expect(account).not.toHaveProperty('expires_at')
+      const grant = hash(await service.issue(ben, 'box', use(id)))
+      expect(await service.resolve(grant)).toMatchObject({ userId: 'ben' })
+      await expect(service.setClaudePolicy(ben, true)).rejects.toMatchObject({ status: 403 })
+      await service.setClaudePolicy(ana, true)
+      expect(await service.resolve(grant)).toBeUndefined()
+      expect((await service.list(ana)).items[0].models).toEqual({})
+      await expect(service.prepare(ben, use(id))).rejects.toMatchObject({ status: 409 })
+      await service.setClaudePolicy(ana, false)
+      expect(await service.resolve(grant)).toBeUndefined()
+    })
+
+    it('denies expired, disabled and replaced credentials and keeps explicit renewal in scope', async () => {
+      const { id } = await service.saveClaude(ana, personal, token)
+      const key = hash(await service.issue(ana, 'box', use(id)))
+      await db.query('UPDATE agent_key SET expires_at=now() WHERE id=$1', [id])
+      expect(await service.resolve(key)).toBeUndefined()
+      await expect(service.prepare(ana, use(id))).rejects.toMatchObject({ status: 409 })
+      await expect(service.saveClaude(ana, { ...team, id }, token)).rejects.toMatchObject({ status: 404 })
+      await service.saveClaude(ana, { ...personal, id }, token, true)
+      expect(await service.resolve(key)).toBeUndefined()
+      values['agentAccounts.types'] = []
+      await expect(service.prepare(ana, use(id))).rejects.toMatchObject({ status: 409 })
+    })
+  })
 
   it('accepts a named key over HTTP, rejects invalid changes, and never returns the secret', async () => {
     await withKeyApi(async (url, as) => {
