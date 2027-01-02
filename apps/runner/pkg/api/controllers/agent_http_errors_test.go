@@ -25,6 +25,16 @@ func TestAgentRespondRejectsMalformedEnvelopeBeforeLookup(t *testing.T) {
 	})
 	for _, tc := range []struct{ name, body, message string }{
 		{"truncated envelope", `{"response":{"type":"answer","text":"yes"}`, "incomplete JSON object"},
+		{"truncated after comma", `{"response":{"type":"answer","text":"yes"},`, "incomplete JSON object"},
+		{"truncated key", `{"respo`, "incomplete JSON object"},
+		{"truncated before colon", `{"response"`, "incomplete JSON object"},
+		{"truncated before value", `{"response":`, "incomplete JSON object"},
+		{"truncated nested value", `{"response":{"type":"answer"`, "incomplete JSON object"},
+		{"truncated string value", `{"response":{"type":"ans`, "incomplete JSON object"},
+		{"unexpected field", `{"bogus":1}`, "unexpected or duplicate field"},
+		{"duplicate field", `{"response":{"type":"answer","text":"yes"},"response":{"type":"answer","text":"no"}}`, "unexpected or duplicate field"},
+		{"malformed value", `{"response":tru}`, "invalid JSON value"},
+		{"trailing JSON", `{"response":{"type":"answer","text":"yes"}} extra`, "unexpected trailing JSON"},
 		{"missing type", `{"response":{"approved":false}}`, "missing or invalid type"},
 		{"non-string type", `{"response":{"type":true,"text":"yes"}}`, "missing or invalid type"},
 	} {

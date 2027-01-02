@@ -49,6 +49,21 @@ func agentJSONReadError(err error, message string) error {
 	return errors.New(message)
 }
 
+func isTruncatedJSONError(err error) bool {
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+	var syntax *json.SyntaxError
+	return errors.As(err, &syntax) && syntax.Error() == "unexpected end of JSON input"
+}
+
+func agentJSONObjectError(err error, message string) error {
+	if isTruncatedJSONError(err) {
+		message = "incomplete JSON object"
+	}
+	return agentJSONReadError(err, message)
+}
+
 // Read only the declared keys. Keep arbitrary JSON payloads as bytes so
 // numbers and nested fields survive the trip to the SDK.
 func readAgentObject(r io.Reader, keys ...string) (map[string]json.RawMessage, error) {
@@ -61,11 +76,11 @@ func readAgentObject(r io.Reader, keys ...string) (map[string]json.RawMessage, e
 		token, err := dec.Token()
 		key, ok := token.(string)
 		if err != nil || !ok || !slices.Contains(keys, key) || fields[key] != nil {
-			return nil, agentJSONReadError(err, "unexpected or duplicate field")
+			return nil, agentJSONObjectError(err, "unexpected or duplicate field")
 		}
 		var value json.RawMessage
 		if err := dec.Decode(&value); err != nil || !utf8.Valid(value) {
-			return nil, agentJSONReadError(err, "invalid JSON value")
+			return nil, agentJSONObjectError(err, "invalid JSON value")
 		}
 		fields[key] = value
 	}
