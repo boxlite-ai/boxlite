@@ -100,7 +100,7 @@ func TestPollDeclaresCompiledCapabilities(t *testing.T) {
 		t.Fatalf("jobs = %v, want none", jobs)
 	}
 
-	const want = "filestore,direct-create-v1,volume-mount-options,sync-exec,checkpoint-migration,extended-outbound,box-resize,runtime-mounts"
+	const want = "filestore,direct-create-v1,volume-mount-options,sync-exec,checkpoint-migration-v2,extended-outbound,box-resize,runtime-mounts"
 	if got := <-declared; got != want {
 		t.Fatalf("poll capabilities = %q, want %q", got, want)
 	}
@@ -150,5 +150,22 @@ func TestPollWithoutCapabilitiesOmitsTheParameter(t *testing.T) {
 	req := <-requested
 	if got := req.URL.Query().Get("capabilities"); got != "" {
 		t.Fatalf("capabilities = %q, want the parameter omitted", got)
+	}
+}
+
+func TestMigrationStartupUsesAdvertisedCapabilities(t *testing.T) {
+	current := &Service{capabilities: dto.CompiledCapabilities()}
+	older := &Service{capabilities: []string{"checkpoint-migration"}}
+	for _, kind := range []apiclient.JobType{
+		apiclient.JOBTYPE_EXPORT_BOX, apiclient.JOBTYPE_IMPORT_BOX,
+		apiclient.JOBTYPE_ROLLBACK_EXPORT_BOX, apiclient.JOBTYPE_ROLLBACK_IMPORT_BOX,
+		apiclient.JOBTYPE_DISCARD_EXPORTED_BOX,
+	} {
+		if !current.canRecover(kind) {
+			t.Errorf("current runner skipped %s on startup", kind)
+		}
+		if older.canRecover(kind) {
+			t.Errorf("old protocol accepted %s on startup", kind)
+		}
 	}
 }

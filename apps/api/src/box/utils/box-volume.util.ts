@@ -5,6 +5,23 @@
  */
 
 import type { BoxVolume, BoxVolumeFilestoreRef } from '../dto/box.dto'
+import type { FilestoreInstanceResolver } from '../services/filestore-instance.resolver'
+
+export async function resolveBoxVolumes(
+  volumes: BoxVolume[],
+  resolver: FilestoreInstanceResolver,
+): Promise<BoxVolume[]> {
+  if (!volumes?.length) return volumes
+  return Promise.all(
+    volumes.map(async (volume) => {
+      const dispatch = boxVolumeForDispatch(volume)
+      if (!volume.filestore) return dispatch
+      const { instance } = volume.filestore
+      const target = await resolver.resolve(instance, 'configured')
+      return { ...dispatch, filestore: { instance, ...target } }
+    }),
+  )
+}
 
 /**
  * Canonicalizes spellings accepted by the old Runner `filepath.Join` path:

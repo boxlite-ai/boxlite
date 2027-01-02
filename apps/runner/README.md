@@ -1218,9 +1218,11 @@ read-only mount cannot create the volume directory.
   no longer exists would wedge the instance's reclaim forever. Startup removes
   that state once, before the runner can dispatch anything: records naming no
   local Box are pruned and the orphan cleanup that follows reclaims the mounts
-  they kept mounted, honoring the cleanup's dry-run mode. A refused runtime
-  listing keeps every record, and the prune never runs mid-flight, where a
-  record could belong to a create that has not reached the runtime yet.
+  they kept mounted, honoring the cleanup's dry-run mode. A checkpoint keeps
+  its native candidate name. The Runner also retains the public Box ID's
+  record while the published native ID exists in the runtime or on disk.
+  If the runtime listing or checkpoint journal is unreadable, the Runner
+  skips pruning. Pruning only runs before dispatch.
 
 ### Runner/API version skew
 
@@ -1258,8 +1260,8 @@ secrets, authorization headers, SQL parameters or job payloads.
 ### Troubleshooting
 
 Start returns Filestore preparation errors, including target mismatches, before
-starting the box, and the `START_BOX` job reports that failure. Object-storage-
-only boxes retain the existing fallback: mount replay failures are logged and
+starting the box, and the `START_BOX` job reports that failure. For an
+object-storage-only Box that has never migrated, mount replay failures are logged and
 Start proceeds, so a box started while object storage is unreachable can show an
 empty guest directory; stop it, restore connectivity, and start it again. NFS
 `hard` mounts block I/O while the network is down.
@@ -1657,31 +1659,87 @@ terminal job status; a rejected callback leaves it for replay. Cleanup removes
 the large archive while retaining a small record that prevents a late export
 job from capturing the changed source again.
 
-Before a forced stop, an `EXPORT_BOX` job with `checkImageAt` reads the running
-Box's recorded image digest and effective export mounts. The Runner checks the
-same mount fields as the importer. Host paths stay local.
+#### Same Box migration
 
-| Source | Result |
+Both Runners advertise `checkpoint-migration-v2` on heartbeat and poll.
+Startup replay sends the binary's capabilities on the job list and the
+individual job read. A replacement Runner needs the same migration protocol,
+mount options and outbound networking support as the job requires.
+
+A running Box first receives an `EXPORT_BOX` check with `checkImageAt`.
+The eventual drain stop rechecks the native disk ID, pin, mounts and target
+check expiry. Stopped Boxes go directly to export.
+
+| Source evidence | Runner action |
 | --- | --- |
-| Missing original digest | Empty pin blocks stop |
-| No mounts | `agentMounts: none` skips tool preparation |
-| Supported platform layout | `agentMounts: required` requests preparation |
-| Other mounts | `agentMounts: unsupported` blocks stop |
+| Pending App Snapshot restore | Keep the source even if its disk is marked initialized. Complete recovery before retrying migration |
+| Recorded image digest or pinned reference | Keep the original pin even if the local tag points to a different build |
+| Tag and verified local restart configuration | Pin the cached build without looking up the tag remotely |
+| Pin without local configuration | Probe the destination for that exact build and require it before import |
+| Unresolved tag or unrecognized bind | Retain the source and report the block |
+| GCS, S3 or Filestore binding | Match the configured backend, local root, volume ID, guest path, subpath and write access |
+| Secret binding | Check the expected names locally. Deliver values separately on the winning import claim |
+| Platform tools | Require the destination's own Agent directory |
 
-`checkpoint-migration` advertises protocol support. For Agent mounts an
-`IMPORT_BOX` probe with `checkAgentsFor` names the source check or export job.
-The destination checks its managed Agent directory, including the Codex
-and OpenCode subdirectories, before returning `agentsReady`. This probe
-downloads no disk and authorizes no Box.
+An immutable reference can name a multi-platform OCI index. The Runner
+keeps that pin and checks that the index selects the cached manifest for
+its Linux architecture. The destination uses the same check during
+preflight and import when it must obtain the image.
 
-After stop, `EXPORT_BOX` validates the actual source again before capture.
-Its receipt includes the source native ID and sets `requiresAgents` when
-the destination must supply the Agent directory.
+For a writable GCS or S3 subpath, an older source may bind the subdirectory
+directly. The source matches the full path against its own volume root and
+the authorized subpath. The destination always binds its own volume root
+and supplies the subpath separately.
 
-`IMPORT_BOX` uses
-the checkpoint restore journal in create mode and returns the operation ID,
-sequence and target native ID. Both jobs require the `checkpoint-migration`
-poll capability.
+An `IMPORT_BOX` probe with `checkAgentsFor` names the source check or
+export job. It tests requested prerequisites and returns `agentsReady`.
+It receives no secret values or credentials and imports no disk.
+
+The flattened `disk.qcow2` includes the base filesystem and the Box's
+changes. The private migration manifest carries verified image defaults
+for the entrypoint, arguments, user, working directory, environment and
+exposed ports. If the source lacks those defaults, `requiresImage` tells
+the destination to obtain them from the pinned image.
+
+After checking the archive checksum and pinned image, native import stages
+`runner-restart.json` beside the disk directory. An ordinary archive
+import ignores the private defaults.
+
+Restart reads those defaults and applies the Box's own settings. The
+next migration can carry them again, even with an empty image cache and
+an unreachable registry.
+
+Offline restart applies to the moved Box. A native clone gets a new home
+without these settings. Its first start needs access to the pinned image
+when the destination image cache is empty.
+
+After stop, `EXPORT_BOX` checks the actual source again. Native export
+omits host mounts and secret bindings before writing the manifest.
+The receipt identifies the native disk and any Agent or restart-image
+requirements.
+
+`IMPORT_BOX` reconstructs mounts under the destination's root and injects
+secrets through the private native restore call. The restore journal
+records the authorized bindings and operation identity. Only the local
+runtime receives the secret values.
+
+Import and replay check the original bindings. On start and subsequent
+migrations, the Runner compares the API's current volume list with the
+native disk's committed mounts, including directories added after creation.
+For example, after removing the last volume the API omits the list. The
+Runner rejects that omission if the disk still declares a volume.
+
+Start checks the volume roots, permissions and subpaths, including for
+object storage. The API can refresh the server address of the same
+Filestore instance. Mount changes leave the original import journal intact.
+
+Failure retains the disk for retry. Rollback and source discard
+release the matching Box's mount
+record only after confirming disk removal. Shared roots follow normal
+reference-based reclamation.
+
+The [drain procedure](../../docs/contributing/architecture/platform/api.md#drain-a-runner)
+covers rollout, retries, ownership and cleanup.
 
 Provision both OpenCode and Codex on the destination. Drain accepts the
 direct read-only bind of `/opt/boxlite/agents` and older read-only snapshots
@@ -1734,10 +1792,24 @@ Canceling before import leaves any same-named Box untouched. If the runtime
 drops its row first, a retry reclaims only the recorded ID's directory.
 A newer disk for the same public Box remains intact.
 
-Run `make test:integration:runner FILTER='^TestMigrationNativeDiskAcrossIndependentRunners$'`
+Run `make test:integration:runner FILTER=TestMigrationNativeDiskAcrossIndependentRunners`
 from the repository root on a host that supports the native runtime. The test
 compares disk digests across two Runner homes, replays the import, then checks
 source cleanup and target rollback without starting a guest.
+
+On a virtualization host, run the migration suite.
+
+```sh
+BOXLITE_TEST_MIGRATION_VM=1 make test:integration:runner \
+  GOTEST_FILTER="-run 'Test(Drain|Migration|Checkpoint|LegacyAgent)' -v"
+```
+
+The [local test registry](../../src/boxlite/tests/README.md#test_registries--the-local-registry)
+records Alpine on first use.
+
+The tests boot guests in separate Runner homes.
+They use temporary directories and mount probes in place of live cloud storage
+to check subpath isolation, read-only access and persistent writes.
 
 Checkpoint downloads stay under the fixed
 `<BOXLITE_HOME_DIR>/work/checkpoints/<checkpoint-id>/` root, in a private

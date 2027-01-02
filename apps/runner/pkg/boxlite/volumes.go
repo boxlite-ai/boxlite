@@ -1911,10 +1911,8 @@ func (c *Client) RecoverVolumeMounts(ctx context.Context) {
 	c.CleanupOrphanedVolumeMounts(ctx)
 }
 
-// localVolumeBoxIDs collects every Box identity the local runtime or its disk
-// still knows: runtime IDs and names (records are keyed by the public ID,
-// which checkpoint publishing keeps as the name), plus the box directories
-// under the home dir. A record naming none of these has no owner anywhere.
+// A published checkpoint keeps its candidate name. Its public ID owns
+// the volume record while the corresponding native Box or directory exists.
 func (c *Client) localVolumeBoxIDs(ctx context.Context) (map[string]bool, error) {
 	live, err := c.runtimeBoxIDs(ctx)
 	if err != nil {
@@ -1924,15 +1922,21 @@ func (c *Client) localVolumeBoxIDs(ctx context.Context) (map[string]bool, error)
 		return live, nil
 	}
 	entries, err := os.ReadDir(filepath.Join(c.homeDir, "boxes"))
-	if err != nil {
-		if os.IsNotExist(err) {
-			return live, nil
-		}
+	if err != nil && !os.IsNotExist(err) {
 		return nil, err
 	}
 	for _, entry := range entries {
 		if entry.IsDir() {
 			live[entry.Name()] = true
+		}
+	}
+	bindings, err := c.checkpointOperations().Bindings()
+	if err != nil {
+		return nil, err
+	}
+	for target, id := range bindings {
+		if id != "" && live[id] {
+			live[target] = true
 		}
 	}
 	return live, nil
@@ -1952,9 +1956,7 @@ func (c *Client) runtimeBoxIDs(ctx context.Context) (map[string]bool, error) {
 	return liveBoxIDSet(infos), nil
 }
 
-// liveBoxIDSet folds runtime box infos into the liveness set the prune
-// consults: records are keyed by the public ID, which checkpoint publishing
-// keeps as the name, so both identifiers count as live.
+// Count both native IDs and names before resolving published checkpoint IDs.
 func liveBoxIDSet(infos []boxlite.BoxInfo) map[string]bool {
 	live := make(map[string]bool, len(infos)*2)
 	for _, info := range infos {

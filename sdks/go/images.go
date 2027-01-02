@@ -123,6 +123,14 @@ func (r *Runtime) Images() (*Images, error) {
 
 // Pull pulls an image and returns metadata about the cached result.
 func (i *Images) Pull(ctx context.Context, reference string) (*ImagePullResult, error) {
+	return i.pullImage(ctx, reference, func(handle *C.CBoxliteImageHandle, ref *C.char, data unsafe.Pointer, out *C.CBoxliteError) C.enum_BoxliteErrorCode {
+		return C.boxlite_image_pull(handle, ref, C.cbImagePull(), data, out)
+	})
+}
+
+type submitImagePull func(*C.CBoxliteImageHandle, *C.char, unsafe.Pointer, *C.CBoxliteError) C.enum_BoxliteErrorCode
+
+func (i *Images) pullImage(ctx context.Context, reference string, submit submitImagePull) (*ImagePullResult, error) {
 	if i == nil || i.handle == nil {
 		return nil, closedImagesError()
 	}
@@ -135,7 +143,7 @@ func (i *Images) Pull(ctx context.Context, reference string) (*ImagePullResult, 
 	h := registerHandleForDispatch(cgo.NewHandle(ch))
 
 	var cerr C.CBoxliteError
-	code := C.boxlite_image_pull(i.handle, cReference, C.cbImagePull(), handleToPtr(h), &cerr)
+	code := submit(i.handle, cReference, handleToPtr(h), &cerr)
 	if code != C.Ok {
 		deleteHandleForDispatch(h)
 		return nil, freeError(&cerr)

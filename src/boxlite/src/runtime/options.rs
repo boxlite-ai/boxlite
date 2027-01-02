@@ -2114,6 +2114,7 @@ pub struct BoxArchive {
     path: PathBuf,
     import_policy: ArchiveImportPolicy,
     pub(crate) restore_key: Option<String>,
+    pub(crate) runner_bindings: Option<Box<BoxOptions>>,
 }
 
 impl BoxArchive {
@@ -2127,6 +2128,7 @@ impl BoxArchive {
             path: path.into(),
             import_policy: ArchiveImportPolicy::Trusted,
             restore_key: None,
+            runner_bindings: None,
         }
     }
 
@@ -2142,6 +2144,7 @@ impl BoxArchive {
             path: path.into(),
             import_policy: ArchiveImportPolicy::UntrustedRemote,
             restore_key: None,
+            runner_bindings: None,
         }
     }
 
@@ -2153,9 +2156,14 @@ impl BoxArchive {
     /// Bind a trusted local Runner import to its restore operation.
     #[cfg(feature = "runner-internal")]
     #[doc(hidden)]
-    pub fn for_runner_restore(path: impl Into<PathBuf>, key: String) -> Self {
+    pub fn for_runner_restore(
+        path: impl Into<PathBuf>,
+        key: String,
+        bindings: Option<BoxOptions>,
+    ) -> Self {
         Self {
             restore_key: Some(key),
+            runner_bindings: bindings.map(Box::new),
             ..Self::new(path)
         }
     }

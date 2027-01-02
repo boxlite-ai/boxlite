@@ -9,27 +9,34 @@ import { randomUUID } from 'node:crypto'
 import { DataSource, Repository } from 'typeorm'
 import { CustomNamingStrategy } from '../../common/utils/naming-strategy.util'
 import { Box } from '../entities/box.entity'
+import { Volume } from '../entities/volume.entity'
+import { VolumeState } from '../enums/volume-state.enum'
 import { BoxLastActivity } from '../entities/box-last-activity.entity'
 import { BoxMigration } from '../entities/box-migration.entity'
 import { Runner } from '../entities/runner.entity'
 import { BoxCheckpointState } from '../entities/box-checkpoint-state.entity'
 import { BoxEvents } from '../constants/box-events.constants'
+import { BoxStateUpdatedEvent } from '../events/box-state-updated.event'
 import { RunnerState } from '../enums/runner-state.enum'
 import { JobStatus } from '../enums/job-status.enum'
 import { BoxMigrationJobReceiver } from '../services/box-migration-job-receiver.service'
 import { BoxRepository } from '../repositories/box.repository'
 import { BoxMigrationService } from '../services/box-migration.service'
 import { BoxService } from '../services/box.service'
+import { UsageService } from '../../usage/services/usage.service'
 import { BoxUsagePeriod } from '../../usage/entities/box-usage-period.entity'
 import { BoxUsagePeriodArchive } from '../../usage/entities/box-usage-period-archive.entity'
 import { RunnerService } from '../services/runner.service'
 import { JobService } from '../services/job.service'
+import { SecretCredentialService } from '../services/secret-credential.service'
+import { AddSecretCredential1794873600000 } from '../../migrations/pre-deploy/1794873600000-add-secret-credential-migration'
 import { JobStateHandlerService } from '../services/job-state-handler.service'
 import { Job } from '../entities/job.entity'
 import { BoxDesiredState } from '../enums/box-desired-state.enum'
 import { BoxMigrationState } from '../enums/box-migration-state.enum'
 import { BoxState } from '../enums/box-state.enum'
 import { JobType } from '../enums/job-type.enum'
+import { ResourceType } from '../enums/resource-type.enum'
 import { expireMigrationProbes } from '../utils/runner-migration'
 import { BoxMigrationManager } from './box-migration.manager'
 
@@ -70,6 +77,7 @@ describeIfDatabase('BoxMigrationManager import submission (integration, single-c
       schema: schemaName,
       entities: [
         Box,
+        Volume,
         BoxLastActivity,
         BoxMigration,
         Job,
@@ -96,10 +104,16 @@ describeIfDatabase('BoxMigrationManager import submission (integration, single-c
     await dataSource.synchronize()
     await dataSource.query('CREATE TABLE agent_terminal (box_id varchar PRIMARY KEY)')
     await createProxySchema(dataSource)
+    const runner = dataSource.createQueryRunner()
+    try {
+      await new AddSecretCredential1794873600000().up(runner)
+    } finally {
+      await runner.release()
+    }
     boxes = dataSource.getRepository(Box)
     migrations = dataSource.getRepository(BoxMigration)
     jobs = dataSource.getRepository(Job)
-    observer = await new DataSource({ ...dataSource.options, entities: [] } as any).initialize()
+    observer = await new DataSource(dataSource.options).initialize()
   })
 
   afterAll(async () => {
@@ -133,7 +147,7 @@ describeIfDatabase('BoxMigrationManager import submission (integration, single-c
         id,
         draining: id === drainingRunnerId,
         state: RunnerState.READY,
-        capabilities: ['checkpoint-migration'],
+        capabilities: ['checkpoint-migration-v2', 'volume-mount-options', 'filestore'],
       })
       await dataSource.getRepository(Runner).insert(runner)
     }
@@ -241,7 +255,7 @@ describeIfDatabase('BoxMigrationManager import submission (integration, single-c
   })
 
   /** A parked box with a migration already waiting to be imported. */
-  async function parked(name = 'pool-import'): Promise<Box> {
+  async function parked(name = 'pool-import', options: Partial<Box> = {}): Promise<Box> {
     const box = new Box('us', name)
     box.organizationId = organizationId
     box.osUser = 'boxlite'
@@ -249,6 +263,7 @@ describeIfDatabase('BoxMigrationManager import submission (integration, single-c
     box.state = BoxState.STOPPED
     box.desiredState = BoxDesiredState.STOPPED
     box.pending = false
+    Object.assign(box, options)
     await boxes.insert(box)
 
     const repo = new BoxRepository(dataSource, {} as any, {} as any)
@@ -262,15 +277,23 @@ describeIfDatabase('BoxMigrationManager import submission (integration, single-c
    * `RunnerService.getRandomAvailableRunner` does), and the real JobService writes
    * through that transaction. An independent observer checks notification visibility.
    */
-  function makeManager(): BoxMigrationManager {
+  function makeManager(settings: Record<string, unknown> = {}, db = dataSource): BoxMigrationManager {
     const runnerService = {
       findAvailableRunners: async () =>
-        dataSource.getRepository(Runner).find({ where: { draining: false }, order: { id: 'ASC' } }),
+        db.getRepository(Runner).find({ where: { draining: false }, order: { id: 'ASC' } }),
     } as any
     const jobService = makeJobService()
-    const configService = { get: () => 'gs://test-bucket/checkpoints/' } as any
-    const receiver = new BoxMigrationJobReceiver(dataSource, { invalidateAndWait: jest.fn() } as any)
-    return new BoxMigrationManager(dataSource, runnerService, jobService, receiver, configService)
+    const configService = {
+      get: (key: string) => {
+        if (key === 'checkpoint.archivePrefix') return 'gs://test-bucket/checkpoints/'
+        if (key === 'maxConcurrentMigrationsPerRunner') return settings[key] ?? 2
+        return settings[key]
+      },
+    } as any
+    const receiver = new BoxMigrationJobReceiver(db, { invalidateAndWait: jest.fn() } as any)
+    return new BoxMigrationManager(db, runnerService, jobService, receiver, configService, {
+      resolve: async () => ({ server: '10.0.0.7', export: '/vol1' }),
+    } as any)
   }
 
   function makeJobService() {
@@ -278,6 +301,7 @@ describeIfDatabase('BoxMigrationManager import submission (integration, single-c
       jobs,
       { find: async () => [] } as any,
       {
+        del: jest.fn(),
         lpush: async (_queue: string, id: string) => {
           const [row] = await observer.query('SELECT EXISTS (SELECT 1 FROM job WHERE id=$1) AS visible', [id])
           notifications.push(row.visible)
@@ -288,7 +312,11 @@ describeIfDatabase('BoxMigrationManager import submission (integration, single-c
   }
 
   function drainService(prefix = 'gs://test-bucket/checkpoints/') {
-    const configService = { get: () => prefix, getOrThrow: () => 0 }
+    const configService = {
+      get: (key: string) =>
+        key === 'checkpoint.archivePrefix' ? prefix : key === 'volume.storageBackend' ? 'gcs' : undefined,
+      getOrThrow: () => 0,
+    }
     const runnerRepository = dataSource.getRepository(Runner)
     const runnerService = Object.assign(Object.create(RunnerService.prototype), {
       configService,
@@ -429,13 +457,18 @@ describeIfDatabase('BoxMigrationManager import submission (integration, single-c
     expect(await jobs.count()).toBe(0)
   })
 
-  async function confirmImage(box: Box, agentMounts: string | null = 'none') {
+  async function confirmImage(box: Box, agentMounts: string | null = 'none', requiresImage = false) {
     const check = await jobs.findOneByOrFail({ type: JobType.EXPORT_BOX, resourceId: box.id })
     expect(check.getPayload()?.checkImageAt).toBeTruthy()
     await jobs.update(check.id, {
       status: JobStatus.COMPLETED,
       completedAt: new Date(),
-      resultMetadata: JSON.stringify({ pinnedImage: 'alpine@sha256:' + 'b'.repeat(64), agentMounts }),
+      resultMetadata: JSON.stringify({
+        pinnedImage: 'alpine@sha256:' + 'b'.repeat(64),
+        agentMounts,
+        requiresImage,
+        sourceNativeId: 'running-disk',
+      }),
     })
     return check
   }
@@ -525,7 +558,7 @@ describeIfDatabase('BoxMigrationManager import submission (integration, single-c
     const probe = () => jobs.findOneByOrFail({ type: JobType.IMPORT_BOX, status: JobStatus.PENDING })
     const first = await probe()
     expect(first.runnerId).toBe(targetRunnerId)
-    expect(first.getPayload()).toEqual({ checkAgentsFor: source.id })
+    expect(first.getPayload()).toEqual({ checkAgentsFor: source.id, requiresAgents: true })
     await scan()
     expect(await jobs.count()).toBe(2)
     const complete = (job: Job, ready: boolean, completedAt = new Date()) =>
@@ -564,7 +597,10 @@ describeIfDatabase('BoxMigrationManager import submission (integration, single-c
     await service.markBoxesOnDrainingRunners()
     expect(await jobs.countBy({ type: JobType.STOP_BOX })).toBe(1)
     const job = await jobs.findOneByOrFail({ type: JobType.STOP_BOX, resourceId: box.id })
-    expect(job.getPayload()).toMatchObject({ force: true })
+    expect(job.getPayload()).toMatchObject({
+      force: true,
+      source: { sourceNativeId: 'running-disk', pinnedImage: 'alpine@sha256:' + 'b'.repeat(64) },
+    })
     expect(notifications).toEqual([true, true])
     const stopping = await boxes.findOneByOrFail({ id: box.id })
     expect(stopping).toMatchObject({ state: BoxState.STOPPING, desiredState: BoxDesiredState.STOPPED, pending: true })
@@ -584,6 +620,83 @@ describeIfDatabase('BoxMigrationManager import submission (integration, single-c
     await manager.submitMigrationJobs()
     expect(await exports()).toBe(1)
   })
+
+  it.each(['skipped', 'repeated stopping', 'delayed stopping', 'rollover first', 'archived', 'superseded', 'stopped'])(
+    'accounts for a drain stop when %s',
+    async (outcome) => {
+      const box = await running()
+      await recordRun(box, 90)
+      const service = drainService()
+      const events: BoxStateUpdatedEvent[] = []
+      const repo = repository(
+        jest.fn((name, event) => {
+          if (name === BoxEvents.STATE_UPDATED) events.push(event)
+        }),
+      )
+      service.boxRepository = repo
+      const periods = dataSource.getRepository(BoxUsagePeriod)
+      const lease = async () => ({ signal: new AbortController().signal, release: async () => {} })
+      const usage = new UsageService(
+        periods,
+        { waitForLease: lease, acquireLease: lease } as any,
+        repo,
+        { enqueue: jest.fn() } as any,
+        dataSource.getRepository(Runner),
+      )
+      const ledger = () => periods.find({ where: { boxId: box.id }, order: { startAt: 'ASC' } })
+      await service.markBoxesOnDrainingRunners()
+      await confirmImage(box)
+      await service.markBoxesOnDrainingRunners()
+      const stop = await jobs.findOneByOrFail({ type: JobType.STOP_BOX })
+      const [stopping] = events
+      expect(stopping.newState).toBe(BoxState.STOPPING)
+      if (outcome === 'rollover first') await usage.closeAndReopenUsagePeriods()
+      if (outcome !== 'delayed stopping') {
+        await usage.handleBoxStateUpdate(stopping)
+        if (outcome === 'repeated stopping') {
+          await usage.handleBoxStateUpdate(stopping)
+          expect(await ledger()).toHaveLength(2)
+        }
+        expect((await ledger()).at(-1)).toMatchObject({ cpu: 0, endAt: null })
+      }
+      stop.status = outcome === 'stopped' ? JobStatus.COMPLETED : JobStatus.FAILED
+      stop.completedAt = new Date()
+      if (stop.status === JobStatus.FAILED) stop.resultMetadata = JSON.stringify({ drainSkipped: true })
+      await jobs.save(stop)
+      const handler = new JobStateHandlerService(repo, {} as any, {} as any, {} as any, {} as any)
+      await handler.handleJobCompletion(stop)
+      const completed = events[1]
+      if (outcome === 'superseded') {
+        await boxes.update(box.id, { state: BoxState.STOPPED, desiredState: BoxDesiredState.STOPPED })
+      }
+      await usage.handleBoxStateUpdate(completed)
+      if (outcome === 'stopped' || outcome === 'superseded') {
+        expect((await ledger()).at(-1)).toMatchObject({ cpu: 0, endAt: null })
+        return
+      }
+      if (outcome === 'delayed stopping') await usage.handleBoxStateUpdate(stopping)
+      expect(await boxes.findOneByOrFail({ id: box.id })).toMatchObject({
+        state: BoxState.STARTED,
+        desiredState: BoxDesiredState.STARTED,
+        pending: false,
+        runnerId: drainingRunnerId,
+      })
+      const rows = await ledger()
+      expect(rows.at(-1)).toMatchObject({ cpu: box.cpu, endAt: null })
+      if (outcome === 'archived') {
+        await usage.archiveUsagePeriods()
+        expect(await ledger()).toHaveLength(1)
+      } else {
+        for (const [i, row] of rows.slice(1).entries()) {
+          expect(row.startAt).toEqual(rows[i].endAt)
+          expect(row).toMatchObject({ cpu: box.cpu, mem: box.mem, disk: box.disk })
+        }
+      }
+      await service.markBoxesOnDrainingRunners()
+      expect(await jobs.countBy({ type: JobType.EXPORT_BOX, status: JobStatus.PENDING })).toBe(1)
+      expect(await migrations.count()).toBe(0)
+    },
+  )
 
   it('rechecks a target that starts draining after selection and retries after it returns', async () => {
     const box = await running()
@@ -651,7 +764,159 @@ describeIfDatabase('BoxMigrationManager import submission (integration, single-c
     },
   )
 
-  async function exportBox(manager: BoxMigrationManager, box: Box, requiresAgents = false) {
+  describe('migration transfer capacity', () => {
+    it('bounds claimed and queued exports across events and scans while ordinary jobs and cleanup proceed', async () => {
+      const manager = makeManager()
+      const service = makeJobService()
+      const first = await parked('claimed')
+      await manager.submitStoppedBox(first.id)
+      const [claimed] = await service.pollJobs(drainingRunnerId, 1, 1, undefined, ['checkpoint-migration-v2'])
+      expect(claimed.type).toBe(JobType.EXPORT_BOX)
+      await manager.submitStoppedBox((await parked('queued')).id)
+      const waiting = await parked('waiting')
+      await manager.submitStoppedBox(waiting.id)
+      await manager.submitMigrationJobs()
+      expect(await migrations.findOneBy({ boxId: waiting.id })).toMatchObject({
+        state: BoxMigrationState.PENDING_EXPORT,
+        arcPath: '',
+        activeJobId: null,
+        exportJobId: null,
+      })
+      expect(await jobs.count()).toBe(2)
+      const normal = await service.createJob(null, JobType.STOP_BOX, drainingRunnerId, ResourceType.BOX, randomUUID())
+      expect(await service.pollJobs(drainingRunnerId, 1, 1)).toMatchObject([{ id: normal.id }])
+
+      await jobs.update(claimed.id, { status: JobStatus.FAILED, completedAt: new Date() })
+      await manager.submitMigrationJobs()
+      expect(await jobs.countBy({ type: JobType.EXPORT_BOX, status: JobStatus.PENDING })).toBe(2)
+      expect(await jobs.findOneBy({ resourceId: waiting.id })).toMatchObject({ type: JobType.EXPORT_BOX })
+      await manager.submitRollbackJobs()
+      expect(await jobs.countBy({ type: JobType.ROLLBACK_EXPORT_BOX })).toBe(1)
+    })
+
+    it(
+      'defers a second dispatcher while the last slot is uncommitted',
+      async () => {
+        const first = await parked('first')
+        const second = await parked('second')
+        const settings = { maxConcurrentMigrationsPerRunner: 1 }
+        const competing = makeManager(settings, observer)
+        const beforeInsert = jest.fn(() => competing.submitStoppedBox(second.id))
+        dataSource.subscribers.push({ listenTo: () => Job, beforeInsert })
+        try {
+          await makeManager(settings).submitStoppedBox(first.id)
+        } finally {
+          dataSource.subscribers.pop()
+        }
+        expect(beforeInsert).toHaveBeenCalledTimes(1)
+        expect((await jobs.find()).map((job) => job.resourceId)).toEqual([first.id])
+        await dataSource.getRepository(Runner).update(drainingRunnerId, { draining: false })
+        await competing.submitMigrationJobs()
+        expect(await migrations.count()).toBe(0)
+      },
+      SUBMIT_BUDGET_MS,
+    )
+
+    it('shares capacity with a claimed import when the destination starts draining', async () => {
+      const manager = makeManager({ maxConcurrentMigrationsPerRunner: 1 })
+      await exportBox(manager, await parked('inbound'))
+      await manager.submitMigrationJobs()
+      const [claimed] = await makeJobService().pollJobs(targetRunnerId, 1, 1, undefined, ['checkpoint-migration-v2'])
+      expect(claimed.type).toBe(JobType.IMPORT_BOX)
+      await dataSource.getRepository(Runner).update(targetRunnerId, { draining: true })
+      const local = await parked('outbound', { runnerId: targetRunnerId })
+      await repository().markParkedBoxesForExport([targetRunnerId])
+      await manager.submitStoppedBox(local.id)
+      expect(await migrations.findOneByOrFail({ boxId: local.id })).toMatchObject({ activeJobId: null, arcPath: '' })
+      await jobs.update(claimed.id, { status: JobStatus.FAILED, completedAt: new Date() })
+      await manager.submitMigrationJobs()
+      expect(await jobs.findOneBy({ resourceId: local.id })).toMatchObject({ type: JobType.EXPORT_BOX })
+    })
+
+    it('waits before assigning the target sequence and can select another free target', async () => {
+      const manager = makeManager({ maxConcurrentMigrationsPerRunner: 1 })
+      await exportBox(manager, await parked('one'))
+      await manager.submitMigrationJobs()
+      const second = await parked('two')
+      await exportBox(manager, second)
+      await manager.submitMigrationJobs()
+      expect(await migrations.findOneBy({ boxId: second.id })).toMatchObject({
+        state: BoxMigrationState.PENDING_IMPORT,
+        runnerId: null,
+        targetSequence: 0,
+        activeJobId: null,
+      })
+      expect(await dataSource.getRepository(BoxCheckpointState).findOneBy({ boxId: second.id })).toBeNull()
+      const runners = dataSource.getRepository(Runner)
+      const target = await runners.findOneByOrFail({ id: targetRunnerId })
+      const alternative = '00000000-0000-4000-8000-00000000000c'
+      await runners.insert({ ...target, id: alternative, name: alternative, apiKey: alternative })
+      await manager.submitMigrationJobs()
+      expect(await migrations.findOneBy({ boxId: second.id })).toMatchObject({
+        runnerId: alternative,
+        targetSequence: 1,
+      })
+    })
+
+    it('probes a full target when the free target failed its readiness check', async () => {
+      const manager = makeManager({ maxConcurrentMigrationsPerRunner: 1 })
+      await exportBox(manager, await parked('busy'))
+      await manager.submitMigrationJobs()
+      const runners = dataSource.getRepository(Runner)
+      const target = await runners.findOneByOrFail({ id: targetRunnerId })
+      const alternative = '00000000-0000-4000-8000-00000000000c'
+      await runners.insert({ ...target, id: alternative, name: alternative, apiKey: alternative })
+      const box = await parked('checks')
+      await exportBox(manager, box, true)
+      await manager.submitMigrationJobs()
+      const probe = await jobs.findOneByOrFail({ type: JobType.IMPORT_BOX, resourceId: box.id })
+      expect(probe.runnerId).toBe(alternative)
+      await jobs.update(probe.id, { status: JobStatus.FAILED, completedAt: new Date() })
+      await manager.submitMigrationJobs()
+      const next = await jobs.findOneBy({ resourceId: box.id, status: JobStatus.PENDING })
+      expect(next?.runnerId).toBe(targetRunnerId)
+      expect(next?.getPayload().checkAgentsFor).toBeTruthy()
+      expect(await migrations.findOneBy({ boxId: box.id })).toMatchObject({ runnerId: null, targetSequence: 0 })
+    })
+
+    it('keeps a retry pinned while another import uses its slot and still dispatches probes', async () => {
+      const manager = makeManager({ maxConcurrentMigrationsPerRunner: 1 })
+      const runningBox = await running()
+      await recordRun(runningBox, 90)
+      await drainService().markBoxesOnDrainingRunners()
+      expect(await jobs.findOneBy({ resourceId: runningBox.id })).toMatchObject({ type: JobType.EXPORT_BOX })
+      const first = await parked('retry')
+      await exportBox(manager, first)
+      await manager.submitMigrationJobs()
+      const original = await jobs.findOneByOrFail({ type: JobType.IMPORT_BOX, resourceId: first.id })
+      const other = await parked('other')
+      await exportBox(manager, other)
+      await jobs.update(original.id, { status: JobStatus.FAILED, completedAt: new Date() })
+      await manager.submitMigrationJobs()
+      const active = await jobs.findOneByOrFail({ type: JobType.IMPORT_BOX, resourceId: other.id })
+      const probe = await parked('probe')
+      await exportBox(manager, probe, true)
+      await manager.submitMigrationJobs()
+      expect(
+        (await jobs.findOneByOrFail({ type: JobType.IMPORT_BOX, resourceId: probe.id })).getPayload().checkAgentsFor,
+      ).toBeTruthy()
+      expect(await migrations.findOneBy({ boxId: first.id })).toMatchObject({
+        runnerId: original.runnerId,
+        targetSequence: original.getPayload().targetSequence,
+        activeJobId: null,
+      })
+      await jobs.update(active.id, { status: JobStatus.FAILED, completedAt: new Date() })
+      await manager.submitMigrationJobs()
+      const retry = await jobs.findOneByOrFail({
+        type: JobType.IMPORT_BOX,
+        resourceId: first.id,
+        status: JobStatus.PENDING,
+      })
+      expect(retry.getPayload()).toEqual(original.getPayload())
+    })
+  })
+
+  async function exportBox(manager: BoxMigrationManager, box: Box, requiresAgents = false, requiresImage = false) {
     await manager.submitMigrationJobs()
     const job = await jobs.findOneByOrFail({ resourceId: box.id, type: JobType.EXPORT_BOX, status: JobStatus.PENDING })
     const ref = job.getPayload()
@@ -669,6 +934,7 @@ describeIfDatabase('BoxMigrationManager import submission (integration, single-c
         pinnedImage: 'alpine@sha256:' + 'b'.repeat(64),
         sourceNativeId: 'captured-native',
         requiresAgents,
+        requiresImage,
       }),
     })
     await manager.submitMigrationJobs()
@@ -681,7 +947,7 @@ describeIfDatabase('BoxMigrationManager import submission (integration, single-c
       const manager = makeManager()
       const registration = randomUUID()
       const source = drainingRunnerId
-      const capabilities = ['checkpoint-migration', 'outbound-proxy-v2']
+      const capabilities = ['checkpoint-migration-v2', 'outbound-proxy-v2']
       await dataSource.getRepository(Runner).update(source, { capabilities })
       await dataSource.query('INSERT INTO organization VALUES ($1) ON CONFLICT DO NOTHING', [organizationId])
       await dataSource.transaction(async (tx) => {
@@ -705,7 +971,7 @@ describeIfDatabase('BoxMigrationManager import submission (integration, single-c
       const { operationId, targetSequence } = job.getPayload()
       expect(JSON.stringify(job.getPayload())).not.toContain(registration)
       if (!eligible)
-        await dataSource.getRepository(Runner).update(targetRunnerId, { capabilities: ['checkpoint-migration'] })
+        await dataSource.getRepository(Runner).update(targetRunnerId, { capabilities: ['checkpoint-migration-v2'] })
       await jobs.update(job.id, {
         status: JobStatus.COMPLETED,
         completedAt: new Date(),
@@ -732,6 +998,346 @@ describeIfDatabase('BoxMigrationManager import submission (integration, single-c
     },
   )
 
+  it.each(['https://collector.example/v1', undefined])(
+    'freezes the migration environment with endpoint %s',
+    async (url) => {
+      const box = await parked()
+      const settings = { 'boxOtel.endpointUrl': url }
+      const manager = makeManager(settings)
+      await exportBox(manager, box)
+      await manager.submitMigrationJobs()
+      const first = await jobs.findOneByOrFail({ type: JobType.IMPORT_BOX })
+      expect(first.getPayload().platformEnv).toStrictEqual({
+        BOXLITE_BOX_ID: box.id,
+        BOXLITE_ORGANIZATION_ID: organizationId,
+        BOXLITE_REGION_ID: box.region,
+        ...(url ? { BOXLITE_OTEL_ENDPOINT: url } : {}),
+      })
+      settings['boxOtel.endpointUrl'] = 'https://changed.example'
+      await jobs.update(first.id, { status: JobStatus.FAILED, completedAt: new Date() })
+      await manager.submitMigrationJobs()
+      await manager.submitMigrationJobs()
+      const retry = await jobs.findOneByOrFail({ type: JobType.IMPORT_BOX, status: JobStatus.PENDING })
+      expect(retry.getPayload().platformEnv).toEqual(first.getPayload().platformEnv)
+    },
+  )
+
+  it.each(['wrong organization', 'wrong app', 'wrong instance', 'pending delete', 'name collision'])(
+    'requires the authorized volume ID before exporting a stopped Box (%s)',
+    async (reason) => {
+      const volumeId = randomUUID()
+      await dataSource.getRepository(Volume).insert({
+        id: reason === 'name collision' ? randomUUID() : volumeId,
+        name: volumeId,
+        state: reason === 'pending delete' ? VolumeState.PENDING_DELETE : VolumeState.READY,
+        organizationId: reason === 'wrong organization' ? randomUUID() : organizationId,
+        ...(reason === 'wrong app' ? { targetType: 'app', appId: 'app', environmentId: 'env' } : {}),
+        ...(reason === 'wrong instance' ? { instance: 'other' } : {}),
+      })
+      const box = await parked('refused', { volumes: [{ volumeId, mountPath: '/data' }] })
+      await makeManager({ 'volume.storageBackend': 'gcs' }).submitMigrationJobs()
+      expect(await jobs.countBy({ resourceId: box.id })).toBe(0)
+      expect((await migrations.findOneByOrFail({ boxId: box.id })).blockReason).toMatch(/volume/i)
+    },
+  )
+
+  it('resolves Filestore from its instance and refuses cutover after volume revocation', async () => {
+    const volumeId = randomUUID()
+    const volumes = dataSource.getRepository(Volume)
+    await volumes.insert({ id: volumeId, name: volumeId, organizationId, instance: 'models', state: VolumeState.READY })
+    const box = await parked('filestore', {
+      volumes: [{ volumeId, mountPath: '/models', filestore: { instance: 'models', server: 'stale', export: '/old' } }],
+    })
+    const manager = makeManager()
+    await exportBox(manager, box)
+    await manager.submitMigrationJobs()
+    const [probe] = await claimImport()
+    expect(JSON.parse(probe.payload ?? '').bindings.volumes[0].filestore).toEqual({
+      instance: 'models',
+      server: '10.0.0.7',
+      export: '/vol1',
+    })
+    await jobs.update(probe.id, {
+      completedAt: new Date(),
+      status: JobStatus.COMPLETED,
+      resultMetadata: JSON.stringify({ agentsReady: true }),
+    })
+    await manager.submitMigrationJobs()
+    expect(await claimImport(targetRunnerId, ['checkpoint-migration-v2'])).toHaveLength(0)
+    const [restore] = await claimImport()
+    const { operationId, targetSequence } = JSON.parse(restore.payload ?? '')
+    await volumes.update(volumeId, { state: VolumeState.PENDING_DELETE })
+    await jobs.update(restore.id, {
+      completedAt: new Date(),
+      status: JobStatus.COMPLETED,
+      resultMetadata: JSON.stringify({ operationId, targetSequence, nativeId: 'dest' }),
+    })
+    await manager.submitMigrationJobs()
+    expect((await boxes.findOneByOrFail({ id: box.id })).runnerId).toBe(drainingRunnerId)
+    expect(await migrations.findOneByOrFail({ boxId: box.id })).toMatchObject({
+      state: BoxMigrationState.PENDING_ROLLBACK,
+      blockReason: 'Box volume is missing, unavailable or unauthorized',
+    })
+    await manager.submitRollbackJobs()
+    expect(await jobs.countBy({ type: JobType.ROLLBACK_IMPORT_BOX })).toBe(1)
+  })
+
+  it.each(['gcs', 's3'])('migrates a stopped Box with a %s volume and inline secret', async (backend) => {
+    const volumeId = randomUUID()
+    await dataSource
+      .getRepository(Volume)
+      .insert({ id: volumeId, name: volumeId, organizationId, state: VolumeState.READY })
+    const volumes = [{ volumeId, mountPath: '/models', subpath: 'team/models', readOnly: true }]
+    const secrets = [
+      { name: 'key', hosts: ['example.test'], headers: { Authorization: 'Bearer {value}' }, value: randomUUID() },
+    ]
+    const box = await parked('attached', { volumes, secrets })
+    const manager = makeManager({ 'volume.storageBackend': backend })
+    await manager.submitMigrationJobs()
+    expect(await jobs.countBy({ type: JobType.EXPORT_BOX })).toBe(1)
+    await exportBox(manager, box)
+    await manager.submitMigrationJobs()
+    const probe = await jobs.findOneByOrFail({ type: JobType.IMPORT_BOX, status: JobStatus.PENDING })
+    expect(probe.getPayload()).toMatchObject({ checkAgentsFor: expect.any(String) })
+    await jobs.update(probe.id, {
+      completedAt: new Date(),
+      status: JobStatus.COMPLETED,
+      resultMetadata: JSON.stringify({ agentsReady: true }),
+    })
+    await manager.submitMigrationJobs()
+    const restore = await jobs.findOneByOrFail({ type: JobType.IMPORT_BOX, status: JobStatus.PENDING })
+    expect(restore.getPayload()).toMatchObject({ targetBoxId: box.id, targetSequence: 1 })
+    for (const job of await jobs.findBy({ resourceId: box.id })) {
+      expect(job.payload).not.toContain(secrets[0].value)
+      expect(job.payload).toContain(volumeId)
+    }
+    const [claimed] = await claimImport()
+    expect(JSON.parse(claimed.payload ?? '')).toMatchObject({ secrets })
+    expect((await jobs.findOneByOrFail({ id: restore.id })).payload).not.toContain(secrets[0].value)
+    const { operationId, targetSequence } = restore.getPayload()
+    await jobs.update(restore.id, {
+      status: JobStatus.COMPLETED,
+      completedAt: new Date(),
+      resultMetadata: JSON.stringify({ operationId, targetSequence, nativeId: 'dest-native' }),
+    })
+    await manager.submitMigrationJobs()
+    expect(await boxes.findOneByOrFail({ id: box.id })).toMatchObject({
+      state: BoxState.STOPPED,
+      runnerId: targetRunnerId,
+      volumes,
+      secrets,
+    })
+  })
+
+  it('keeps inline secrets out of a claimed job after the import loses authorization', async () => {
+    const secrets = [
+      { name: 'token', hosts: ['api.example.test'], headers: { Authorization: 'Bearer {value}' }, value: randomUUID() },
+    ]
+    const box = await parked('revoked', { secrets })
+    const manager = makeManager()
+    await exportBox(manager, box)
+    await manager.submitMigrationJobs()
+    const [probe] = await claimImport()
+    expect(JSON.parse(probe.payload ?? '')).toMatchObject({ checkAgentsFor: expect.any(String) })
+    expect(probe.payload).not.toContain(secrets[0].value)
+    await jobs.update(probe.id, {
+      completedAt: new Date(),
+      status: JobStatus.COMPLETED,
+      resultMetadata: JSON.stringify({ agentsReady: true }),
+    })
+    await manager.submitMigrationJobs()
+    const pending = await jobs.findOneByOrFail({ type: JobType.IMPORT_BOX, status: JobStatus.PENDING })
+    await migrations.update(box.id, { activeJobId: null })
+    const [claimed] = await claimImport()
+    expect(claimed.id).toBe(pending.id)
+    expect(claimed.payload).toBe(pending.payload)
+    expect(claimed.payload).not.toContain(secrets[0].value)
+  })
+
+  function claimImport(
+    runner = targetRunnerId,
+    capabilities = ['checkpoint-migration-v2', 'volume-mount-options', 'filestore'],
+  ) {
+    return makeJobService()['claimPendingJobs'](runner, 1, capabilities)
+  }
+
+  it.each([
+    'active',
+    'stale box',
+    'stale job',
+    'wrong target',
+    'wrong sequence',
+    'cancel after issue',
+    'retarget after issue',
+    'finish after issue',
+    'change box after issue',
+    'replace job after issue',
+    'change sequence after issue',
+    'change operation after issue',
+    'disable target after issue',
+    'change target box after issue',
+  ])('limits Secret Server delivery to the winning claim of the active import (%s)', async (scenario) => {
+    const secretId = randomUUID()
+    const box = await parked('server', {
+      secrets: [{ name: 'token', hosts: ['api.example.test'], headers: { Authorization: 'Bearer {value}' }, secretId }],
+    })
+    const manager = makeManager({ 'secretServer.enabled': true })
+    await exportBox(manager, box)
+    await manager.submitMigrationJobs()
+    const [probe] = await claimImport()
+    expect(JSON.parse(probe.payload ?? '')).toMatchObject({
+      checkAgentsFor: expect.any(String),
+      bindings: { secretServer: true },
+    })
+    expect(probe.payload).not.toMatch(/secretCredential|bxsc_/)
+    await jobs.update(probe.id, {
+      completedAt: new Date(),
+      status: JobStatus.COMPLETED,
+      resultMetadata: JSON.stringify({ agentsReady: true }),
+    })
+    await manager.submitMigrationJobs()
+    const restore = await jobs.findOneByOrFail({ type: JobType.IMPORT_BOX, status: JobStatus.PENDING })
+    expect(await claimImport(drainingRunnerId)).toHaveLength(0)
+    expect(await claimImport(targetRunnerId, ['checkpoint-migration'])).toHaveLength(0)
+    if (scenario === 'stale box') await boxes.update(box.id, { name: 'changed' })
+    if (scenario === 'stale job') await migrations.update(box.id, { activeJobId: randomUUID() })
+    if (scenario === 'wrong target') await migrations.update(box.id, { runnerId: randomUUID() })
+    if (scenario === 'wrong sequence') await migrations.update(box.id, { targetSequence: 2 })
+    const claims = (await Promise.all([claimImport(), claimImport()])).flat()
+    expect(claims).toHaveLength(1)
+    expect((await jobs.findOneByOrFail({ id: restore.id })).payload).toEqual(restore.payload)
+    expect(restore.payload).not.toContain(secretId)
+    const { secretCredential, secrets } = JSON.parse(claims[0].payload ?? '')
+    expect(secrets).toBeUndefined()
+    if (scenario !== 'active' && !scenario.endsWith('after issue')) {
+      expect(secretCredential).toBeUndefined()
+      expect(await dataSource.query('SELECT id FROM secret_credential')).toHaveLength(0)
+      return
+    }
+    expect(secretCredential?.token).toMatch(/^bxsc_/)
+    const credentials = new SecretCredentialService(dataSource)
+    const consume = (runnerId: string) => credentials.consume(secretCredential.token, runnerId)
+    expect(await consume(drainingRunnerId)).toEqual({ active: false })
+    if (scenario === 'cancel after issue')
+      await dataSource.getRepository(Runner).update(drainingRunnerId, { draining: false })
+    if (scenario === 'retarget after issue') await migrations.update(box.id, { runnerId: randomUUID() })
+    if (scenario === 'finish after issue')
+      await jobs.update(restore.id, { status: JobStatus.COMPLETED, completedAt: new Date() })
+    if (scenario === 'change box after issue') await boxes.update(box.id, { pending: true })
+    if (scenario === 'replace job after issue') await migrations.update(box.id, { activeJobId: randomUUID() })
+    if (scenario === 'change sequence after issue') await migrations.update(box.id, { targetSequence: 2 })
+    if (scenario === 'change operation after issue') await migrations.update(box.id, { operationId: randomUUID() })
+    if (scenario === 'disable target after issue')
+      await dataSource.getRepository(Runner).update(targetRunnerId, { state: RunnerState.DISABLED })
+    if (scenario === 'change target box after issue')
+      await jobs.update(restore.id, { payload: JSON.stringify({ ...restore.getPayload(), targetBoxId: randomUUID() }) })
+    const attempts = await Promise.all([
+      consume(targetRunnerId),
+      new SecretCredentialService(observer).consume(secretCredential.token, targetRunnerId),
+    ])
+    if (scenario !== 'active') {
+      expect(attempts.map((result) => result.active)).toEqual([false, false])
+      return
+    }
+    expect(attempts.flatMap((r) => (r.active ? r.grants : []))).toEqual([{ secret_id: secretId }])
+    expect(attempts.filter((r) => r.active)).toMatchObject([
+      {
+        runner_id: targetRunnerId,
+        organization_id: organizationId,
+        box_id: box.id,
+        grants: [{ secret_id: secretId }],
+      },
+    ])
+  })
+
+  it('preflights the destination volume before stopping a running Box', async () => {
+    const box = await running()
+    await recordRun(box, 90)
+    const volumeId = randomUUID()
+    await dataSource
+      .getRepository(Volume)
+      .insert({ id: volumeId, name: volumeId, organizationId, state: VolumeState.READY })
+    await boxes.update(box.id, { volumes: [{ volumeId, mountPath: '/data' }] })
+    const service = drainService()
+    await service.markBoxesOnDrainingRunners()
+    expect(await jobs.countBy({ type: JobType.EXPORT_BOX })).toBe(1)
+    const source = await jobs.findOneByOrFail({ type: JobType.EXPORT_BOX })
+    await jobs.update(source.id, {
+      status: JobStatus.COMPLETED,
+      completedAt: new Date(),
+      resultMetadata: JSON.stringify({
+        pinnedImage: 'alpine@sha256:' + 'a'.repeat(64),
+        agentMounts: 'none',
+        sourceNativeId: 'running-disk',
+      }),
+    })
+    await service.markBoxesOnDrainingRunners()
+    const probe = await jobs.findOneByOrFail({ type: JobType.IMPORT_BOX })
+    expect(probe.payload).toContain(volumeId)
+    await jobs.update(probe.id, {
+      status: JobStatus.COMPLETED,
+      completedAt: new Date(),
+      resultMetadata: JSON.stringify({ agentsReady: false }),
+    })
+    await service.markBoxesOnDrainingRunners()
+    expect(await jobs.countBy({ type: JobType.STOP_BOX })).toBe(0)
+    expect((await boxes.findOneByOrFail({ id: box.id })).state).toBe(BoxState.STARTED)
+  })
+
+  it('rechecks an old digest refusal once after the source upgrades', async () => {
+    const box = await parked()
+    const manager = makeManager()
+    await manager.submitMigrationJobs()
+    const capture = await jobs.findOneByOrFail({ type: JobType.EXPORT_BOX })
+    const { checkpointId, arcPath, kind, sourceBoxId } = capture.getPayload()
+    await jobs.update(capture.id, {
+      payload: JSON.stringify({ checkpointId, arcPath, kind, sourceBoxId }),
+      status: JobStatus.FAILED,
+      completedAt: new Date(),
+      resultMetadata: JSON.stringify({ operationId: checkpointId, sourceBlock: 'image' }),
+    })
+    await manager.submitMigrationJobs()
+    await manager.submitRollbackJobs()
+    const cleanup = await jobs.findOneByOrFail({ type: JobType.ROLLBACK_EXPORT_BOX })
+    await jobs.update(cleanup.id, { status: JobStatus.COMPLETED, completedAt: new Date() })
+    await manager.submitRollbackJobs()
+    await manager.submitMigrationJobs()
+    await manager.submitMigrationJobs()
+    expect(await jobs.countBy({ type: JobType.EXPORT_BOX })).toBe(2)
+    const retry = await jobs.findOneByOrFail({ type: JobType.EXPORT_BOX, status: JobStatus.PENDING })
+    expect(retry.getPayload().checkpointId).not.toBe(checkpointId)
+    expect((await boxes.findOneByOrFail({ id: box.id })).runnerId).toBe(drainingRunnerId)
+  })
+
+  it('checks the original digest before stopping a source without local defaults', async () => {
+    const box = await running()
+    await recordRun(box, 72)
+    const service = drainService()
+    await service.markBoxesOnDrainingRunners()
+    const source = await confirmImage(box, 'none', true)
+    await service.markBoxesOnDrainingRunners()
+    expect(await jobs.countBy({ type: JobType.STOP_BOX })).toBe(0)
+    const probe = await jobs.findOneByOrFail({ type: JobType.IMPORT_BOX })
+    expect(probe.getPayload()).toMatchObject({
+      checkAgentsFor: source.id,
+      restartPin: 'alpine@sha256:' + 'b'.repeat(64),
+    })
+  })
+
+  it('probes the destination for a captured disk without local defaults', async () => {
+    const box = await parked()
+    const manager = makeManager()
+    await exportBox(manager, box, false, true)
+    await manager.submitMigrationJobs()
+    const probe = await jobs.findOneByOrFail({ type: JobType.IMPORT_BOX })
+    const row = await migrations.findOneByOrFail({ boxId: box.id })
+    expect(probe.getPayload()).toMatchObject({
+      checkAgentsFor: row.exportJobId,
+      restartPin: 'alpine@sha256:' + 'b'.repeat(64),
+    })
+    expect(row).toMatchObject({ runnerId: null, targetSequence: 0 })
+  })
+
   it('checks the destination before assigning an Agent archive and never repeats the export while blocked', async () => {
     const box = await parked()
     const manager = makeManager()
@@ -739,7 +1345,7 @@ describeIfDatabase('BoxMigrationManager import submission (integration, single-c
     await manager.submitMigrationJobs()
     const probe = await jobs.findOneByOrFail({ type: JobType.IMPORT_BOX })
     const row = await migrations.findOneByOrFail({ boxId: box.id })
-    expect(probe.getPayload()).toEqual({ checkAgentsFor: row.exportJobId })
+    expect(probe.getPayload()).toEqual({ checkAgentsFor: row.exportJobId, requiresAgents: true })
     expect(row).toMatchObject({ activeJobId: null, runnerId: null, targetSequence: 0 })
     await jobs.update(probe.id, {
       status: JobStatus.COMPLETED,
@@ -1228,7 +1834,7 @@ describeIfDatabase('BoxMigrationManager import submission (integration, single-c
       state: BoxMigrationState.PENDING_EXPORT,
       reason: 'Source runner cannot capture a migration',
     })
-    await runners.update(drainingRunnerId, { capabilities: ['checkpoint-migration'] })
+    await runners.update(drainingRunnerId, { capabilities: ['checkpoint-migration-v2'] })
     await manager.submitMigrationJobs()
     expect((await service.drainStatus(drainingRunnerId)).boxes[0].reason).toBeNull()
     expect(await jobs.count()).toBe(1)

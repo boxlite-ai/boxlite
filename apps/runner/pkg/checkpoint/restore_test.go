@@ -162,6 +162,31 @@ func TestCheckpointRestoreKindValidation(t *testing.T) {
 	}
 }
 
+func TestMigrationBindingsRequireTheSameDiskOperation(t *testing.T) {
+	_, request, _, _ := recoveryHarness(t)
+	request.Mode = "create"
+	request.OperationID = request.Archive.CheckpointID
+	request.Archive.SourceBoxID = request.Target
+	request.Archive.SourceNativeID = uuid.NewString()
+	request.Bindings = &MigrationBindings{SecretNames: []string{"token"}}
+	if err := request.validate(); err != nil {
+		t.Fatal(err)
+	}
+	for name, change := range map[string]func(*RestoreRequest){
+		"other Box":       func(r *RestoreRequest) { r.Archive.SourceBoxID = uuid.NewString() },
+		"other operation": func(r *RestoreRequest) { r.OperationID = uuid.NewString() },
+		"full archive":    func(r *RestoreRequest) { r.Archive.Kind = KindFull; r.Archive.MemorySizeBytes = new(int64) },
+		"no native disk":  func(r *RestoreRequest) { r.Archive.SourceNativeID = "" },
+		"recovery":        func(r *RestoreRequest) { r.Mode = "recover" },
+	} {
+		invalid := request
+		change(&invalid)
+		if err := invalid.validate(); err == nil {
+			t.Errorf("accepted migration bindings for %s", name)
+		}
+	}
+}
+
 func TestCheckpointRestoreRejectsConfiguredCandidateAndPredecessor(t *testing.T) {
 	t.Run("candidate after lost receipt", func(t *testing.T) {
 		r, request, native, _ := recoveryHarness(t)

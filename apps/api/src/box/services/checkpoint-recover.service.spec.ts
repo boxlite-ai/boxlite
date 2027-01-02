@@ -96,6 +96,7 @@ describe('CheckpointRecoverService CPU fingerprint matching', () => {
       boxes as any,
       runners as any,
       { emitAsync: jest.fn().mockResolvedValue([]) } as any,
+      { get: jest.fn() } as any,
     )
     return { service, runners, boxes, jobs }
   }

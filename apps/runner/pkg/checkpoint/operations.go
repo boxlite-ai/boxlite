@@ -31,6 +31,11 @@ type TargetLease struct {
 	target string
 }
 
+func targetKey(target string) string {
+	digest := sha256.Sum256([]byte(target))
+	return hex.EncodeToString(digest[:])
+}
+
 func (o Operations) Lock(ctx context.Context, target string) (*TargetLease, error) {
 	if o.Root == "" {
 		return nil, fmt.Errorf("checkpoint operation requires a work directory")
@@ -47,8 +52,7 @@ func (o Operations) Lock(ctx context.Context, target string) (*TargetLease, erro
 	if err := privateDirectory(o.Root); err != nil {
 		return nil, err
 	}
-	digest := sha256.Sum256([]byte(target))
-	key := hex.EncodeToString(digest[:])
+	key := targetKey(target)
 	file, err := os.OpenFile(filepath.Join(o.Root, key+".lock"), os.O_CREATE|os.O_RDWR|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0600)
 	if err != nil {
 		return nil, err
@@ -143,8 +147,7 @@ type restoreRecord struct {
 // lease; lifecycle callers may already hold it. An absent journal uses the
 // original native name, so boxes created before checkpoints remain unchanged.
 func (o Operations) Resolve(target string) (string, error) {
-	digest := sha256.Sum256([]byte(target))
-	lease := TargetLease{path: filepath.Join(o.Root, hex.EncodeToString(digest[:])+".json"), target: target}
+	lease := TargetLease{path: filepath.Join(o.Root, targetKey(target)+".json"), target: target}
 	record, err := lease.read()
 	if err != nil {
 		return "", err
@@ -165,19 +168,27 @@ func (o Operations) Resolve(target string) (string, error) {
 // Bindings maps public names to native IDs. An empty ID reserves a name
 // without exposing a disk through ListInfo or BoxSync.
 func (o Operations) Bindings() (map[string]string, error) {
-	paths, err := filepath.Glob(filepath.Join(o.Root, "*.json"))
-	if err != nil {
+	// A failed directory listing must not look like an empty inventory
+	// when the Runner decides which public volume references to prune.
+	entries, err := os.ReadDir(o.Root)
+	if err != nil && !os.IsNotExist(err) {
 		return nil, err
 	}
 	bindings := make(map[string]string)
-	for _, path := range paths {
-		data, err := os.ReadFile(path)
+	for _, entry := range entries {
+		if !strings.HasSuffix(entry.Name(), ".json") {
+			continue
+		}
+		data, err := os.ReadFile(filepath.Join(o.Root, entry.Name()))
 		if err != nil {
 			return nil, err
 		}
 		var record restoreRecord
 		if err := json.Unmarshal(data, &record); err != nil {
 			return nil, err
+		}
+		if record.Request.Target == "" || entry.Name() != targetKey(record.Request.Target)+".json" {
+			return nil, fmt.Errorf("checkpoint operation target does not match its journal")
 		}
 		id, err := o.Resolve(record.Request.Target)
 		if err != nil {
@@ -273,6 +284,17 @@ func (l *TargetLease) FinishMigrationRollback(req RestoreRequest) error {
 	}
 	delete(record.RollbackIDs, fmt.Sprintf("%s/%d", req.OperationID, req.Sequence))
 	return l.write(*record)
+}
+
+// PublishedMigration returns the inputs of the exact disk accepted by this
+// operation. Replacements must never inherit an earlier Box's bindings.
+func (l *TargetLease) PublishedMigration() (*RestoreRequest, error) {
+	record, err := l.read()
+	if err != nil || record == nil || record.Stage != "accepted" ||
+		record.PublishedID == "" || record.PublishedID != record.AcceptedID || record.Request.Archive.SourceNativeID == "" {
+		return nil, err
+	}
+	return &record.Request, nil
 }
 
 // ReturnKey separates a replacement create or import from the checkpoint it supersedes.

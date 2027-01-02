@@ -3,6 +3,11 @@ import { Test } from '@nestjs/testing'
 import { SwaggerModule, DocumentBuilder } from '@nestjs/swagger'
 import { createHash, randomUUID } from 'node:crypto'
 import { DataSource } from 'typeorm'
+import { Box } from '../entities/box.entity'
+import { BoxLastActivity } from '../entities/box-last-activity.entity'
+import { BoxMigration } from '../entities/box-migration.entity'
+import { Job } from '../entities/job.entity'
+import { Runner } from '../entities/runner.entity'
 import { AddSecretCredential1794873600000 } from '../../migrations/pre-deploy/1794873600000-add-secret-credential-migration'
 import { SecretCredentialController, SECRET_CREDENTIAL_PATH } from '../controllers/secret-credential.controller'
 import { SecretCredentialService } from './secret-credential.service'
@@ -32,7 +37,7 @@ describeDatabase('Secret credentials with real PostgreSQL and HTTP', () => {
   })
   const schema = `credential_${randomUUID().replaceAll('-', '')}`
   const binding = {
-    runnerId: 'runner-1',
+    runnerId: randomUUID(),
     boxId: 'box-1',
     organizationId: randomUUID(),
     secretIds: [randomUUID(), randomUUID()],
@@ -46,12 +51,13 @@ describeDatabase('Secret credentials with real PostgreSQL and HTTP', () => {
       username: process.env.DB_USERNAME,
       password: process.env.DB_PASSWORD,
       database: process.env.DB_DATABASE,
-      extra: { options: `-c search_path=${schema}` },
+      schema,
+      entities: [Job, Box, BoxLastActivity, BoxMigration, Runner],
+      entitySkipConstructor: true,
+      extra: { options: `-c search_path=${schema},public` },
     }).initialize()
     await db.query(`CREATE SCHEMA "${schema}"`)
-    await db.query(
-      'CREATE TABLE box (id varchar(64) PRIMARY KEY, "runnerId" text, "organizationId" uuid, "desiredState" text, state text)',
-    )
+    await db.synchronize()
     const runner = db.createQueryRunner()
     try {
       await new AddSecretCredential1794873600000().up(runner)
@@ -70,11 +76,12 @@ describeDatabase('Secret credentials with real PostgreSQL and HTTP', () => {
 
   beforeEach(async () => {
     await db.query('TRUNCATE box CASCADE')
-    await db.query("INSERT INTO box VALUES ($1, $2, $3, 'started', 'starting')", [
-      binding.boxId,
-      binding.runnerId,
-      binding.organizationId,
-    ])
+    const box = new Box('us', 'credential-test')
+    box.id = binding.boxId
+    box.organizationId = binding.organizationId
+    box.runnerId = binding.runnerId
+    box.osUser = 'root'
+    await db.getRepository(Box).insert(box)
   })
 
   afterAll(async () => {
@@ -117,7 +124,7 @@ describeDatabase('Secret credentials with real PostgreSQL and HTTP', () => {
     expect(JSON.stringify(row)).not.toContain(token)
     expect(row.expires_at.getTime() - row.issued_at.getTime()).toBe(900_000)
     expect(row.expires_at.toISOString()).toBe(expiresAt)
-    const invoke = (runner_id = binding.runnerId) =>
+    const invoke = (runner_id: string = binding.runnerId) =>
       request(app.getHttpServer())
         .post('/' + SECRET_CREDENTIAL_PATH)
         .send({ token, runner_id })

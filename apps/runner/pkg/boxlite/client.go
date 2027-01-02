@@ -25,6 +25,7 @@ import (
 
 	boxlite "github.com/boxlite-ai/boxlite/sdks/go"
 	"github.com/boxlite-ai/runner/pkg/api/dto"
+	"github.com/boxlite-ai/runner/pkg/checkpoint"
 	"github.com/boxlite-ai/runner/pkg/common"
 	"github.com/boxlite-ai/runner/pkg/models"
 	"github.com/boxlite-ai/runner/pkg/models/enums"
@@ -1037,19 +1038,30 @@ func (c *Client) Start(ctx context.Context, boxId string, opts dto.StartBoxOptio
 	}
 	defer operation.Close()
 	ctx = context.WithoutCancel(ctx)
-	if err := c.ensureVolumeMountsFromMetadata(ctx, boxId, opts.Metadata); err != nil {
-		if isFilestoreVolumePreparationError(err) {
-			return "", err
+	migration, err := operation.PublishedMigration()
+	if err != nil {
+		return "", err
+	}
+	if migration == nil {
+		if err := c.ensureVolumeMountsFromMetadata(ctx, boxId, opts.Metadata); err != nil {
+			if isFilestoreVolumePreparationError(err) {
+				return "", err
+			}
+			// Other preparation failures must not block the native box lookup: the
+			// recovery path logs what it could not re-establish and lets the box's
+			// own mount configuration decide the outcome.
+			c.logger.ErrorContext(ctx, "failed to ensure volume mounts", "box", boxId, "error", err)
 		}
-		// Other preparation failures must not block the native box lookup: the
-		// recovery path logs what it could not re-establish and lets the box's
-		// own mount configuration decide the outcome.
-		c.logger.ErrorContext(ctx, "failed to ensure volume mounts", "box", boxId, "error", err)
 	}
 
 	bx, err := c.getOrFetchBox(ctx, boxId)
 	if err != nil {
 		return "", err
+	}
+	if migration != nil {
+		if err := c.prepareMigratedVolumes(ctx, bx, migration, opts.Metadata); err != nil {
+			return "", err
+		}
 	}
 	observation := dto.StartupObservationFrom(ctx)
 	if err := observation.Before(ctx, bx); err != nil {
@@ -1067,6 +1079,14 @@ func (c *Client) Start(ctx context.Context, boxId string, opts dto.StartBoxOptio
 
 // Stop stops a running box.
 func (c *Client) Stop(ctx context.Context, boxId string, force bool) error {
+	return c.stop(ctx, boxId, nil)
+}
+
+func (c *Client) StopForMigration(ctx context.Context, boxId string, preflight checkpoint.DrainStop) error {
+	return c.stop(ctx, boxId, &preflight)
+}
+
+func (c *Client) stop(ctx context.Context, boxId string, preflight *checkpoint.DrainStop) error {
 	operation, err := c.lockCheckpointTarget(ctx, boxId)
 	if err != nil {
 		return err
@@ -1076,6 +1096,25 @@ func (c *Client) Stop(ctx context.Context, boxId string, force bool) error {
 	bx, err := c.getOrFetchBox(ctx, boxId)
 	if err != nil {
 		return err
+	}
+	if preflight != nil {
+		// Verify the handle about to be stopped, under the existing lifecycle
+		// lease. A public name can refer to a replacement since preflight.
+		info, err := c.nativeBoxInfo(ctx, boxId)
+		if err != nil {
+			return err
+		}
+		if info.State == boxlite.StateStopped && info.ID == preflight.Source.NativeID {
+			return nil
+		}
+		if info.State != boxlite.StateRunning {
+			return fmt.Errorf("migration source is not running")
+		}
+		actual, err := c.inspectMigration(ctx, info, bx, preflight.Bindings)
+		if err != nil || actual != preflight.Source ||
+			(preflight.ExpiresAt != 0 && time.Now().UnixMilli() >= preflight.ExpiresAt) {
+			return checkpoint.ErrDrainChanged
+		}
 	}
 	c.mu.Lock()
 	c.cancelFileUploadsLocked(boxId)

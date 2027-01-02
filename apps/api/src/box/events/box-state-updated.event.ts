@@ -12,6 +12,8 @@ import { BoxState } from '../enums/box-state.enum'
 
 export type BoxStateCause = {
   readonly actorKind?: ActorKind
+  /** Correlates the drain stop request and its confirmed skip with one usage period. */
+  readonly drainStopJobId?: string
   readonly reason?:
     | PlatformReason
     | 'create_timeout'

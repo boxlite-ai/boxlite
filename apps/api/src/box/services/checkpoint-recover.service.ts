@@ -46,6 +46,8 @@ import { isBoxNameConflict, persistWithGeneratedBoxName } from '../utils/box-nam
 import { BoxEvents } from '../constants/box-events.constants'
 import { BoxCreatedEvent } from '../events/box-create.event'
 import { JobConflictError } from '../errors/job-conflict.error'
+import { checkpointPlatformEnv } from '../utils/checkpoint-archive'
+import { TypedConfigService } from '../../config/typed-config.service'
 
 function boxEnvironment(checkpoint: Checkpoint) {
   const environment = { ...checkpoint.environment }
@@ -66,6 +68,7 @@ export class CheckpointRecoverService {
     private readonly boxes: BoxRepository,
     private readonly runners: RunnerService,
     private readonly eventEmitter: EventEmitter2,
+    private readonly config: TypedConfigService,
   ) {}
 
   async createBox(
@@ -227,11 +230,7 @@ export class CheckpointRecoverService {
       sequence: checkpointState.sequence + 1,
       mode: 'create',
       environment,
-      platformEnv: {
-        BOXLITE_BOX_ID: box.id,
-        BOXLITE_ORGANIZATION_ID: box.organizationId,
-        BOXLITE_REGION_ID: box.region,
-      },
+      platformEnv: checkpointPlatformEnv(box, this.config.get('boxOtel.endpointUrl')),
       nativeId: null,
     })
     const job = await this.jobs.createJob(manager, JobType.IMPORT_CHECKPOINT, box.runnerId!, ResourceType.BOX, box.id, {

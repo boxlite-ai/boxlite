@@ -32,13 +32,13 @@ function sourceBox() {
     id: 'a',
     draining: true,
     state: RunnerState.READY,
-    capabilities: ['checkpoint-migration'],
+    capabilities: ['checkpoint-migration-v2'],
   })
   const builder = { innerJoin: () => builder, where: () => builder, getExists: async () => true }
   const em = {
     findOne: async (type: unknown) => (type === Box ? box : type === Runner ? source : m),
     createQueryBuilder: () => builder,
-    query: jest.fn().mockResolvedValue([]),
+    query: jest.fn(async (sql: string) => (sql.includes('pg_try_advisory_xact_lock') ? [{ acquired: true }] : [])),
     save: jest.fn(),
     delete: jest.fn(),
     update: jest.fn(),
@@ -46,13 +46,20 @@ function sourceBox() {
   }
   const db = {
     getRepository: () => ({ find: async () => [m] }),
-    transaction: <T>(run: (manager: typeof em) => Promise<T>) => run(em),
+    transaction: <T>(_isolation: string, run: (manager: typeof em) => Promise<T>) => run(em),
   }
   const jobs = { createJob: jest.fn(async () => ({ id: 'export', runnerId: 'a' })), notifyRunner: jest.fn() }
   const receiver = { handleJobCompletion: jest.fn() }
   const config = { get: jest.fn(() => 'gs://test-bucket/captures/') }
   const runners = { findAvailableRunners: jest.fn(async () => []) }
-  const manager = new BoxMigrationManager(db as any, runners as any, jobs as any, receiver as any, config as any)
+  const manager = new BoxMigrationManager(
+    db as any,
+    runners as any,
+    jobs as any,
+    receiver as any,
+    config as any,
+    {} as any,
+  )
   return { manager, box, m, source, config, jobs, em, receiver }
 }
 
@@ -100,6 +107,7 @@ it('reclaims the export when the archive receipt is missing', async () => {
 
 it('requires outbound and migration capabilities together on a native IPv6 target', () => {
   const { box, source, m } = sourceBox()
+  Object.assign(m, { archive: { sourceNativeId: 'disk' } })
   box.outboundDenyNet = ['2001:db8::1']
   const target = Object.assign(source, {
     id: 'b',
@@ -112,7 +120,7 @@ it('requires outbound and migration capabilities together on a native IPv6 targe
   })
   const { accepts } = migrationTargets(box)
   expect(accepts(target)).toBe(false)
-  target.capabilities = ['checkpoint-migration', 'extended-outbound']
+  target.capabilities = ['checkpoint-migration-v2', 'extended-outbound']
   expect(accepts(target)).toBe(false)
   target.capabilities.push('extended_dual_stack')
   expect(accepts(target)).toBe(true)
@@ -124,7 +132,12 @@ it('requires outbound and migration capabilities together on a native IPv6 targe
 it('keeps migration rollback available when a target loses outbound support', async () => {
   const { manager, box, m, jobs } = sourceBox()
   box.outboundDenyNet = ['2001:db8::1']
-  Object.assign(m, { state: State.PENDING_ROLLBACK, runnerId: 'b', targetSequence: 2 })
+  Object.assign(m, {
+    state: State.PENDING_ROLLBACK,
+    runnerId: 'b',
+    targetSequence: 2,
+    archive: { sourceNativeId: 'disk' },
+  })
   await manager.submitRollbackJobs()
   expect(jobs.createJob).toHaveBeenCalledTimes(1)
   const payload = (jobs.createJob.mock.calls[0] as unknown[])[5]

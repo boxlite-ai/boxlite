@@ -8,10 +8,12 @@
 
 use super::{InitCtx, log_task_error, task_start};
 use crate::disk::{BackingFormat, Disk, DiskFormat, Qcow2Helper};
+pub(crate) use crate::images::pinned_ref;
 use crate::images::{ContainerImageConfig, ImageDiskManager, ImageManager, ResolvedImage};
 use crate::litebox::init::types::{
     ContainerBaseDisk, ContainerRootfsPrepResult, USE_DISK_ROOTFS, USE_OVERLAYFS,
 };
+use crate::litebox::migration::DiskRestart;
 use crate::pipeline::PipelineTask;
 use crate::runtime::layout::BoxFilesystemLayout;
 use crate::runtime::options::RootfsSpec;
@@ -181,10 +183,15 @@ async fn run_container_rootfs(
 
         let disk = Disk::new(disk_path.clone(), DiskFormat::Qcow2, true);
 
-        // Load container config
-        let image = match rootfs_spec {
+        let mut container_image_config = match rootfs_spec {
             RootfsSpec::Image(r) => {
-                image_for_restart(&runtime.image_manager, r, built_from).await?
+                if let Some(saved) = DiskRestart::read(layout.root(), r).await? {
+                    saved.config
+                } else {
+                    let image = image_for_restart(&runtime.image_manager, r, built_from).await?;
+                    let config = image.load_config_shared().await?;
+                    ContainerImageConfig::from_oci_config(&config)?
+                }
             }
             RootfsSpec::RootfsPath(path) => {
                 let bundle_dir = std::path::Path::new(path);
@@ -196,15 +203,15 @@ async fn run_container_rootfs(
                     )));
                 }
 
-                runtime
+                let image = runtime
                     .image_manager
                     .load_from_local(bundle_dir.to_path_buf(), format!("local:{}", path))
-                    .await?
+                    .await?;
+                let config = image.load_config_shared().await?;
+                ContainerImageConfig::from_oci_config(&config)?
             }
             RootfsSpec::Checkpoint(_) => return Err(checkpoint_unsupported()),
         };
-        let image_config = image.load_config_shared().await?;
-        let mut container_image_config = ContainerImageConfig::from_oci_config(&image_config)?;
         if !env.is_empty() {
             container_image_config.merge_env(env.to_vec());
         }
@@ -216,12 +223,8 @@ async fn run_container_rootfs(
             working_dir_override,
         );
 
-        return Ok((
-            container_image_config,
-            Some(disk),
-            None,
-            resolved_image_of(rootfs_spec, reuse_rootfs, &image),
-        ));
+        // Reusing a disk never changes the record of which build created it.
+        return Ok((container_image_config, Some(disk), None, None));
     }
 
     // Fresh start: pull or load image
@@ -555,21 +558,6 @@ async fn image_for_restart(
         }
     }
     images.pull(image_ref).await
-}
-
-/// `image_ref` pinned to `digest`: its registry and repository, any tag or
-/// digest it carried replaced. Kept as written rather than normalised, so an
-/// unqualified ref still resolves through the configured search registries.
-pub(crate) fn pinned_ref(image_ref: &str, digest: &str) -> String {
-    let name = image_ref
-        .split_once('@')
-        .map_or(image_ref, |(name, _)| name);
-    // A colon after the last slash is a tag; one before it is a registry port.
-    let name = match name.rsplit_once(':') {
-        Some((repository, tag)) if !tag.contains('/') => repository,
-        _ => name,
-    };
-    format!("{name}@{digest}")
 }
 
 /// Whether `image_ref` is pinned to a digest, and so names one build wherever

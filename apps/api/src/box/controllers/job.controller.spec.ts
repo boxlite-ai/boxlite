@@ -86,7 +86,8 @@ describe('JobController runner status updates', () => {
     await expect(controller.getJob(caller, job.id, dual)).resolves.toMatchObject({ id: job.id })
     job.type = JobType.IMPORT_BOX
     await expect(controller.getJob(caller, job.id, dual)).rejects.toThrow('not found')
-    await expect(controller.getJob(caller, job.id, dual + ',checkpoint-migration')).resolves.toMatchObject({
+    await expect(controller.getJob(caller, job.id, dual + ',checkpoint-migration')).rejects.toThrow('not found')
+    await expect(controller.getJob(caller, job.id, dual + ',checkpoint-migration-v2')).resolves.toMatchObject({
       id: job.id,
     })
   })

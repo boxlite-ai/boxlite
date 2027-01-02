@@ -149,6 +149,22 @@ func TestRecoverVolumeMounts(t *testing.T) {
 		}
 	})
 
+	t.Run("an unreadable checkpoint journal preserves references", func(t *testing.T) {
+		installFakeMountpoint(t, 1)
+		c := recoveringClient(t, map[string]bool{}, nil)
+		root := staleMountFixture(t, c, "published")
+		volumeTestDir(t, c.checkpointOperations().Root)
+		volumeTestFile(t, filepath.Join(c.checkpointOperations().Root, "broken.json"), "{")
+
+		c.RecoverVolumeMounts(ctx)
+
+		for _, path := range []string{recordPath("published"), root} {
+			if _, err := os.Stat(path); err != nil {
+				t.Errorf("lost %s with unknown checkpoint ownership: %v", path, err)
+			}
+		}
+	})
+
 	t.Run("unknown local boxes prune nothing but cleanup still runs", func(t *testing.T) {
 		probeLogPath := installFakeMountpoint(t, 1 /* not mounted */)
 		c := recoveringClient(t, nil, errors.New("runtime unavailable"))
@@ -314,9 +330,7 @@ func quietClient(t *testing.T, rt *sdk.Runtime, home string) *Client {
 	}
 }
 
-// The prune's liveness set keys records by both the runtime ID and the stored
-// name: records are written under the public ID, which checkpoint publishing
-// keeps as the name.
+// The runtime listing contributes both IDs and stored names.
 func TestLiveBoxIDSet(t *testing.T) {
 	live := liveBoxIDSet([]sdk.BoxInfo{
 		{ID: "id-a", Name: "name-a"},

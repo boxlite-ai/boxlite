@@ -531,6 +531,16 @@ export class JobStateHandlerService {
         updateData.state = BoxState.STOPPED
         updateData.errorReason = null
         updateData.failureCode = null
+      } else if (
+        job.status === JobStatus.FAILED &&
+        job.getPayload()?.reason === PlatformReason.RUNNER_DRAIN &&
+        job.getResultMetadata()?.drainSkipped === true
+      ) {
+        if (box.state !== BoxState.STOPPING || box.runnerId !== job.runnerId || !box.pending) return
+        // The Runner verified the source was running and never called stop.
+        updateData.state = BoxState.STARTED
+        updateData.desiredState = BoxDesiredState.STARTED
+        updateData.pending = false
       } else if (job.status === JobStatus.FAILED) {
         this.logger.error(`STOP_BOX job ${job.id} failed for box ${boxId}: ${job.errorMessage}`)
         updateData.state = BoxState.ERROR
@@ -541,7 +551,11 @@ export class JobStateHandlerService {
         updateData.runnerReported = runnerReported
       }
 
-      await this.boxRepository.update(boxId, { updateData, entity: box })
+      const cause =
+        updateData.state === BoxState.STARTED
+          ? { reason: PlatformReason.RUNNER_DRAIN, drainStopJobId: job.id }
+          : undefined
+      await this.boxRepository.update(boxId, { updateData, entity: box, cause })
       recordBoxJobOutcome('box.stop', job.status, box, job)
     } catch (error) {
       this.logger.error(`Error handling STOP_BOX job completion for box ${boxId}:`, error)
