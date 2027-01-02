@@ -292,6 +292,20 @@ func (s *MemoryGrowthServer) serveGuest(ctx context.Context, conn net.Conn, boxI
 func decodeGuestFrame(reader *bufio.Reader, dst any) error {
 	frame, err := reader.ReadSlice('\n')
 	if errors.Is(err, bufio.ErrBufferFull) || len(frame) > maxGuestMessageBytes {
+		// ReadSlice has already consumed the first full buffer. Drain the rest
+		// of this frame in bounded chunks before writing the error response so a
+		// streaming peer cannot keep the connection half-written indefinitely.
+		discarded := len(frame)
+		for discarded <= 4*maxGuestMessageBytes {
+			frame, drainErr := reader.ReadSlice('\n')
+			discarded += len(frame)
+			if drainErr == nil || errors.Is(drainErr, io.EOF) {
+				break
+			}
+			if !errors.Is(drainErr, bufio.ErrBufferFull) {
+				break
+			}
+		}
 		return errGuestMessageTooLarge
 	}
 	if err != nil && !errors.Is(err, io.EOF) {
