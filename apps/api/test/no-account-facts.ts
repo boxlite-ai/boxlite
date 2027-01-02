@@ -6,4 +6,5 @@ export const noAccountFacts = {
   async attach(_userId: string, deliver: () => Promise<boolean>) {
     await deliver()
   },
+  async identifyOrganization() {},
 } as unknown as AccountFactsService

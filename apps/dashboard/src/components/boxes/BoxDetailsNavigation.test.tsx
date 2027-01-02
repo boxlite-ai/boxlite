@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
+import { AxiosError, type AxiosResponse } from 'axios'
 import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { MemoryRouter, Route, Routes } from 'react-router-dom'
@@ -14,7 +15,7 @@ import BoxDetails from './BoxDetails'
 const mocks = vi.hoisted(() => ({
   box: undefined as Box | undefined,
   loading: false,
-  error: false,
+  error: undefined as Error | undefined,
   writable: true,
   canReadAuditLogs: true,
   pending: false,
@@ -31,8 +32,8 @@ vi.mock('@/hooks/queries/useBoxQuery', () => ({
   useBoxQuery: () => ({
     data: mocks.box,
     isLoading: mocks.loading,
-    isError: mocks.error,
-    error: mocks.error ? new Error('Unavailable') : null,
+    isError: !!mocks.error,
+    error: mocks.error ?? null,
     refetch: mocks.refetch,
   }),
 }))
@@ -135,7 +136,7 @@ describe('BoxTerminal page', () => {
     } as Box
     mocks.organizationId = 'org-1'
     mocks.loading = false
-    mocks.error = false
+    mocks.error = undefined
     mocks.writable = true
     mocks.canReadAuditLogs = true
     mocks.pending = false
@@ -161,6 +162,16 @@ describe('BoxTerminal page', () => {
       ),
     )
   }
+
+  it('links back to the list when the Box does not exist', async () => {
+    mocks.box = undefined
+    mocks.error = new Error('Not found', {
+      cause: new AxiosError('Not found', undefined, undefined, undefined, { status: 404 } as AxiosResponse),
+    })
+    await renderPage('overview')
+    const back = [...document.querySelectorAll('a')].find((link) => link.textContent === 'Back to Boxes')
+    expect(back?.getAttribute('href')).toBe('/dashboard/boxes')
+  })
 
   it('mounts the shell only on Terminal and leaves it when Overview is selected', async () => {
     await renderPage()
@@ -366,7 +377,7 @@ describe('BoxTerminal page', () => {
         mocks.box = undefined
       }
       if (state === 'missing') {
-        mocks.error = true
+        mocks.error = new Error('Unavailable')
         mocks.box = undefined
       }
       await renderPage()

@@ -147,6 +147,12 @@ export function UsageCostCard() {
             <div className="grid gap-5 p-5 sm:grid-cols-2 lg:grid-cols-3">
               <Metric label="Estimated cost at list price" value={totalCost ? dollars(totalCost.total) : '—'} />
               <Metric label="Boxes" value={boxCount} />
+              {totalCost && (
+                <p className="col-span-full text-meta text-muted-foreground">
+                  Charges round to cents per resource as usage accumulates. Small estimates may leave your balance
+                  unchanged.
+                </p>
+              )}
             </div>
             <Separator />
 
@@ -210,7 +216,7 @@ export function UsageCostCard() {
                   <TableHeader className="sticky top-0 z-10 bg-card">
                     <TableRow className="bg-card hover:bg-card">
                       <TableHead>Box</TableHead>
-                      <TableHead className="text-right">Cost</TableHead>
+                      <TableHead className="text-right">Estimated cost</TableHead>
                       <TableHead className="text-right">CPU (vCPU·h)</TableHead>
                       <TableHead className="text-right">Memory (GiB·h)</TableHead>
                       <TableHead className="text-right">Disk (GiB·h)</TableHead>

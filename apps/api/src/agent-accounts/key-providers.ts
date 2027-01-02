@@ -265,9 +265,10 @@ export function agentModels(
   models: string[],
   fields: Fields = {},
   pairs: string[] = [],
+  codexOnly = false,
 ): Record<string, string[]> {
   const opencode = models.map((model) => `${openCodeProvider(account)}/${model}`)
-  if (!isKeyProvider(account)) return { codex: models, opencode }
+  if (!isKeyProvider(account)) return { codex: models, ...(!codexOnly && { opencode }) }
   const result: Record<string, string[]> = {}
   const custom = (account === 'ollama' && (fields.address || fields.models)) || fields.format === 'responses'
   if (!custom || pairs.includes(`opencode:${account}`)) result.opencode = opencode

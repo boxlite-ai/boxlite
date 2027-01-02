@@ -18,13 +18,25 @@ import { BoxStateUpdatedEvent } from '../../box/events/box-state-updated.event'
 import { BoxStoppedEvent } from '../../box/events/box-stopped.event'
 import type { PostHog } from 'posthog-node'
 import { ConsentBoundPostHog } from './consent-bound-posthog'
-import { OnAsyncEvent } from '../../common/decorators/on-async-event.decorator'
-import { Organization } from '../../organization/entities/organization.entity'
-import { OrganizationEvents } from '../../organization/constants/organization-events.constant'
 import { TypedConfigService } from '../../config/typed-config.service'
 import { subscribeBusinessEvents } from '../../common/utils/business-event.util'
 import { logSignupAttributionSkip, signupAttributionEvent } from '../signup-attribution-log'
 import { posthogUpstream } from '../posthog-upstream'
+
+// The Proxy reports every forwarded request and may be up to 7 days late, so a claim outlives that.
+const tunnelHourSeconds = 8 * 24 * 60 * 60
+
+/** The organization and UTC hour that share one PostHog tunnel event; undefined for any other event. */
+function tunnelHourKey(properties: Record<string, unknown> | undefined, occurredAt: Date): string | undefined {
+  if (properties?.['event.name'] !== 'cloud.feature.use' || properties['feature.name'] !== 'tunnel') return
+  return `analytics:tunnel-use:${properties['organization.id']}:${occurredAt.toISOString().slice(0, 13)}`
+}
+
+const groupIdentifyEvent = (group: Parameters<PostHog['groupIdentify']>[0]) => ({
+  event: '$groupidentify',
+  distinctId: group.distinctId || `$${group.groupType}_${group.groupKey}`,
+  properties: { $group_type: group.groupType, $group_key: group.groupKey, $group_set: group.properties },
+})
 
 @Injectable()
 export class AnalyticsService implements OnApplicationShutdown {
@@ -110,7 +122,11 @@ export class AnalyticsService implements OnApplicationShutdown {
         subjects,
         consentSince ?? occurredAt,
         async () => {
+          const tunnelHour = tunnelHourKey(event.properties, occurredAt)
+          if (tunnelHour) return this.consent.deliverOnce(tunnelHour, tunnelHourSeconds, deliver)
           await (identified ? this.accountFacts.attach(distinctId, deliver) : deliver())
+          // A member request proves the organization is committed. It also picks up renames.
+          if (event.event === 'org.active') await this.identifyOrganizations(client, subjects.organizations)
         },
         onSkip,
         event.event === signupAttributionEvent ? 'signup' : 'product',
@@ -120,16 +136,21 @@ export class AnalyticsService implements OnApplicationShutdown {
     void delivery.finally(() => this.pending.delete(delivery))
   }
 
+  /** The caller has already checked consent for these organizations. */
+  private async identifyOrganizations(client: ConsentBoundPostHog, organizationIds: string[]): Promise<void> {
+    const environment = this.configService.get('posthog.environment')
+    for (const groupKey of organizationIds) {
+      await this.accountFacts.identifyOrganization(groupKey, (facts) =>
+        client.deliver(
+          groupIdentifyEvent({ groupType: 'organization', groupKey, properties: { ...facts, environment } }),
+        ),
+      )
+    }
+  }
+
   groupIdentify(group: Parameters<PostHog['groupIdentify']>[0], users: string[] = []): void {
     if (!group.groupKey) return
-    this.capture(
-      {
-        event: '$groupidentify',
-        distinctId: group.distinctId || `$${group.groupType}_${group.groupKey}`,
-        properties: { $group_type: group.groupType, $group_key: group.groupKey, $group_set: group.properties },
-      },
-      { users, organizations: [group.groupKey] },
-    )
+    this.capture(groupIdentifyEvent(group), { users, organizations: [group.groupKey] })
   }
 
   async onApplicationShutdown(): Promise<void> {
@@ -176,27 +197,5 @@ export class AnalyticsService implements OnApplicationShutdown {
   @OnEvent(BoxEvents.STATE_UPDATED)
   async handleBoxStateUpdatedEvent(event: BoxStateUpdatedEvent) {
     this.logger.debug(`Box state updated: ${JSON.stringify(event)}`)
-  }
-
-  @OnAsyncEvent({
-    event: OrganizationEvents.CREATED,
-  })
-  async handleOrganizationCreatedEvent(payload: Organization) {
-    if (!this.posthog) {
-      return
-    }
-
-    this.groupIdentify({
-      groupType: 'organization',
-      groupKey: payload.id,
-      properties: {
-        name: payload.name,
-        created_at: payload.createdAt,
-        is_default_for_creator: payload.users?.some(
-          (user) => user.userId === payload.createdBy && user.isDefaultForUser,
-        ),
-        environment: this.configService.get('posthog.environment'),
-      },
-    })
   }
 }

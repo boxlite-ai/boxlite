@@ -367,6 +367,34 @@ it('shows only the target values on a first subscription', async () => {
   await eventually(() => expect(button('Subscribe')?.disabled).toBe(false))
   expect(host.textContent).not.toContain('No subscription')
   expect(host.textContent).toContain('$149/mo')
+  expect(host.textContent).toContain('1.67×')
+  expect(host.textContent).toContain('full allowance')
+})
+
+it('labels the organization and both plans before confirming an upgrade', async () => {
+  api.listPlans.mockResolvedValue([pro, { ...team, priceMonthlyCents: 10_050_025, includedQuotaCents: null }])
+  api.getOrganizationPlan.mockResolvedValue({ ...trialPlan(), planId: pro.id, planName: pro.name, trial: undefined })
+  await visit(`${RoutePath.BILLING_PLAN}/team`)
+  await eventually(() => expect(button('Confirm upgrade')?.disabled).toBe(false))
+  expect(host.textContent).toContain('Acme')
+  const comparison = getByRole(host, 'table', { name: 'Plan details' })
+  expect(getByRole(comparison, 'columnheader', { name: 'Pro' })).toBeDefined()
+  expect(getByRole(comparison, 'columnheader', { name: 'Team' })).toBeDefined()
+  expect(comparison.textContent).toContain('Unlimited')
+  expect(host.textContent).not.toContain('×')
+  expect(host.textContent).toContain('final charge')
+  await act(async () => clickButton('Compare plans'))
+  await eventually(() => expect(getByRole(host, 'tab', { name: 'Plans' }).getAttribute('aria-selected')).toBe('true'))
+  expect(api.upgradePlan).not.toHaveBeenCalled()
+})
+
+it('preserves cents for the monthly charge and allowance', async () => {
+  api.listPlans.mockResolvedValue([{ ...pro, priceMonthlyCents: 1099, includedQuotaCents: 5025 }])
+  await visit(`${RoutePath.BILLING_PLAN}/pro`)
+  await eventually(() => expect(button('Subscribe')?.disabled).toBe(false))
+  expect(host.textContent).toContain('$10.99/mo')
+  expect(host.textContent).toContain('$50.25')
+  expect(host.textContent).toContain('renews monthly at $10.99')
 })
 
 it('waits for eligibility before making the first purchase available', async () => {

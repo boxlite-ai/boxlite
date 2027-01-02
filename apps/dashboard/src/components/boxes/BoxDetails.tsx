@@ -14,6 +14,7 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
 } from '@/components/ui/alert-dialog'
+import { BackLink } from '@/components/BackLink'
 import { Button } from '@/components/ui/button'
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from '@/components/ui/dropdown-menu'
 import { RoutePath } from '@/enums/RoutePath'
@@ -36,18 +37,7 @@ import {
 import { isRecoverable, isStartable, isStoppable, isTransitioning } from '@/lib/utils/box'
 import { OrganizationRolePermissionsEnum, OrganizationUserRoleEnum } from '@boxlite-ai/api-client'
 import { isAxiosError } from 'axios'
-import {
-  ArrowLeft,
-  Check,
-  Container,
-  Copy,
-  MoreVertical,
-  Play,
-  RefreshCw,
-  RotateCcw,
-  Square,
-  Trash2,
-} from '@/components/ui/icon'
+import { Check, Container, Copy, MoreVertical, Play, RefreshCw, RotateCcw, Square, Trash2 } from '@/components/ui/icon'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useAuth } from 'react-oidc-context'
 import { Link, useLocation, useNavigate, useNavigationType, useParams, useSearchParams } from 'react-router-dom'
@@ -242,26 +232,19 @@ function BoxDetailsPage({ page }: { page: BoxView }) {
             : 'min-h-[var(--app-content-height,calc(100dvh_-_60px))]',
       )}
     >
-      <Link
-        to={RoutePath.BOXES}
-        className="inline-flex min-h-6 w-fit flex-none items-center gap-2 text-meta text-muted-foreground hover:text-foreground"
-      >
-        <ArrowLeft className="size-3.5" aria-hidden="true" />
-        Boxes
-      </Link>
+      <BackLink to={RoutePath.BOXES}>Boxes</BackLink>
 
       {isNotFound ? (
         <div className="flex flex-1 flex-col items-center justify-center gap-3 text-center text-muted-foreground">
           <Container className="size-8" strokeWidth={1.3} />
           <div className="text-foreground">Box not found</div>
           <div className="text-meta">Are you sure you&apos;re in the right organization?</div>
-          <button
-            type="button"
-            onClick={() => navigate(RoutePath.BOXES)}
+          <Link
+            to={RoutePath.BOXES}
             className="mt-2 border border-border px-4 py-2 text-body transition-colors hover:bg-card"
           >
             Back to Boxes
-          </button>
+          </Link>
         </div>
       ) : isLoading || !box ? (
         <div className="flex flex-1 items-center justify-center gap-2 text-muted-foreground">

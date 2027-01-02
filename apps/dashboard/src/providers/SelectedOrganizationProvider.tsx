@@ -74,6 +74,7 @@ export function SelectedOrganizationProvider(props: Props) {
   }, [posthog, selectedOrganizationId])
 
   const memberNotices = useRef(new Map<string, string>())
+  const memberNoticeSequence = useRef(0)
   const membersRequest = useRef(0)
   const getOrganizationMembers = useCallback(
     async (selectedOrganizationId: string | null, isCurrent: () => boolean) => {
@@ -95,7 +96,7 @@ export function SelectedOrganizationProvider(props: Props) {
           // A new failure after recovery must survive the previous notice's exit animation.
           const toastId =
             memberNotices.current.get(selectedOrganizationId) ??
-            `organization-members:${selectedOrganizationId}:${membersRequest.current}`
+            `organization-members:${selectedOrganizationId}:${++memberNoticeSequence.current}`
           memberNotices.current.set(selectedOrganizationId, toastId)
           handleApiError(error, 'Failed to fetch organization members', { toastId })
         }

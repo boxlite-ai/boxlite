@@ -42,6 +42,9 @@ vi.mock('@/hooks/useSelectedOrganization', () => ({
   }),
 }))
 vi.mock('@/hooks/queries/usePlansQuery', () => ({ usePlansQuery: () => state.catalog }))
+vi.mock('@/hooks/queries/useOrganizationBoxLimitsQuery', () => ({
+  useOrganizationBoxLimitsQuery: () => ({ isLoading: true }),
+}))
 vi.mock('@/hooks/queries/billingQueries', () => ({
   useOwnerPlanQuery: () => state.subscription,
   useOwnerTrialEligibilityQuery: () => state.eligibility,
@@ -90,6 +93,7 @@ describe('Plans section states', () => {
   it('keeps the comparison available while fresh eligibility is pending', () => {
     state.eligibility.isFetching = true
     const host = render()
+    expect(host.textContent).toContain('Loading organization limits')
     expect(host.querySelector('thead')?.textContent).not.toContain('Free Trial')
     expect(host.textContent).toContain('Checking eligibility')
     expect(host.textContent).not.toContain('Not eligible')

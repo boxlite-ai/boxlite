@@ -10,7 +10,11 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogTitle } f
 import { Bot, Check, Code2, Container, CreditCardIcon, Globe, SparklesIcon, Terminal } from '@/components/ui/icon'
 import { RadioGroup, RadioGroupCard } from '@/components/ui/radio-group'
 import { RoutePath } from '@/enums/RoutePath'
-import { useOwnerTrialEligibilityQuery, useOwnerWalletQuery } from '@/hooks/queries/billingQueries'
+import {
+  useBillingWritePending,
+  useOwnerTrialEligibilityQuery,
+  useOwnerWalletQuery,
+} from '@/hooks/queries/billingQueries'
 import { usePlansQuery } from '@/hooks/queries/usePlansQuery'
 import { useConfig } from '@/hooks/useConfig'
 import { useConnectCard } from '@/hooks/useConnectCard'
@@ -24,11 +28,18 @@ import { formatAmount } from '@/lib/utils'
 import { FIRST_RUN_USE_CASES, hasCompletedWelcome, type FirstRunUseCase } from '@/lib/first-run'
 import { PLAN_PRESENTATION, planTierIndex } from '@/components/billing/planBenefits'
 import { findTrialPlans } from '@/lib/trial-offer'
+import type { OrganizationWallet } from '@/billing-api'
+import { WelcomeCoupon } from './WelcomeCoupon'
 
-/**
- * Owner prompt shown on Console entry. The first visit in a browser adds the welcome and an
- * optional use case; every page load while the organization has no card asks for one.
- */
+function needsPaymentMethod(wallet?: OrganizationWallet) {
+  return (
+    wallet?.creditCardConnected === false &&
+    Number.isFinite(wallet.ongoingBalanceCents) &&
+    wallet.ongoingBalanceCents <= 0
+  )
+}
+
+/** Welcome asks about use cases once. Only an unfunded, cardless owner gets a recurring offer. */
 export function WelcomeDialog() {
   const { user } = useAuth()
   const navigate = useNavigate()
@@ -38,6 +49,7 @@ export function WelcomeDialog() {
   const { connectCard } = useConnectCard()
   const { saveUseCase, complete } = useWelcomeOnboarding()
   const [closed, setClosed] = useState(false)
+  const [couponOpen, setCouponOpen] = useState(false)
   const [useCase, setUseCase] = useState<FirstRunUseCase | null>(null)
   const upgrade = useUpgradePlanMutation()
   const [submission, setSubmission] = useState<'idle' | 'submitting' | 'redirecting'>('idle')
@@ -56,13 +68,16 @@ export function WelcomeDialog() {
     setSubmission('idle')
   }, [startCheckout, userId, organizationId, isOwner])
   const wallet = useOwnerWalletQuery()
+  const redeeming = useBillingWritePending('coupon', organizationId ?? '')
+  const billingOwner = isOwner && !!userId && !!organizationId && !!config.billingApiUrl
+  const canRedeem = billingOwner && user?.profile.email_verified === true
+  const enteringCode = canRedeem && couponOpen
   const needsCard =
-    isOwner &&
-    !!userId &&
-    !!organizationId &&
-    !!config.billingApiUrl &&
+    billingOwner &&
+    wallet.isSuccess &&
     !wallet.isPlaceholderData &&
-    wallet.data?.creditCardConnected === false
+    (!wallet.isFetching || submission === 'submitting') &&
+    needsPaymentMethod(wallet.data)
   const plans = usePlansQuery({ enabled: needsCard })
   const eligibility = useOwnerTrialEligibilityQuery()
   const trials =
@@ -78,12 +93,11 @@ export function WelcomeDialog() {
   const firstVisit = isOwner && !!userId && !!organizationId && !hasCompletedWelcome(userId, organizationId)
   const open =
     !closed &&
-    (firstVisit || needsCard) &&
+    (firstVisit || needsCard || enteringCode) &&
     (submitting || !(userId && organizationId && readPaymentWarning({ userId, organizationId })))
 
   const close = () => {
     startCheckout()
-    // Closing lasts until the next page load; the card prompt returns while no card is bound.
     setClosed(true)
     if (!firstVisit) return
     if (!useCase || useCaseSaved.current || saveUseCase.isError) {
@@ -137,10 +151,11 @@ export function WelcomeDialog() {
     try {
       const current = await wallet.refetch({ throwOnError: true })
       if (!isCurrent()) return
-      if (current.data?.creditCardConnected !== false) {
+      if (!needsPaymentMethod(current.data)) {
         setClosed(true)
         setSubmission('idle')
-        navigate(RoutePath.BILLING)
+        if (current.data?.creditCardConnected) navigate(RoutePath.BILLING)
+        else if (firstVisit) complete()
         return
       }
       const checkoutUrl = await submitPlanPayment(
@@ -204,10 +219,22 @@ export function WelcomeDialog() {
       >
         <div className="min-h-0 overflow-y-auto">
           <header className="px-6 pb-5 pt-6">
-            <DialogTitle>{title}</DialogTitle>
-            <DialogDescription className="mt-2 leading-relaxed">{description}</DialogDescription>
+            <DialogTitle>{enteringCode ? 'Redeem code' : title}</DialogTitle>
+            <DialogDescription className="mt-2 leading-relaxed [overflow-wrap:anywhere]">
+              {enteringCode
+                ? `Apply wallet credit to ${selectedOrganization?.name || 'this organization'} without changing your plan.`
+                : description}
+            </DialogDescription>
           </header>
-          {firstVisit && (
+          {enteringCode && open && organizationId && (
+            <WelcomeCoupon
+              organizationId={organizationId}
+              pending={redeeming}
+              onRedeemed={close}
+              onBack={() => setCouponOpen(false)}
+            />
+          )}
+          {firstVisit && !enteringCode && (
             <fieldset disabled={saveUseCase.isPending} className="border-t border-border px-6 py-5">
               <legend className="float-left mb-3 w-full text-body font-medium text-foreground">
                 What are you building? <span className="font-normal text-muted-foreground">Optional</span>
@@ -261,7 +288,7 @@ export function WelcomeDialog() {
               )}
             </fieldset>
           )}
-          {needsCard && (
+          {needsCard && !enteringCode && (
             <ol aria-label="Payment steps" className="flex flex-col gap-5 border-t border-border px-6 py-5">
               <Step number={1} title="Add a payment method" current last={false}>
                 Stripe places a temporary $0.50 hold to verify your card and releases it automatically.
@@ -308,15 +335,11 @@ export function WelcomeDialog() {
             </ol>
           )}
         </div>
-        <DialogFooter className="shrink-0 flex-col items-stretch gap-3 border-t border-border bg-card/60 px-6 py-4 sm:items-center sm:justify-between">
-          <div className="space-y-2">
-            {saveUseCase.isError && (
+        <DialogFooter className="shrink-0 flex-col gap-3 border-t border-border bg-card/60 px-6 py-4 sm:flex-col">
+          <div className="space-y-2 empty:hidden">
+            {saveUseCase.isError && !enteringCode && (
               <p role="alert" className="text-meta text-foreground">
-                Could not save your answer. Try again or{' '}
-                <button type="button" className="min-h-6 underline" onClick={close}>
-                  skip
-                </button>
-                .
+                Could not save your answer. Try again or skip.
               </p>
             )}
             {firstVisit && (
@@ -342,7 +365,7 @@ export function WelcomeDialog() {
                 .
               </p>
             )}
-            {trial && (
+            {trial && !enteringCode && (
               <p id={trialTermsId} aria-live="polite" className="text-body leading-snug">
                 <strong>{planLabel(trial.plan.name)}</strong>
                 {' · '}
@@ -353,17 +376,31 @@ export function WelcomeDialog() {
               </p>
             )}
           </div>
-          <AsciiButton
-            type="button"
-            variant="primary"
-            className="inline-flex h-10 shrink-0 items-center justify-center gap-2 px-5"
-            disabled={saveUseCase.isPending || submitting}
-            aria-describedby={trial ? trialTermsId : undefined}
-            onClick={primary.run}
-          >
-            {needsCard && <CreditCardIcon aria-hidden className="size-4" />}
-            {submitting ? 'Redirecting to Stripe…' : saveUseCase.isPending ? 'Saving…' : primary.label}
-          </AsciiButton>
+          <div className="flex flex-wrap items-center gap-2">
+            <AsciiButton variant="quiet" className="mr-auto" onClick={close}>
+              Skip
+            </AsciiButton>
+            {canRedeem && !enteringCode && (
+              <AsciiButton
+                disabled={saveUseCase.isPending || submitting || redeeming}
+                onClick={() => setCouponOpen(true)}
+              >
+                Redeem code
+              </AsciiButton>
+            )}
+            {!enteringCode && (
+              <AsciiButton
+                variant="primary"
+                className="h-10 px-5 max-sm:w-full"
+                disabled={saveUseCase.isPending || submitting || (needsCard && redeeming)}
+                aria-describedby={trial ? trialTermsId : undefined}
+                onClick={primary.run}
+              >
+                {needsCard && <CreditCardIcon aria-hidden className="size-4" />}
+                {submitting ? 'Redirecting to Stripe…' : saveUseCase.isPending ? 'Saving…' : primary.label}
+              </AsciiButton>
+            )}
+          </div>
         </DialogFooter>
       </DialogContent>
     </Dialog>

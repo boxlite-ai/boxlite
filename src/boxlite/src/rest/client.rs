@@ -12,7 +12,7 @@ use tokio::sync::RwLock;
 use boxlite_shared::errors::{BoxliteError, BoxliteResult, INSUFFICIENT_BALANCE_MESSAGE};
 
 use super::credential::{AccessToken, Credential};
-use super::error::{map_http_body, map_plain_reply};
+use super::error::{PROXY_AUTH_REQUIRED, authentication_error, map_http_body, map_plain_reply};
 use super::options::BoxliteRestOptions;
 use super::types::{
     BoxResponse, CreateBoxRequest, ErrorModel, ExecRequest, ExecResponse, ServerCapabilities,
@@ -32,6 +32,10 @@ pub(super) async fn read_bounded_body(
     response: &mut reqwest::Response,
     resource: &str,
 ) -> BoxliteResult<Vec<u8>> {
+    // A size limit or a truncated agent response must not mask an auth challenge.
+    if let Some(error) = authentication_error(response.status()) {
+        return Err(error);
+    }
     let mut body = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(transport_error)? {
         if chunk.len() > JSON_RESPONSE_MAX_BYTES.saturating_sub(body.len()) {
@@ -166,12 +170,40 @@ pub(crate) struct ApiClient {
     config_cache: Arc<RwLock<Option<ServerConfig>>>,
 }
 
+/// The tunnel trusts only local roots. REST also keeps reqwest's bundled public roots.
+fn local_roots() -> BoxliteResult<(rustls::RootCertStore, Vec<reqwest::Certificate>)> {
+    let mut store = rustls::RootCertStore::empty();
+    let mut certificates = Vec::new();
+    let loaded = rustls_native_certs::load_native_certs();
+    for cert in loaded.certs {
+        // reqwest adds extra roots strictly. Skip individual malformed entries
+        // just as the tunnel does, so they cannot invalidate a usable store.
+        if store.add(cert.as_ref().into()).is_ok() {
+            certificates.push(reqwest::Certificate::from_der(cert.as_ref()).map_err(|_| {
+                BoxliteError::Config("failed to import a local TLS certificate".into())
+            })?);
+        }
+    }
+    if store.is_empty() {
+        return Err(BoxliteError::Config(
+            "failed to load TLS roots: no valid local CA certificates. Check the system store, SSL_CERT_FILE and SSL_CERT_DIR".into(),
+        ));
+    }
+    Ok((store, certificates))
+}
+
 impl ApiClient {
     pub fn new(config: &BoxliteRestOptions) -> BoxliteResult<Self> {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let (tunnel_roots, certificates) = local_roots()?;
+        let rest_client = || {
+            certificates.iter().cloned().fold(
+                Client::builder().default_headers(client_identity_headers()),
+                reqwest::ClientBuilder::add_root_certificate,
+            )
+        };
         let request_client = || {
-            Client::builder()
-                .default_headers(client_identity_headers())
+            rest_client()
                 .timeout(std::time::Duration::from_secs(300))
                 .connect_timeout(std::time::Duration::from_secs(300))
         };
@@ -186,16 +218,17 @@ impl ApiClient {
             .map_err(|e| {
                 BoxliteError::Config(format!("failed to create single-attempt HTTP client: {e}"))
             })?;
-        let stream_http = Client::builder()
-            .default_headers(client_identity_headers())
+        let stream_http = rest_client()
             .connect_timeout(std::time::Duration::from_secs(30))
             .build()
             .map_err(|e| {
                 BoxliteError::Config(format!("failed to create streaming HTTP client: {e}"))
             })?;
+        let tunnel_tls = rustls::ClientConfig::builder()
+            .with_root_certificates(tunnel_roots)
+            .with_no_client_auth();
         let tunnel_connector = hyper_rustls::HttpsConnectorBuilder::new()
-            .with_native_roots()
-            .map_err(|e| BoxliteError::Config(format!("failed to load TLS roots: {e}")))?
+            .with_tls_config(tunnel_tls)
             .https_or_http()
             .enable_http1()
             .build();
@@ -1056,21 +1089,51 @@ impl ApiClient {
     }
 }
 
-/// Convert a `reqwest::Error` into a typed `BoxliteError::Network` with
-/// the underlying cause described in the message. Distinguishes
-/// connect/DNS/TLS failures from request-build failures from timeouts
-/// so the user can act on the diagnosis — a connect refused is "is the
-/// server running?" while a builder error is a client-side bug.
-///
-/// The wrapper preserves the original `reqwest::Error` Display chain
-/// (URL, status, cause) which usually includes the destination host —
-/// invaluable for diagnosing transparent-proxy regressions like the
-/// Clash `:7890` interception that produced bare 502s in
-/// production.
+fn connection_failure(mut cause: &(dyn std::error::Error + 'static)) -> &'static str {
+    use hyper_util::client::legacy::connect::{HttpConnector, proxy::Tunnel};
+    use rustls::CertificateError;
+
+    // hyper-util exposes the CONNECT error through the connector's Service.
+    type TunnelError = <Tunnel<HttpConnector> as tower::Service<http::Uri>>::Error;
+    loop {
+        if matches!(
+            cause.downcast_ref::<TunnelError>(),
+            Some(TunnelError::ProxyAuthRequired)
+        ) {
+            return PROXY_AUTH_REQUIRED;
+        }
+        if let Some(rustls::Error::InvalidCertificate(reason)) =
+            cause.downcast_ref::<rustls::Error>()
+        {
+            return match reason {
+                CertificateError::UnknownIssuer => {
+                    "TLS certificate has an unknown issuer. Check the system store, SSL_CERT_FILE and SSL_CERT_DIR"
+                }
+                CertificateError::NotValidForName
+                | CertificateError::NotValidForNameContext { .. } => {
+                    "TLS certificate hostname mismatch"
+                }
+                _ => "TLS certificate verification failed",
+            };
+        }
+        // io::Error::source skips its payload, which can be the rustls error itself.
+        if let Some(inner) = cause
+            .downcast_ref::<std::io::Error>()
+            .and_then(std::io::Error::get_ref)
+        {
+            cause = inner;
+        } else if let Some(source) = cause.source() {
+            cause = source;
+        } else {
+            return "connect failed";
+        }
+    }
+}
+
+/// Raw errors and request URLs can include proxy credentials or signed queries.
 pub(super) fn transport_error(err: reqwest::Error) -> BoxliteError {
-    let url_hint = err.url().map(|u| u.as_str().to_string());
     let kind = if err.is_connect() {
-        "connect failed"
+        connection_failure(&err)
     } else if err.is_timeout() {
         "timed out"
     } else if err.is_request() {
@@ -1080,9 +1143,9 @@ pub(super) fn transport_error(err: reqwest::Error) -> BoxliteError {
     } else {
         "transport error"
     };
-    let detail = match url_hint {
-        Some(url) => format!("{kind} reaching {url}: {err}"),
-        None => format!("{kind}: {err}"),
+    let detail = match err.url() {
+        Some(url) => format!("{kind} ({})", url.origin().ascii_serialization()),
+        None => kind.to_owned(),
     };
     BoxliteError::Network(detail)
 }
@@ -1174,6 +1237,7 @@ fn ensure_capability(name: &str, enabled: Option<bool>) -> BoxliteResult<()> {
 #[cfg(test)]
 mod tests {
     mod agents;
+    mod proxy;
     use super::ensure_capability;
     use super::*;
     use crate::rest::credential::{AccessToken, Credential};

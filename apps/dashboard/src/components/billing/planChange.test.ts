@@ -130,7 +130,7 @@ describe('comparisons', () => {
     expect(summarize('max', LIVE_PRO).comparisons).toEqual([
       { label: 'Price', from: '$149/mo', to: '$499/mo' },
       { label: 'Included quota', from: '$250', to: '$900' },
-      { label: 'Concurrency', from: '100 boxes', to: '1000 boxes' },
+      { label: 'Total Boxes (including stopped)', from: '100', to: '1,000' },
     ])
   })
 
@@ -235,15 +235,16 @@ describe('quota and wallet', () => {
     expect(summarize('starter', { ...LIVE_PRO, quotaRemainingCents: null }).quotaNote).toBeNull()
   })
 
-  it('names the wallet balance that funds overage', () => {
+  it('shows the available wallet balance after pending charges for overage', () => {
     const summary = summarize('starter', LIVE_PRO, {
       balanceCents: 1_000,
-      ongoingBalanceCents: 1_000,
+      ongoingBalanceCents: 999,
       name: 'Wallet',
       creditCardConnected: false,
     })
 
-    expect(summary.walletNote).toContain('$10.00')
+    expect(summary.walletNote).toContain('$9.99 available')
+    expect(summary.walletNote).not.toContain('$10.00')
   })
 
   it('omits the wallet note before the wallet loads', () => {
@@ -425,7 +426,7 @@ describe('scheduledChange', () => {
   })
 
   it('reassures that the current plan holds until then', () => {
-    expect(queued({ pendingPlanId: 'starter' })?.text).toContain("Pro's quota and concurrency stay yours")
+    expect(queued({ pendingPlanId: 'starter' })?.text).toContain("Pro's quota and Box limit stay yours")
   })
 
   // ThisCycleCard printed the raw id here; user-facing copy should not.

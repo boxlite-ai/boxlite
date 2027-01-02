@@ -2,7 +2,7 @@
 
 Every existing and new organization can use webhooks when the deployment has
 [Svix](https://svix.com) configured. Owners manage one public HTTPS callback in
-[Management → Webhooks](../../../dashboard/README.md#webhook). BoxLite stores
+[Developers → Webhooks](../../../dashboard/README.md#webhook). BoxLite stores
 the requested address and configures the endpoint through the Svix API.
 Svix signs and delivers both event notifications and tests.
 
@@ -347,7 +347,7 @@ can produce `checkpoint_cancelled` before destruction begins.
 ### Testing
 
 Use a development organization and a receiver you control. Save the receiver
-in **Management → Webhooks** and select **Test**. Verify the signature on the
+in **Developers → Webhooks** and select **Test**. Verify the signature on the
 raw request body with the signing secret. Confirm that the reported HTTP status matches
 the receiver's response.
 

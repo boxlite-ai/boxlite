@@ -9,12 +9,16 @@ import { WelcomeDialog } from '../first-run/WelcomeDialog'
 
 const state = vi.hoisted(() => ({
   role: 'owner' as string,
+  verified: true,
+  orgId: 'org',
+  redeemCoupon: vi.fn(),
   save: vi.fn(),
   saved: vi.fn(),
   connectCard: vi.fn(),
   navigate: vi.fn(),
   billingApiUrl: undefined as string | undefined,
-  wallet: undefined as { creditCardConnected: boolean } | undefined,
+  wallet: undefined as { creditCardConnected: boolean; ongoingBalanceCents?: number } | undefined,
+  walletStatus: 'success' as 'success' | 'error' | 'pending' | 'placeholder' | 'refreshing',
   refetch: vi.fn(),
   offers: [] as { name: string; eligible: boolean; durationSeconds: number }[],
   upgrade: vi.fn(),
@@ -26,21 +30,36 @@ const state = vi.hoisted(() => ({
 const starter = { id: 'starter', name: 'Starter', priceMonthlyCents: 2_000, selfServe: true }
 const team = { id: 'team', name: 'Team', priceMonthlyCents: 9_900, selfServe: true }
 vi.mock('@/hooks/useApi', () => ({
-  useApi: () => ({ saveOrganizationOnboarding: state.save, getOrganizationOnboarding: state.saved }),
+  useApi: () => ({
+    saveOrganizationOnboarding: state.save,
+    getOrganizationOnboarding: state.saved,
+    billingApi: { redeemCoupon: state.redeemCoupon },
+  }),
 }))
-vi.mock('react-oidc-context', () => ({ useAuth: () => ({ user: { profile: { sub: 'user' } } }) }))
+vi.mock('react-oidc-context', () => ({
+  useAuth: () => ({ user: { profile: { sub: 'user', email_verified: state.verified } } }),
+}))
 vi.mock('react-router-dom', () => ({ useNavigate: () => state.navigate }))
 vi.mock('@/hooks/useConfig', () => ({ useConfig: () => ({ billingApiUrl: state.billingApiUrl }) }))
 vi.mock('@/hooks/useSelectedOrganization', () => ({
   useSelectedOrganization: () => ({
-    selectedOrganization: { id: 'org', name: 'Default org' },
+    selectedOrganization: { id: state.orgId, name: 'Default org' },
     organizationMembersStatus: 'ready',
     authenticatedUserOrganizationMember: { userId: 'user', role: state.role },
   }),
 }))
 vi.mock('@/hooks/useConnectCard', () => ({ useConnectCard: () => ({ connectCard: state.connectCard }) }))
-vi.mock('@/hooks/queries/billingQueries', () => ({
-  useOwnerWalletQuery: () => ({ data: state.wallet, refetch: state.refetch }),
+vi.mock('@/hooks/queries/billingQueries', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/hooks/queries/billingQueries')>()),
+  useOwnerWalletQuery: () => ({
+    data: state.wallet,
+    refetch: state.refetch,
+    isSuccess: ['success', 'placeholder', 'refreshing'].includes(state.walletStatus),
+    isFetching: state.walletStatus === 'refreshing',
+    isPlaceholderData: state.walletStatus === 'placeholder',
+    isError: state.walletStatus === 'error',
+    isLoading: state.walletStatus === 'pending',
+  }),
   useOwnerTrialEligibilityQuery: () => ({ data: state.offers, isSuccess: true, isFetching: false }),
 }))
 vi.mock('@/hooks/mutations/useUpgradePlanMutation', () => ({
@@ -61,6 +80,10 @@ beforeEach(() => {
   sessionStorage.clear()
   state.refetch.mockReset().mockImplementation(async () => ({ data: state.wallet }))
   Object.assign(state, { role: 'owner', billingApiUrl: undefined, wallet: undefined, offers: [] })
+  state.verified = true
+  state.orgId = 'org'
+  state.walletStatus = 'success'
+  state.redeemCoupon.mockReset().mockResolvedValue('Coupon redeemed')
   state.save.mockReset().mockResolvedValue(undefined)
   state.saved.mockReset().mockResolvedValue(null)
   state.connectCard.mockReset()
@@ -100,9 +123,9 @@ async function remount() {
   root = createRoot(host)
   await mount()
 }
-function billingWithoutCard() {
+function billingWithoutCard(ongoingBalanceCents = 0) {
   state.billingApiUrl = 'https://billing.example'
-  state.wallet = { creditCardConnected: false }
+  state.wallet = { creditCardConnected: false, ongoingBalanceCents }
 }
 const dialog = () => document.querySelector('[role="dialog"]')
 /** Dismisses the dialog the way Radix does for a click outside the card. */
@@ -310,7 +333,7 @@ it('names the single eligible plan in the title on later visits', async () => {
   expect(state.forget.mock.invocationCallOrder[0]).toBeLessThan(state.upgrade.mock.invocationCallOrder[0])
 })
 
-it('asks for a card on every page load until one is added, without repeating the welcome', async () => {
+it('asks an unfunded owner for a card on each load without repeating the welcome', async () => {
   billingWithoutCard()
   localStorage.setItem('boxlite:welcome:user:org', JSON.stringify({ completedAt: 1 }))
   await mount()
@@ -324,6 +347,109 @@ it('asks for a card on every page load until one is added, without repeating the
   await remount()
   expect(dialog()).toBeNull()
 })
+
+it('keeps the first question without a trial offer when funded, then stays closed on reload', async () => {
+  billingWithoutCard(1)
+  state.offers = [{ name: 'Starter', eligible: true, durationSeconds: 259_200 }]
+  await mount()
+  expect(screen.getByRole('radiogroup', { name: 'Use case' })).toBeTruthy()
+  expect(dialog()?.textContent).not.toMatch(/trial|payment method/i)
+  await click('Get started')
+  await remount()
+  expect(dialog()).toBeNull()
+})
+
+it.each(['pending', 'error', 'placeholder', 'refreshing', 'missing'] as const)(
+  'withholds the card offer when the wallet state is %s',
+  async (status) => {
+    billingWithoutCard()
+    if (status === 'missing') state.wallet = { creditCardConnected: false }
+    else state.walletStatus = status
+    await mount()
+    expect(dialog()?.textContent).toContain('What are you building?')
+    expect(dialog()?.textContent).not.toContain('Add a payment method')
+    await click('Get started')
+    await remount()
+    expect(dialog()).toBeNull()
+  },
+)
+
+it('lets an unverified owner skip the card prompt without exposing redemption', async () => {
+  billingWithoutCard(-1)
+  state.verified = false
+  await mount()
+  expect(screen.queryByRole('button', { name: 'Redeem code' })).toBeNull()
+  await click('Skip')
+  expect(dialog()).toBeNull()
+  expect(state.connectCard).not.toHaveBeenCalled()
+  await remount()
+  expect(screen.getByRole('button', { name: 'Add payment method' })).toBeTruthy()
+})
+
+async function enterCoupon() {
+  billingWithoutCard()
+  state.offers = [{ name: 'Starter', eligible: true, durationSeconds: 259_200 }]
+  await mount()
+  await click('Redeem code')
+  const field = screen.getByRole<HTMLInputElement>('textbox', { name: 'Coupon code' })
+  expect(document.activeElement).toBe(field)
+  expect(dialog()?.textContent).toContain('Apply wallet credit to Default org without changing your plan.')
+  await act(async () => userEvent.type(field, 'Team#20'))
+  expect(state.redeemCoupon).not.toHaveBeenCalled()
+  return field
+}
+
+it('retains a rejected code and redeems on explicit retry without starting a trial', async () => {
+  state.redeemCoupon.mockRejectedValueOnce(new Error('Try again'))
+  const field = await enterCoupon()
+  await click('Redeem')
+  expect(screen.getByRole('alert').textContent).toContain('Try again')
+  expect(field.value).toBe('Team#20')
+  await click('Redeem')
+  expect(state.redeemCoupon.mock.calls).toEqual([
+    ['org', 'Team#20'],
+    ['org', 'Team#20'],
+  ])
+  expect(dialog()).toBeNull()
+  expect(state.toast).toHaveBeenCalledWith('Coupon redeemed')
+  expect(state.connectCard).not.toHaveBeenCalled()
+  expect(state.upgrade).not.toHaveBeenCalled()
+  expect(state.navigate).not.toHaveBeenCalled()
+  expect(state.forget).not.toHaveBeenCalled()
+  expect(state.remember).not.toHaveBeenCalled()
+  billingWithoutCard(2_000)
+  await remount()
+  expect(dialog()).toBeNull()
+})
+
+it.each(['dismissal', 'verification loss', 'organization switch'])(
+  'keeps redemption exclusive and ignores a late confirmation after %s',
+  async (reason) => {
+    const redemption = Promise.withResolvers<string>()
+    state.redeemCoupon.mockReturnValueOnce(redemption.promise)
+    await enterCoupon()
+    await click('Redeem')
+    await click('Redeem')
+    expect(state.redeemCoupon).toHaveBeenCalledTimes(1)
+    expect(screen.queryByRole('button', { name: 'Start free trial' })).toBeNull()
+    if (reason === 'dismissal') await clickOutside()
+    else if (reason === 'organization switch') {
+      state.orgId = 'other'
+      await remount()
+      expect(state.redeemCoupon).toHaveBeenCalledWith('org', 'Team#20')
+      expect(screen.queryByRole('textbox', { name: 'Coupon code' })).toBeNull()
+    } else {
+      state.verified = false
+      await mount()
+      expect(screen.queryByRole('textbox', { name: 'Coupon code' })).toBeNull()
+    }
+    await act(async () => redemption.resolve('Coupon redeemed'))
+    if (reason === 'dismissal') expect(dialog()).toBeNull()
+    else expect(dialog()?.textContent).toContain('What are you building?')
+    expect(state.toast).not.toHaveBeenCalled()
+    expect(state.upgrade).not.toHaveBeenCalled()
+  },
+)
 
 it('makes no trial claim and opens card setup when no trial applies', async () => {
   billingWithoutCard()
@@ -373,6 +499,16 @@ it('checks that the wallet still needs a card before starting a Welcome purchase
   await click('Start free trial')
   expect(state.upgrade).not.toHaveBeenCalled()
   expect(state.remember).not.toHaveBeenCalled()
+})
+
+it('stops trial checkout if credit arrives during the wallet check', async () => {
+  billingWithoutCard()
+  state.offers = [{ name: 'Starter', eligible: true, durationSeconds: 259_200 }]
+  state.refetch.mockResolvedValue({ data: { creditCardConnected: false, ongoingBalanceCents: 1 } })
+  await mount()
+  await click('Start free trial')
+  expect(state.upgrade).not.toHaveBeenCalled()
+  expect(state.navigate).not.toHaveBeenCalled()
 })
 
 it('billing recovery abandons a trial dismissed during the wallet check', async () => {

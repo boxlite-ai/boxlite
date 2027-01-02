@@ -29,7 +29,6 @@ const state = vi.hoisted(() => ({
 }))
 
 const mocks = vi.hoisted(() => ({
-  navigate: vi.fn(),
   pin: vi.fn(),
   unpin: vi.fn(),
   toastError: vi.fn(),
@@ -73,7 +72,6 @@ vi.mock('@/components/images/UseImageSheet', () => ({
 }))
 vi.mock('react-router-dom', async (importOriginal) => ({
   ...(await importOriginal<typeof import('react-router-dom')>()),
-  useNavigate: () => mocks.navigate,
   useParams: () => ({ idOrRef: 'img-1' }),
 }))
 vi.mock('sonner', () => ({ toast: { error: mocks.toastError, success: mocks.toastSuccess } }))
@@ -188,6 +186,12 @@ const button = (label: string) => [...document.querySelectorAll('button')].find(
 const buttons = (label: string) => [...document.querySelectorAll('button')].filter((b) => b.textContent === label)
 
 describe('an organization image', () => {
+  it('links back to the image list', async () => {
+    await renderPage()
+    const back = [...document.querySelectorAll('a')].find((link) => link.textContent === 'Images')
+    expect(back?.getAttribute('href')).toBe('/dashboard/images')
+  })
+
   it('lists its tags with the digest each is pinned to, and every version', async () => {
     await renderPage()
 
@@ -406,7 +410,7 @@ describe('reading the image', () => {
     await renderPage()
 
     expect(document.querySelector('[role="status"]')?.textContent).toBe('Loading image…')
-    expect(button('Images')).toBeDefined()
+    expect([...document.querySelectorAll('a')].map((link) => link.textContent)).toContain('Images')
   })
 
   it('retains the cached image and retries only the failed image refresh', async () => {
@@ -433,13 +437,5 @@ describe('reading the image', () => {
     expect(mocks.retryBoxes).not.toHaveBeenCalled()
     expect(text()).not.toContain('Tags')
     expect(button('Pin a tag')).toBeUndefined()
-  })
-
-  it('goes back to the images list', async () => {
-    await renderPage()
-
-    await act(async () => button('Images')?.click())
-
-    expect(mocks.navigate).toHaveBeenCalledWith('/dashboard/images')
   })
 })

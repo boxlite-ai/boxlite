@@ -1,7 +1,10 @@
 // Copyright 2026 BoxLite AI
 // SPDX-License-Identifier: AGPL-3.0
 
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
 import { agentModels, type Fields, wireFormat } from './key-providers'
+import { CODEX_VERSION } from './openai.client'
 
 describe('additional agent and model combinations', () => {
   it.each([
@@ -18,6 +21,14 @@ describe('additional agent and model combinations', () => {
     expect(agentModels(provider, ['m'])[agent]).toBeUndefined()
     expect(agentModels(provider, ['m'], {}, [agent + ':' + provider])[agent]).toEqual(['m'])
     expect(wireFormat(agent, provider, 'm')).toBe(format)
+  })
+  it('offers a ChatGPT account from a one-time code to Codex only', () => {
+    expect(agentModels('chatgpt', ['m'], {}, ['opencode:chatgpt'], true)).toEqual({ codex: ['m'] })
+    expect(agentModels('chatgpt', ['m'])).toEqual({ codex: ['m'], opencode: ['openai/m'] })
+  })
+  it('asks for the models of the Codex that our Boxes run', () => {
+    const pinned = readFileSync(join(__dirname, '../../../infra/mdeploy/runner-codex/codex.json'), 'utf8')
+    expect(pinned).toContain(`/rust-v${CODEX_VERSION}/`)
   })
   it('never enables unsupported combinations, even if configured', () => {
     expect(agentModels('grok', ['m'], {}, ['grok-build:grok', 'pi:grok', 'codex:grok'])).toEqual({

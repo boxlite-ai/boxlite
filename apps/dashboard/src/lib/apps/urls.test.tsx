@@ -10,7 +10,7 @@ import { OrganizationRolePermissionsEnum } from '@boxlite-ai/api-client'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { fireEvent, screen, within } from '@testing-library/dom'
 import userEvent from '@testing-library/user-event'
-import axios, { type AxiosResponse, type InternalAxiosRequestConfig } from 'axios'
+import axios, { AxiosError, type AxiosResponse, type InternalAxiosRequestConfig } from 'axios'
 import { act, type ComponentProps, type ReactNode } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { Link, MemoryRouter, Route, Routes } from 'react-router-dom'
@@ -102,6 +102,7 @@ describe('cloud App URL availability', () => {
   let users: AppEndUser[]
   let actionResponse: Promise<AppDetail> | undefined
   let requests: InternalAxiosRequestConfig[]
+  let viewStatus: number
   const adapter = axios.defaults.adapter
   const listApps = vi.fn(async () => [{ ...app, environments: 1 }])
 
@@ -151,8 +152,13 @@ describe('cloud App URL availability', () => {
     actionResponse = undefined
     state.readOnly = false
     requests = []
+    viewStatus = 200
     axios.defaults.adapter = async (request) => {
       requests.push(request)
+      if (viewStatus !== 200 && request.url?.endsWith('/view')) {
+        const response = { config: request, data: {}, status: viewStatus, statusText: '', headers: {} }
+        throw new AxiosError('Request failed', undefined, request, undefined, response)
+      }
       let data: unknown
       if (request.url === '/v1/org-a/apps') data = await listApps()
       else if (request.url === '/v1/org-a/apps/deleted') data = []
@@ -180,6 +186,27 @@ describe('cloud App URL availability', () => {
     document.body.innerHTML = ''
     vi.unstubAllGlobals()
     vi.unstubAllEnvs()
+  })
+
+  it('links back to the Applet list without repeating the app name', async () => {
+    render('/dashboard/apps/demo')
+    await settled()
+    expect(screen.getByRole('link', { name: 'Applet' }).getAttribute('href')).toBe('/dashboard/apps')
+    expect(screen.getAllByText(app.name)).toEqual([screen.getByRole('heading', { level: 1, name: app.name })])
+  })
+
+  it.each([
+    [404, 'App not found'],
+    [500, 'The app could not be loaded'],
+  ])('names the requested app when loading fails with %s', async (status, message) => {
+    viewStatus = status
+    render('/dashboard/apps/missing-app')
+    await settled()
+    expect(screen.getByText(message)).toBeTruthy()
+    expect(screen.getByText('missing-app')).toBeTruthy()
+    if (status === 404) {
+      expect(screen.getByRole('link', { name: 'Back to Applet' }).getAttribute('href')).toBe('/dashboard/apps')
+    }
   })
 
   it('keeps the Applet filter mounted while the first count is unknown', async () => {
@@ -443,6 +470,32 @@ describe('cloud App URL availability', () => {
       expect(host.querySelector('[aria-label="Auth settings"]')).not.toBeNull()
     },
   )
+
+  it('keeps Auth settings open and restores the gear when a refresh changes the default section', async () => {
+    render('/dashboard/apps/demo?tab=auth')
+    await settled()
+    const gear = () => screen.getByRole('button', { name: 'Auth settings' })
+    await act(async () => gear().click())
+    const dialog = screen.getByRole('dialog', { name: 'Auth settings' })
+    users = [
+      {
+        id: 'one',
+        email: null,
+        name: 'Alice',
+        provider: 'github',
+        firstSeen: null,
+        lastSeen: null,
+        sessions: 1,
+        blocked: false,
+      },
+    ]
+    await act(async () => cache.invalidateQueries())
+    await settled()
+    expect(host.textContent).toContain('Alice')
+    expect(dialog.contains(document.activeElement)).toBe(true)
+    await act(async () => userEvent.keyboard('{Escape}'))
+    await vi.waitFor(() => expect(document.activeElement).toBe(gear()))
+  })
 
   it('keeps sign-in times and session actions with the right user when filtering', async () => {
     const firstSeen = new Date(Date.now() - 3_600_000).toISOString()

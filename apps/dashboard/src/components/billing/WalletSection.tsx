@@ -22,6 +22,7 @@ import { useSetAutomaticTopUpMutation } from '@/hooks/mutations/useSetAutomaticT
 import { useTopUpWalletMutation } from '@/hooks/mutations/useTopUpWalletMutation'
 import { openCheckout, useConnectCard } from '@/hooks/useConnectCard'
 import {
+  useBillingWritePending,
   useOwnerBillingPortalUrlQuery,
   useOwnerInvoicesQuery,
   useOwnerPaymentMethodsQuery,
@@ -317,6 +318,7 @@ export function WalletSection({
   const billingPortalUrl = billingPortalUrlQuery.data
   const setAutomaticTopUpMutation = useSetAutomaticTopUpMutation()
   const redeemCouponMutation = useRedeemCouponMutation()
+  const redeeming = useBillingWritePending('coupon', selectedOrganization?.id ?? '')
   const topUpWalletMutation = useTopUpWalletMutation()
   const setDefaultPaymentMethodMutation = useSetDefaultPaymentMethodMutation()
   const removePaymentMethodMutation = useRemovePaymentMethodMutation()
@@ -385,7 +387,7 @@ export function WalletSection({
   )
 
   const handleRedeemCoupon = useCallback(async () => {
-    if (!selectedOrganization || !couponCode.trim() || redeemCouponMutation.isPending) {
+    if (!selectedOrganization || !couponCode.trim() || redeeming) {
       return
     }
 
@@ -406,7 +408,7 @@ export function WalletSection({
       if (isCurrent()) setRedeemCouponError(String(error))
       toast.error('Coupon was not redeemed', { description: String(error) })
     }
-  }, [selectedOrganization, couponCode, redeemCouponMutation, editCoupon])
+  }, [selectedOrganization, couponCode, redeemCouponMutation, editCoupon, redeeming])
 
   const amount = selectedPreset ?? oneTimeTopUpAmount
   const topUp = topUpGate(amount)
@@ -512,6 +514,9 @@ export function WalletSection({
                   </a>
                 ) : null}
               </div>
+              <p className="mt-2 text-meta text-muted-foreground">
+                Available balance accounts for pending usage charges.
+              </p>
               {wallet.creditGrantedCents != null && wallet.creditGrantedCents > 0 && (
                 <div className="mt-4 space-y-1 text-meta">
                   <p>Promotional credit · {formatAmount(wallet.creditRemainingCents ?? 0)} remaining</p>
@@ -745,10 +750,11 @@ export function WalletSection({
                         <AsciiButton
                           data-console-action="redeem_coupon"
                           onClick={handleRedeemCoupon}
-                          disabled={!couponCode.trim() || redeemCouponMutation.isPending}
+                          disabled={!couponCode.trim() || redeeming}
+                          aria-busy={redeeming}
                           className="inline-flex shrink-0 items-center gap-2"
                         >
-                          {redeemCouponMutation.isPending && <Spinner />} Redeem
+                          {redeeming && <Spinner aria-hidden="true" />} Redeem
                         </AsciiButton>
                       </div>
                     </div>

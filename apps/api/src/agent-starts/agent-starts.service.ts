@@ -102,8 +102,9 @@ export class AgentStartsService {
     } else {
       if (input.fallback_ids?.length) throw new ConflictException('Select a named key before adding fallback keys.')
       const models = await this.accounts.models(who, input.account)
-      const { fields } = await this.accounts.credential(who, input.account)
-      const offered = agentModels(input.account, models, fields, this.config.get('agentAccounts.pairs'))
+      const { fields, chatgptAccount } = await this.accounts.credential(who, input.account)
+      const pairs = this.config.get('agentAccounts.pairs')
+      const offered = agentModels(input.account, models, fields, pairs, !!chatgptAccount)
       if (!offered[input.agent]?.includes(input.model))
         throw new ConflictException('This model is no longer offered. Pick another one.')
     }
