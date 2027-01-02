@@ -2423,6 +2423,324 @@ mod kvm_e2e {
         });
     }
 
+    #[test]
+    #[ignore = "requires Linux x86_64 with /dev/kvm, cgroup v2, user namespaces, and a boxlite-shim built with native (optional VMM_KERNEL override)"]
+    fn app_snapshot_stop_start_then_full_checkpoint_export_e2e() {
+        let kernel = std::env::var_os("VMM_KERNEL").map(PathBuf::from);
+        if let Some(path) = kernel.as_deref() {
+            assert!(
+                path.is_file(),
+                "VMM_KERNEL does not exist or is not a file: {}",
+                path.display()
+            );
+        }
+        let enable_custom_kernel = kernel.is_some();
+        let kernel_ref = kernel.as_deref();
+
+        if child_stage().as_deref() != Some("ckpt-stop-start-export") {
+            let home = OwnedTestHome::isolated();
+            let warmup_json = default_warmup_env_json(kernel_ref);
+            run_child_stage(
+                "kvm_e2e::app_snapshot_stop_start_then_full_checkpoint_export_e2e",
+                "ckpt-stop-start-export",
+                &home.path,
+                Some(&warmup_json),
+                &[],
+            );
+            return;
+        }
+        let home = BorrowedHome {
+            path: child_home_path(),
+        };
+        let runtime = build_runtime(&home, enable_custom_kernel);
+        current_thread_tokio_rt().block_on(async {
+            trigger_lazy_prewarm(&runtime, kernel_ref, "ckpt-stop-start-export").await;
+            let published = assert_app_snapshot_templates(&home, 1);
+            assert_eq!(published.len(), 1);
+            let template_dir = find_single_template_dir(&home);
+            assert_eq!(published[0].template_dir, template_dir);
+            verify_template_artifacts(&home, &template_dir);
+
+            // 1. Hit the template with jailer enabled and write a persistent rootfs marker before stop.
+            let mut box_a_opts = native_box_opts(kernel_ref);
+            box_a_opts.advanced.security.jailer_enabled = true;
+            let box_a = runtime
+                .create(box_a_opts, Some("app-snap-stop-start-ckpt-src".to_string()))
+                .await
+                .expect("create box A");
+            if let Err(err) = box_a.start().await {
+                panic!(
+                    "start box A failed: {err}\nconsole:\n{}",
+                    read_console_tail(&home, box_a.id().as_str())
+                );
+            }
+            assert_eq!(
+                box_a.info().await.expect("box A info").status,
+                BoxStatus::Running
+            );
+            assert_warmup_marker_value(&home, &box_a, "app-snap-stop-start-ckpt-src").await;
+
+            const PRE_STOP_DISK_PATH: &str = "/var/tmp/app_snap_stop_start_disk";
+            const PRE_STOP_DISK_VALUE: &str = "app-snap-pre-stop-disk-v1";
+            const RAM_SENTINEL_PATH: &str = "/dev/shm/app_snap_stop_start_ram";
+            const RAM_SENTINEL_VALUE: &str = "app-snap-stop-start-ram-v1";
+            const PID_FILE: &str = "/tmp/app_snap_stop_start_pid";
+            const TICK_FILE: &str = "/tmp/app_snap_stop_start_tick";
+
+            let var_tmp_fs = shell_output(
+                &home,
+                &box_a,
+                "awk '$2 == \"/var/tmp\" || $2 == \"/var\" { print $3 }' /proc/mounts",
+            )
+            .await;
+            assert!(
+                !var_tmp_fs.lines().any(|fs| fs.trim() == "tmpfs"),
+                "/var/tmp must be backed by rootfs rather than tmpfs, got: {var_tmp_fs:?}"
+            );
+            shell_output(
+                &home,
+                &box_a,
+                &format!("printf '%s' '{PRE_STOP_DISK_VALUE}' > {PRE_STOP_DISK_PATH} && sync"),
+            )
+            .await;
+
+            // 2. Stop and restart Box A (re-fetching the handle because stop() cancels the
+            //    original handle's shutdown_token) so it cold-boots reusing
+            //    boxes/<id>/disks/disk.qcow2 backed by app-snapshots/roots/<gen>/root.qcow2.
+            let box_a_id = box_a.id().as_str().to_owned();
+            box_a.stop().await.expect("stop box A");
+            drop(box_a);
+
+            let box_a = runtime
+                .get(&box_a_id)
+                .await
+                .expect("get box A")
+                .expect("box A must survive stop");
+            assert_eq!(
+                box_a.info().await.expect("box A info after stop").status,
+                BoxStatus::Stopped
+            );
+            let box_a_disk = home
+                .path
+                .join("boxes")
+                .join(&box_a_id)
+                .join("disks")
+                .join("disk.qcow2");
+            assert!(
+                box_a_disk.is_file(),
+                "box A rootfs disk must exist across stop/start: {}",
+                box_a_disk.display()
+            );
+
+            if let Err(err) = box_a.start().await {
+                panic!(
+                    "restart box A failed: {err}\nconsole:\n{}",
+                    read_console_tail(&home, &box_a_id)
+                );
+            }
+            assert_eq!(
+                box_a.info().await.expect("box A info after restart").status,
+                BoxStatus::Running
+            );
+            assert_warmup_marker_value(&home, &box_a, "app-snap-stop-start-ckpt-src after restart")
+                .await;
+            assert_eq!(
+                shell_output(&home, &box_a, &format!("cat {PRE_STOP_DISK_PATH}")).await,
+                PRE_STOP_DISK_VALUE
+            );
+
+            // Confirm the restarted rootfs qcow2 still backs directly onto the prewarmed generation.
+            let backing_path = {
+                use std::io::{Read, Seek, SeekFrom};
+                let mut f = std::fs::File::open(&box_a_disk).expect("open restarted disk.qcow2");
+                let mut header = [0u8; 20];
+                f.read_exact(&mut header)
+                    .expect("read restarted disk.qcow2 header");
+                assert_eq!(&header[0..4], b"QFI\xfb", "restarted disk must be QCOW2");
+                let offset = u64::from_be_bytes(header[8..16].try_into().unwrap());
+                let size = u32::from_be_bytes(header[16..20].try_into().unwrap()) as usize;
+                assert!(
+                    offset != 0 && size != 0,
+                    "restarted disk.qcow2 must retain its backing file reference"
+                );
+                f.seek(SeekFrom::Start(offset))
+                    .expect("seek to backing file path");
+                let mut buf = vec![0u8; size];
+                f.read_exact(&mut buf).expect("read backing file path");
+                String::from_utf8(buf).expect("backing file path must be UTF-8")
+            };
+            let expected_suffix = format!(
+                "app-snapshots/roots/{}/root.qcow2",
+                published[0].generation_dir
+            );
+            assert!(
+                backing_path.ends_with(&expected_suffix),
+                "expected restarted disk.qcow2 backing path to end with {expected_suffix:?}, got {backing_path:?}"
+            );
+
+            // 3. Establish /dev/shm and live background process state after restart.
+            assert_eq!(
+                shell_output(
+                    &home,
+                    &box_a,
+                    "awk '$2 == \"/dev/shm\" { print $3 }' /proc/mounts"
+                )
+                .await
+                .trim(),
+                "tmpfs"
+            );
+            shell_output(
+                &home,
+                &box_a,
+                &format!(
+                    "printf '%s' '{RAM_SENTINEL_VALUE}' > {RAM_SENTINEL_PATH} && \
+                     sh -c 'echo $$ > {PID_FILE}; i=0; while true; do i=$((i+1)); echo \"$i\" > {TICK_FILE}.tmp && mv {TICK_FILE}.tmp {TICK_FILE}; sleep 0.2; done' \
+                     </dev/null >/dev/null 2>&1 &"
+                ),
+            )
+            .await;
+
+            let snapshot_state = shell_output(
+                &home,
+                &box_a,
+                &format!(
+                    "i=0; while [ \"$i\" -lt 50 ]; do \
+                       if [ -s {PID_FILE} ] && [ -s {TICK_FILE} ]; then \
+                         pid=$(cat {PID_FILE}); tick=$(cat {TICK_FILE}); \
+                         if [ -d \"/proc/$pid\" ] && [ \"$tick\" -ge 2 ]; then \
+                           printf '%s %s' \"$pid\" \"$tick\"; exit 0; \
+                         fi; \
+                       fi; \
+                       i=$((i+1)); sleep 0.1; \
+                     done; \
+                     exit 1"
+                ),
+            )
+            .await;
+            let mut parts = snapshot_state.split_whitespace();
+            let src_pid: u64 = parts
+                .next()
+                .expect("source pid")
+                .parse()
+                .expect("parse source pid");
+            let tick_before_export: u64 = parts
+                .next()
+                .expect("source tick")
+                .parse()
+                .expect("parse source tick");
+            assert!(tick_before_export >= 2);
+
+            // 4. Export a full memory checkpoint from the restarted Box A.
+            let export_dir = tempfile::TempDir::new_in("/tmp").expect("create export dir");
+            let archive = box_a
+                .export(ExportOptions::full(), export_dir.path())
+                .await
+                .expect("export full checkpoint after app-snapshot stop/start");
+            assert!(archive.path().is_file(), "exported archive must exist");
+            assert_eq!(
+                box_a.info().await.expect("box A info after export").status,
+                BoxStatus::Running
+            );
+
+            // 5. Stop/remove Box A and delete the entire template_root to prove archive independence.
+            stop_and_remove(&runtime, "app-snap-stop-start-ckpt-src", box_a).await;
+            let template_root = home.path.join("app-snapshots");
+            std::fs::remove_dir_all(&template_root).expect("remove entire template_root");
+            assert!(!template_root.exists(), "template_root must be deleted");
+
+            // 6. Import and restore Box B, verifying warmup marker, pre-stop disk marker,
+            //    post-restart /dev/shm marker, live pid, and exec.
+            let box_b = runtime
+                .import_box(
+                    archive,
+                    Some("app-snap-stop-start-ckpt-restored".to_string()),
+                )
+                .await
+                .expect("import full checkpoint archive");
+            if let Err(err) = box_b.start().await {
+                panic!(
+                    "start box B failed: {err}\nconsole:\n{}",
+                    read_console_tail(&home, box_b.id().as_str())
+                );
+            }
+            assert_eq!(
+                box_b.info().await.expect("box B info").status,
+                BoxStatus::Running
+            );
+
+            assert_warmup_marker_value(&home, &box_b, "app-snap-stop-start-ckpt-restored").await;
+            assert_eq!(
+                shell_output(&home, &box_b, &format!("cat {PRE_STOP_DISK_PATH}")).await,
+                PRE_STOP_DISK_VALUE
+            );
+            assert_eq!(
+                shell_output(
+                    &home,
+                    &box_b,
+                    "awk '$2 == \"/dev/shm\" { print $3 }' /proc/mounts"
+                )
+                .await
+                .trim(),
+                "tmpfs"
+            );
+            assert_eq!(
+                shell_output(&home, &box_b, &format!("cat {RAM_SENTINEL_PATH}")).await,
+                RAM_SENTINEL_VALUE
+            );
+            let restored_pid: u64 = shell_output(&home, &box_b, &format!("cat {PID_FILE}"))
+                .await
+                .trim()
+                .parse()
+                .expect("parse restored pid");
+            assert_eq!(restored_pid, src_pid);
+            assert_eq!(
+                shell_output(
+                    &home,
+                    &box_b,
+                    &format!(
+                        "kill -0 {restored_pid} && [ -d \"/proc/{restored_pid}\" ] && printf alive"
+                    )
+                )
+                .await,
+                "alive"
+            );
+
+            let tick_base: u64 = shell_output(&home, &box_b, &format!("cat {TICK_FILE}"))
+                .await
+                .trim()
+                .parse()
+                .expect("parse restored tick baseline");
+            assert!(tick_base >= tick_before_export);
+            let tick_after: u64 = shell_output(
+                &home,
+                &box_b,
+                &format!(
+                    "i=0; while [ \"$i\" -lt 50 ]; do \
+                       tick=$(cat {TICK_FILE}); \
+                       if [ \"$tick\" -gt {tick_base} ]; then \
+                         printf '%s' \"$tick\"; exit 0; \
+                       fi; \
+                       i=$((i+1)); sleep 0.1; \
+                     done; \
+                     exit 1"
+                ),
+            )
+            .await
+            .trim()
+            .parse()
+            .expect("parse advancing restored tick");
+            assert!(tick_after > tick_base);
+
+            assert_eq!(
+                shell_output(&home, &box_b, "printf 'post-restore-exec-ok'").await,
+                "post-restore-exec-ok"
+            );
+
+            stop_and_remove(&runtime, "app-snap-stop-start-ckpt-restored", box_b).await;
+            runtime.shutdown(None).await.expect("shutdown runtime");
+        });
+    }
+
     #[cfg(feature = "runner-internal")]
     #[test]
     #[ignore = "requires Linux x86_64 with /dev/kvm, runner-internal feature, and a boxlite-shim built with native (optional VMM_KERNEL override)"]

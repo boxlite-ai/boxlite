@@ -5,7 +5,6 @@ mod intermediate;
 
 use crate::BoxIDMint;
 use crate::litebox::archive::{GUEST_ROOTFS_FILENAME, MEMORY_FILENAME, STATE_FILENAME};
-use crate::litebox::checkpoint::LaunchDisks;
 use crate::litebox::config::ContainerRuntimeConfig;
 use crate::pipeline::ExecutionMode;
 use crate::runtime::layout::BoxFilesystemLayout;
@@ -267,12 +266,10 @@ fn checkpoint_before_write_db_failure_preserves_pending_and_artifacts() {
         crate::vmm::controller::stand_in_shim(&layout, &id, crate::vmm::VmmKind::Native);
     let pid = shim.id();
     let mut shim = ReapOnDrop(Some(shim));
-    let guest_path = layout.checkpoint_dir().join(GUEST_ROOTFS_FILENAME);
-    let pinned = LaunchDisks::open(&layout, &runtime.layout.bases_dir(), &guest_path).unwrap();
 
     let mut guard = super::types::CleanupGuard::new(Arc::clone(&runtime), id.clone());
     guard.set_layout(layout.clone());
-    let err = tasks::deliver_restore_permit(&runtime, &id, &layout, pinned, pid, &mut guard)
+    let err = tasks::deliver_restore_permit(&runtime, &id, &layout, pid, &mut guard)
         .expect_err("BeforeWrite must reject when DB latch cannot be consumed");
     assert!(matches!(err, BoxliteError::InvalidState(_)));
     guard.set_last_error(&err);
@@ -312,12 +309,10 @@ fn checkpoint_after_before_write_stdin_failure_cleans_artifacts_and_marks_failed
         crate::vmm::controller::stand_in_shim(&layout, &id, crate::vmm::VmmKind::Native);
     let pid = shim.id();
     let mut shim = ReapOnDrop(Some(shim));
-    let guest_path = layout.checkpoint_dir().join(GUEST_ROOTFS_FILENAME);
-    let pinned = LaunchDisks::open(&layout, &runtime.layout.bases_dir(), &guest_path).unwrap();
 
     let mut guard = super::types::CleanupGuard::new(Arc::clone(&runtime), id.clone());
     guard.set_layout(layout.clone());
-    tasks::deliver_restore_permit(&runtime, &id, &layout, pinned, pid, &mut guard).unwrap();
+    tasks::deliver_restore_permit(&runtime, &id, &layout, pid, &mut guard).unwrap();
 
     // DB latch is now consumed immediately before stdin.write_all.
     let mid = runtime.box_manager.update_box(&id).unwrap();
@@ -339,6 +334,145 @@ fn checkpoint_after_before_write_stdin_failure_cleans_artifacts_and_marks_failed
     assert!(!after.pending_memory_restore);
     assert!(!layout.checkpoint_dir().exists());
     assert!(!layout.pid_file_path().exists());
+}
+
+#[test]
+fn deliver_restore_permit_rejects_missing_or_mismatched_shim_pid_and_keeps_latch() {
+    let home = tempfile::tempdir().unwrap();
+    let runtime = crate::runtime::rt_impl::RuntimeImpl::new_for_test(BoxliteOptions {
+        home_dir: home.path().join("runtime"),
+        ..Default::default()
+    })
+    .unwrap();
+    let (config, layout) = setup_restore_box(&runtime, crate::vmm::VmmKind::Native);
+    let id = config.id.clone();
+
+    let (shim, _vm) =
+        crate::vmm::controller::stand_in_shim(&layout, &id, crate::vmm::VmmKind::Native);
+    let pid = shim.id();
+    let _shim = ReapOnDrop(Some(shim));
+
+    // Mismatched PID must fail without consuming pending_memory_restore.
+    let mut guard = super::types::CleanupGuard::new(Arc::clone(&runtime), id.clone());
+    guard.set_layout(layout.clone());
+    let err = tasks::deliver_restore_permit(&runtime, &id, &layout, pid + 1, &mut guard)
+        .expect_err("mismatched PID must be rejected");
+    assert!(err.to_string().contains("mismatch"), "{err}");
+    guard.disarm();
+    assert!(
+        runtime
+            .box_manager
+            .update_box(&id)
+            .unwrap()
+            .pending_memory_restore,
+        "mismatch must preserve pending_memory_restore=true"
+    );
+
+    // Missing shim.pid file must fail without consuming pending_memory_restore.
+    fs::remove_file(layout.pid_file_path()).unwrap();
+    let mut guard = super::types::CleanupGuard::new(Arc::clone(&runtime), id.clone());
+    guard.set_layout(layout.clone());
+    let err = tasks::deliver_restore_permit(&runtime, &id, &layout, pid, &mut guard)
+        .expect_err("missing shim.pid must be rejected");
+    assert!(err.to_string().contains("pid file"), "{err}");
+    guard.disarm();
+    assert!(
+        runtime
+            .box_manager
+            .update_box(&id)
+            .unwrap()
+            .pending_memory_restore,
+        "missing shim.pid must preserve pending_memory_restore=true"
+    );
+}
+
+#[tokio::test]
+async fn checkpoint_vmm_spawn_build_config_rejects_symlink_or_backed_disk() {
+    let home = tempfile::tempdir().unwrap();
+    let runtime = crate::runtime::rt_impl::RuntimeImpl::new_for_test(BoxliteOptions {
+        home_dir: home.path().join("runtime"),
+        ..Default::default()
+    })
+    .unwrap();
+    let (config, layout) = setup_restore_box(&runtime, crate::vmm::VmmKind::Native);
+    let box_id = config.id.clone();
+    layout.prepare().unwrap();
+    let mut ctx = InitPipelineContext::new(config, runtime.clone(), false, false, None);
+    ctx.layout = Some(layout.clone());
+    ctx.checkpoint_restore = true;
+
+    // Symlinked disks/ directory pointing to a valid standalone disk must be rejected.
+    let real_disks = home.path().join("real-disks");
+    fs::rename(layout.disks_dir(), &real_disks).unwrap();
+    std::os::unix::fs::symlink(&real_disks, layout.disks_dir()).unwrap();
+    assert!(VmmSpawnTask::build_spec_for_test(&ctx).await.is_err());
+    fs::remove_file(layout.disks_dir()).unwrap();
+    fs::rename(&real_disks, layout.disks_dir()).unwrap();
+
+    // Symlinked checkpoint/ directory pointing to valid files must be rejected.
+    let real_ckpt = home.path().join("real-ckpt");
+    fs::rename(layout.checkpoint_dir(), &real_ckpt).unwrap();
+    std::os::unix::fs::symlink(&real_ckpt, layout.checkpoint_dir()).unwrap();
+    assert!(VmmSpawnTask::build_spec_for_test(&ctx).await.is_err());
+    fs::remove_file(layout.checkpoint_dir()).unwrap();
+    fs::rename(&real_ckpt, layout.checkpoint_dir()).unwrap();
+
+    // Symlinked disk.qcow2 must be rejected.
+    let real_vda = home.path().join("real-vda.qcow2");
+    fs::rename(layout.disk_path(), &real_vda).unwrap();
+    std::os::unix::fs::symlink(&real_vda, layout.disk_path()).unwrap();
+    assert!(VmmSpawnTask::build_spec_for_test(&ctx).await.is_err());
+    fs::remove_file(layout.disk_path()).unwrap();
+
+    // Truncated 20-byte pseudo-QCOW2 with valid magic and zero backing fields must be rejected.
+    let mut short_hdr = [0u8; 20];
+    short_hdr[0..4].copy_from_slice(&0x5146_49fbu32.to_be_bytes());
+    fs::write(layout.disk_path(), short_hdr).unwrap();
+    let err = VmmSpawnTask::build_spec_for_test(&ctx)
+        .await
+        .expect_err("truncated QCOW2 header must be rejected");
+    assert!(err.to_string().contains("truncated"), "{err}");
+
+    // QCOW2 v3 with external data file flag (QCOW2_INCOMPAT_DATA_FILE = 1 << 2) must be rejected.
+    let mut ext_data_hdr = [0u8; 104];
+    ext_data_hdr[0..4].copy_from_slice(&0x5146_49fbu32.to_be_bytes());
+    ext_data_hdr[4..8].copy_from_slice(&3u32.to_be_bytes());
+    ext_data_hdr[20..24].copy_from_slice(&16u32.to_be_bytes());
+    ext_data_hdr[24..32].copy_from_slice(&(1024u64 * 1024).to_be_bytes());
+    ext_data_hdr[72..80].copy_from_slice(&(1u64 << 2).to_be_bytes());
+    ext_data_hdr[100..104].copy_from_slice(&104u32.to_be_bytes());
+    fs::write(layout.disk_path(), ext_data_hdr).unwrap();
+    let err = VmmSpawnTask::build_spec_for_test(&ctx)
+        .await
+        .expect_err("QCOW2 v3 external data file must be rejected");
+    assert!(err.to_string().contains("external data file"), "{err}");
+    fs::remove_file(layout.disk_path()).unwrap();
+
+    // Formal restore disk with backing reference must be rejected.
+    let base_path = runtime.layout.bases_dir().join("unexpected-base.ext4");
+    fs::create_dir_all(base_path.parent().unwrap()).unwrap();
+    fs::write(&base_path, vec![0u8; 65536]).unwrap();
+    let _ = crate::disk::Qcow2Helper::create_cow_child_disk(
+        &base_path,
+        crate::disk::BackingFormat::Raw,
+        &layout.disk_path(),
+        65536,
+    )
+    .unwrap()
+    .leak();
+    let err = VmmSpawnTask::build_spec_for_test(&ctx)
+        .await
+        .expect_err("backed vda must be rejected on formal restore");
+    assert!(err.to_string().contains("standalone"), "{err}");
+
+    assert!(
+        runtime
+            .box_manager
+            .update_box(&box_id)
+            .unwrap()
+            .pending_memory_restore,
+        "build_config rejections must preserve pending_memory_restore=true"
+    );
 }
 
 #[tokio::test]

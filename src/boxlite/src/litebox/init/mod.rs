@@ -73,6 +73,8 @@ pub(crate) struct BuiltBox {
     /// Restored container ID overriding `config.container.id` for app-level
     /// snapshot boxes and their reattached handles.
     pub(crate) container_id_override: Option<crate::runtime::types::ContainerID>,
+    /// Whether this VM launch mounted a `vdb` guest-rootfs disk.
+    pub(crate) has_guest_rootfs: bool,
 }
 
 impl BuiltBox {
@@ -135,6 +137,7 @@ impl BuiltBox {
             resolved_image: ctx.resolved_image.take(),
             mounts: std::mem::take(&mut ctx.confirmed),
             container_id_override: ctx.app_snapshot_container_id.take(),
+            has_guest_rootfs: ctx.has_guest_rootfs,
         })
     }
 
@@ -152,18 +155,6 @@ impl BuiltBox {
 
     pub(crate) fn is_restoring_checkpoint(&self) -> bool {
         self.guard.is_checkpoint_restore_spawned()
-    }
-
-    pub(crate) fn confirm_restore(
-        &self,
-        layout: &crate::runtime::layout::BoxFilesystemLayout,
-        pid: u32,
-    ) -> BoxliteResult<()> {
-        let disks =
-            self.guard.checkpoint_disks.as_ref().ok_or_else(|| {
-                BoxliteError::InvalidState("missing restore disk generation".into())
-            })?;
-        disks.confirm(layout, pid)
     }
 
     pub(crate) fn disarm_into_live_state(
@@ -186,9 +177,6 @@ impl BuiltBox {
             bind_mount,
         )
         .with_container_id_override(self.container_id_override);
-        if let Some(disks) = self.guard.checkpoint_disks.take() {
-            let _ = live_state.checkpoint_disks.set(Arc::new(disks));
-        }
         (live_state, op_lock)
     }
 }

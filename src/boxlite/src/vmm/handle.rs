@@ -177,6 +177,12 @@ impl VmHandle {
         Ok(self.run.identity.process)
     }
 
+    /// Verify the shim process is alive and matches the recorded identity.
+    pub(crate) fn verify_strict_record(&self) -> boxlite_shared::BoxliteResult<PidRecord> {
+        self.run.identity.verify_strict()?;
+        Ok(self.run.identity.process)
+    }
+
     #[cfg(test)]
     pub(crate) async fn stop_after_guest(
         &self,

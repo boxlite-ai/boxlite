@@ -392,6 +392,11 @@ pub struct BoxState {
     /// flag existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) rootfs_initialized: Option<bool>,
+    /// Active VM guest-rootfs (`vdb`) topology for the current `Running` run:
+    /// `Some(true)` when mounted as a disk, `Some(false)` for diskless initramfs.
+    /// `None` when not running or on legacy rows without recorded topology.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) active_guest_rootfs: Option<bool>,
 }
 
 /// Health status of a box.
@@ -555,6 +560,7 @@ impl BoxState {
             pending_memory_restore_guest_rootfs: None,
             pending_app_restore: false,
             rootfs_initialized: Some(false),
+            active_guest_rootfs: None,
         }
     }
 
@@ -589,6 +595,7 @@ impl BoxState {
     pub fn adopt_recovered_shim(&mut self, pid: u32) {
         if self.pid != Some(pid) {
             self.started_at = None;
+            self.active_guest_rootfs = None;
         }
         self.pending_memory_restore = false;
         self.pending_memory_restore_guest_rootfs = None;
@@ -614,14 +621,16 @@ impl BoxState {
             )));
         }
 
-        self.status = new_status;
-        self.last_updated = Utc::now();
+        self.force_status(new_status);
         Ok(())
     }
 
     /// Force set status without validation (for recovery/internal use).
     pub fn force_status(&mut self, status: BoxStatus) {
         self.status = status;
+        if !status.is_active() {
+            self.active_guest_rootfs = None;
+        }
         self.last_updated = Utc::now();
     }
 
@@ -632,6 +641,9 @@ impl BoxState {
 
     /// Set PID and update timestamp.
     pub fn set_pid(&mut self, pid: Option<u32>) {
+        if pid.is_none() || self.pid != pid {
+            self.active_guest_rootfs = None;
+        }
         self.pid = pid;
         self.last_updated = Utc::now();
     }
@@ -644,6 +656,7 @@ impl BoxState {
     pub fn mark_stop(&mut self) {
         self.status = BoxStatus::Stopped;
         self.pid = None;
+        self.active_guest_rootfs = None;
         self.last_updated = Utc::now();
     }
 
@@ -659,6 +672,7 @@ impl BoxState {
         self.status = BoxStatus::Failed;
         self.error_reason = Some(reason.to_string());
         self.pid = None;
+        self.active_guest_rootfs = None;
         self.last_updated = Utc::now();
     }
 
@@ -671,6 +685,7 @@ impl BoxState {
             self.status = BoxStatus::Stopped;
         }
         self.pid = None;
+        self.active_guest_rootfs = None;
         self.last_updated = Utc::now();
     }
 
@@ -873,6 +888,45 @@ mod tests {
         state.reset_for_reboot();
         assert_eq!(state.status, BoxStatus::Stopped);
         assert_eq!(state.pid, None);
+    }
+
+    #[test]
+    fn active_guest_rootfs_clears_across_shim_and_status_transitions() {
+        let mut state = BoxState::new();
+        state.set_pid(Some(100));
+        state.set_status(BoxStatus::Running);
+        state.active_guest_rootfs = Some(true);
+
+        // Same-PID adopt retains topology.
+        state.adopt_recovered_shim(100);
+        assert_eq!(state.active_guest_rootfs, Some(true));
+
+        // Different-PID adopt clears stale topology.
+        state.adopt_recovered_shim(200);
+        assert_eq!(state.active_guest_rootfs, None);
+
+        // Direct set_status(Stopped) clears topology.
+        state.active_guest_rootfs = Some(true);
+        state.set_status(BoxStatus::Stopped);
+        assert_eq!(state.active_guest_rootfs, None);
+
+        // transition_to(Stopped) also clears topology via force_status.
+        state.set_status(BoxStatus::Running);
+        state.active_guest_rootfs = Some(true);
+        state.transition_to(BoxStatus::Stopped).unwrap();
+        assert_eq!(state.active_guest_rootfs, None);
+
+        // Direct set_pid(None) or set_pid(Some(other)) clears topology.
+        state.set_status(BoxStatus::Running);
+        state.set_pid(Some(300));
+        state.active_guest_rootfs = Some(false);
+        state.set_pid(Some(300));
+        assert_eq!(state.active_guest_rootfs, Some(false));
+        state.set_pid(Some(301));
+        assert_eq!(state.active_guest_rootfs, None);
+        state.active_guest_rootfs = Some(true);
+        state.set_pid(None);
+        assert_eq!(state.active_guest_rootfs, None);
     }
 
     #[test]

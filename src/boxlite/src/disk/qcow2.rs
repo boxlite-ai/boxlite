@@ -309,28 +309,35 @@ impl Qcow2Helper {
         Self::write_flattened(Self::open_flatten_chain(src)?, dst)
     }
 
-    /// Read the frozen top and exactly the immutable files pinned at launch.
-    /// Never resolve a backing path again after the VM has resumed.
-    pub(crate) fn flatten_pinned(
+    /// Flatten `top` using pre-validated backing file descriptors captured for
+    /// this single export transaction so Resume cannot swap backing files.
+    pub(crate) fn flatten_with_backing_files(
         top: &Path,
-        bases: &[(PathBuf, std::fs::File)],
+        backing_files: &[(PathBuf, std::fs::File)],
         dst: &Path,
     ) -> BoxliteResult<()> {
-        let mut files = bases.iter();
-        let mut first = true;
+        let mut files = backing_files.iter();
+        let mut is_top = true;
         let chain = Self::load_chain(top, |path| {
-            if first {
-                first = false;
+            if is_top {
+                is_top = false;
                 return FlattenLayer::open(path);
             }
             let (_, file) = files
                 .next()
-                .filter(|(p, _)| p == path)
-                .ok_or_else(|| BoxliteError::Storage("unexpected checkpoint backing".into()))?;
+                .filter(|(expected, _)| expected == path)
+                .ok_or_else(|| {
+                    BoxliteError::Storage(format!(
+                        "unexpected backing disk during flatten: {}",
+                        path.display()
+                    ))
+                })?;
             FlattenLayer::from_file(path, file.try_clone()?)
         })?;
         if files.next().is_some() {
-            return Err(BoxliteError::Storage("incomplete checkpoint chain".into()));
+            return Err(BoxliteError::Storage(
+                "incomplete backing chain during flatten".into(),
+            ));
         }
         Self::write_flattened(chain, dst)
     }
@@ -564,9 +571,34 @@ impl Qcow2Helper {
         let mut chain = Vec::new();
         let mut current_path = path.to_path_buf();
         let mut expected_cluster_bits: Option<(PathBuf, u32)> = None;
+        #[cfg(unix)]
+        let mut seen = std::collections::HashSet::new();
 
         loop {
+            if chain.len() > MAX_FLATTEN_BACKING_DEPTH {
+                return Err(BoxliteError::Storage(format!(
+                    "flatten: backing chain exceeds maximum depth of {MAX_FLATTEN_BACKING_DEPTH} at {}",
+                    current_path.display()
+                )));
+            }
             let (layer, backing) = open(&current_path)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                let meta = layer.file().metadata().map_err(|e| {
+                    BoxliteError::Storage(format!(
+                        "Failed to stat {}: {}",
+                        current_path.display(),
+                        e
+                    ))
+                })?;
+                if !seen.insert((meta.dev(), meta.ino())) {
+                    return Err(BoxliteError::Storage(format!(
+                        "flatten: backing chain cycle or duplicate file at {}",
+                        current_path.display()
+                    )));
+                }
+            }
             if let FlattenLayer::Qcow2 { cluster_bits, .. } = &layer {
                 match &expected_cluster_bits {
                     None => {
@@ -1031,6 +1063,74 @@ pub fn read_backing_file_path_checked(path: &Path) -> Result<Option<String>, Qco
     read_backing_file_from_file_checked(&file, path)
 }
 
+/// Validate that an already-open file descriptor is a complete, standalone
+/// QCOW2 v2/v3 image with no backing file and no external data file.
+pub(crate) fn validate_standalone_qcow2_from_file(
+    file: &std::fs::File,
+    path: &Path,
+) -> BoxliteResult<()> {
+    use std::io::Seek;
+    let mut reader = file;
+    reader.rewind()?;
+    let mut hdr = [0u8; 72];
+    reader.read_exact(&mut hdr).map_err(|e| {
+        BoxliteError::InvalidState(format!(
+            "restore disk has truncated QCOW2 header {}: {e}",
+            path.display()
+        ))
+    })?;
+
+    let magic = u32::from_be_bytes(hdr[0..4].try_into().unwrap());
+    let version = u32::from_be_bytes(hdr[4..8].try_into().unwrap());
+    let backing_offset = u64::from_be_bytes(hdr[8..16].try_into().unwrap());
+    let backing_size = u32::from_be_bytes(hdr[16..20].try_into().unwrap());
+    let cluster_bits = u32::from_be_bytes(hdr[20..24].try_into().unwrap());
+    let size = u64::from_be_bytes(hdr[24..32].try_into().unwrap());
+
+    if magic != QCOW2_MAGIC || !matches!(version, 2 | 3) {
+        return Err(BoxliteError::InvalidState(format!(
+            "restore disk is not a valid QCOW2 v2/v3 image: {}",
+            path.display()
+        )));
+    }
+    if backing_offset != 0 || backing_size != 0 {
+        return Err(BoxliteError::InvalidState(format!(
+            "restore disk must be standalone without backing file: {}",
+            path.display()
+        )));
+    }
+    if !(9..=21).contains(&cluster_bits) || size == 0 {
+        return Err(BoxliteError::InvalidState(format!(
+            "restore disk has invalid QCOW2 geometry (cluster_bits={cluster_bits}, size={size}): {}",
+            path.display()
+        )));
+    }
+    if version == 3 {
+        let mut ext = [0u8; 32];
+        reader.read_exact(&mut ext).map_err(|e| {
+            BoxliteError::InvalidState(format!(
+                "restore disk has truncated QCOW2 v3 header {}: {e}",
+                path.display()
+            ))
+        })?;
+        let incompatible_features = u64::from_be_bytes(ext[0..8].try_into().unwrap());
+        let header_length = u32::from_be_bytes(ext[28..32].try_into().unwrap());
+        if header_length < 104 {
+            return Err(BoxliteError::InvalidState(format!(
+                "restore disk has invalid QCOW2 v3 header_length={header_length}: {}",
+                path.display()
+            )));
+        }
+        if (incompatible_features & QCOW2_INCOMPAT_DATA_FILE) != 0 {
+            return Err(BoxliteError::InvalidState(format!(
+                "restore disk must not use QCOW2 external data file: {}",
+                path.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Read the backing file path from an already-open qcow2 descriptor without
 /// reopening `path`.
 pub(crate) fn read_backing_file_path_from_file(
@@ -1345,8 +1445,14 @@ const QCOW2_MAGIC: u32 = 0x514649fb;
 /// QCOW2 L1/L2 entry flag indicating refcount == 1 for the referenced table/cluster.
 const QCOW2_OFLAG_COPIED: u64 = 1 << 63;
 
+/// QCOW2 v3 incompatible feature bit for an external data file.
+const QCOW2_INCOMPAT_DATA_FILE: u64 = 1 << 2;
 /// QCOW2 v3 incompatible feature bit for extended L2 entries (subcluster bitmaps).
 const QCOW2_INCOMPAT_EXTL2: u64 = 1 << 4;
+
+/// Maximum backing layers allowed below the top layer during `flatten`
+/// and full checkpoint export validation.
+pub(crate) const MAX_FLATTEN_BACKING_DEPTH: usize = 64;
 
 /// A layer in a QCOW2 backing chain, used during flatten.
 enum FlattenLayer {
@@ -1362,14 +1468,36 @@ enum FlattenLayer {
 }
 
 impl FlattenLayer {
+    fn file(&self) -> &std::fs::File {
+        match self {
+            FlattenLayer::Qcow2 { file, .. } | FlattenLayer::Raw { file, .. } => file,
+        }
+    }
+
     /// Open a file and determine if it's QCOW2 or raw.
     ///
     /// For QCOW2: parses header and reads L1 table.
     /// For raw: just records file size.
     fn open(path: &Path) -> BoxliteResult<(Self, Option<String>)> {
-        let file = std::fs::File::open(path).map_err(|e| {
+        let mut options = std::fs::File::options();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
+        }
+        let file = options.open(path).map_err(|e| {
             BoxliteError::Storage(format!("Failed to open {}: {}", path.display(), e))
         })?;
+        let meta = file.metadata().map_err(|e| {
+            BoxliteError::Storage(format!("Failed to stat {}: {}", path.display(), e))
+        })?;
+        if !meta.is_file() {
+            return Err(BoxliteError::Storage(format!(
+                "flatten: layer is not a regular file: {}",
+                path.display()
+            )));
+        }
         Self::from_file(path, file)
     }
 
@@ -2597,6 +2725,97 @@ mod tests {
             !child.exists(),
             "non-persistent child disk should be removed on drop"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn flatten_rejects_symlink_cycle_and_excessive_depth() {
+        let dir = TempDir::new().unwrap();
+        let cluster_size = 1u64 << CLUSTER_BITS;
+        let virtual_size = cluster_size * 4;
+
+        let base = dir.path().join("base.raw");
+        write_raw_disk(&base, virtual_size);
+
+        // Symlinked final component on top file.
+        let real_top = dir.path().join("real-top.qcow2");
+        let _ =
+            Qcow2Helper::create_cow_child_disk(&base, BackingFormat::Raw, &real_top, virtual_size)
+                .unwrap()
+                .leak();
+        let link_top = dir.path().join("link-top.qcow2");
+        std::os::unix::fs::symlink(&real_top, &link_top).unwrap();
+        let err = Qcow2Helper::flatten(&link_top, &dir.path().join("out-link-top.qcow2"))
+            .expect_err("flatten must reject symlinked top layer");
+        assert!(err.to_string().contains("Failed to open"), "{err}");
+
+        // Symlinked backing layer.
+        let link_base = dir.path().join("link-base.raw");
+        std::os::unix::fs::symlink(&base, &link_base).unwrap();
+        let top_with_link_base = dir.path().join("top-link-base.qcow2");
+        let _ = Qcow2Helper::create_cow_child_disk(
+            &link_base,
+            BackingFormat::Raw,
+            &top_with_link_base,
+            virtual_size,
+        )
+        .unwrap()
+        .leak();
+        // `create_cow_child_disk` canonicalizes backing paths, so rewrite header directly.
+        rewrite_backing_file_path_raw(&top_with_link_base, link_base.to_str().unwrap());
+        let err =
+            Qcow2Helper::flatten(&top_with_link_base, &dir.path().join("out-link-base.qcow2"))
+                .expect_err("flatten must reject symlinked backing layer");
+        assert!(err.to_string().contains("Failed to open"), "{err}");
+
+        // Self-referencing backing cycle.
+        let cycle = dir.path().join("cycle.qcow2");
+        let _ = Qcow2Helper::create_cow_child_disk(&base, BackingFormat::Raw, &cycle, virtual_size)
+            .unwrap()
+            .leak();
+        rewrite_backing_file_path_raw(&cycle, cycle.to_str().unwrap());
+        let err = Qcow2Helper::flatten(&cycle, &dir.path().join("out-cycle.qcow2"))
+            .expect_err("flatten must reject backing cycle");
+        assert!(err.to_string().contains("cycle or duplicate"), "{err}");
+
+        // Depth limit: 64 backing layers (65 total) succeeds; 65 backing layers (66 total) fails.
+        let mut prev = base.clone();
+        let mut prev_fmt = BackingFormat::Raw;
+        for i in 0..=MAX_FLATTEN_BACKING_DEPTH {
+            let layer = dir.path().join(format!("layer-{i}.qcow2"));
+            let _ = Qcow2Helper::create_cow_child_disk(&prev, prev_fmt, &layer, virtual_size)
+                .unwrap()
+                .leak();
+            prev = layer;
+            prev_fmt = BackingFormat::Qcow2;
+        }
+        let at_limit = dir
+            .path()
+            .join(format!("layer-{}.qcow2", MAX_FLATTEN_BACKING_DEPTH - 1));
+        Qcow2Helper::flatten(&at_limit, &dir.path().join("out-at-limit.qcow2"))
+            .expect("flatten must accept MAX_FLATTEN_BACKING_DEPTH backing layers");
+        let err = Qcow2Helper::flatten(&prev, &dir.path().join("out-over-limit.qcow2"))
+            .expect_err("flatten must reject chain exceeding MAX_FLATTEN_BACKING_DEPTH");
+        assert!(err.to_string().contains("maximum depth"), "{err}");
+    }
+
+    #[cfg(unix)]
+    fn rewrite_backing_file_path_raw(qcow2_path: &Path, backing: &str) {
+        use std::io::{Seek, SeekFrom, Write};
+
+        let bytes = backing.as_bytes();
+        let offset = 1024u64;
+        let mut f = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(qcow2_path)
+            .unwrap();
+        f.seek(SeekFrom::Start(offset)).unwrap();
+        f.write_all(bytes).unwrap();
+        f.seek(SeekFrom::Start(8)).unwrap();
+        f.write_all(&offset.to_be_bytes()).unwrap();
+        f.write_all(&(bytes.len() as u32).to_be_bytes()).unwrap();
+        f.sync_all().unwrap();
     }
 }
 

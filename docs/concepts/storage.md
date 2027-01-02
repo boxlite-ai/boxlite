@@ -259,11 +259,17 @@ including `null`, is a format error.
      queries `vm.list_mounts()` before sending `Pause` (rejecting non-empty
      active hot mounts with `Unsupported`, allowing empty results and
      `VmmError::Unsupported`, and failing closed on any other error), and
-     freezes copy options. The original launch pins the writable container
-     disk (`vda`), immutable backing files in `images/disk-images` or `bases`,
-     and the read-only guest disk (`vdb`) in `bases` or the box's own
-     `checkpoint`; a reattached handle without that evidence cannot export
-     memory. Capture runs a serialized `Pause -> Save -> Resume` sequence over
+     freezes copy options. Reattached detached boxes automatically attach live
+     state before capture. At export time, `validate_export_disks` validates the
+     writable container disk (`vda`), its backing chain against managed
+     directories (`bases/`, `images/disk-images/`, and
+     `app-snapshots/roots/<gen>/root.qcow2`, including any configured custom
+     root), and `checkpoint/guest-rootfs.ext4` (`vdb`, matched against persisted
+     `active_guest_rootfs` topology) with `O_NOFOLLOW`, clean absolute paths (no
+     `.` or `..`), canonical direct-child containment, `(dev, ino)` cycle/alias
+     checks, and a depth limit of 64, retaining the validated backing file
+     descriptors for the duration of the export transaction. Capture runs a
+     serialized `Pause -> Save -> Resume` sequence over
      the host-only `vmm.sock` control channel: while paused, the shim writes
      dual checkpoint artifacts to `tmp/checkpoint/{state,memory}`, and the
      Runtime verifies `tmp/checkpoint` as a real directory (`O_NOFOLLOW`),
@@ -276,16 +282,21 @@ including `null`, is a format error.
      panicked. If post-pause capture fails and `Resume` also fails (including
      `Save` timeout, mismatched reply, or explicit `Resume` failure), the
      Runtime does not kill the VM; while still holding admission locks it
-     fences both in-memory and persisted state to `Paused` (keeping the
-     in-memory fence even if persistence fails) so subsequent `exec`, `export`,
-     and `clone` calls are rejected until an explicit `stop()` cleans up the
-     box. After `Resume` succeeds, the Runtime
+     fences both in-memory and persisted state to `Paused` so subsequent
+     `exec`, `export`, and `clone` calls are rejected until an explicit `stop()`
+     cleans up the box. That fence holds only when persistence succeeds; if
+     persistence fails, the previous persisted and in-memory state is preserved
+     and the Runtime returns an error reporting both failures. After `Resume` succeeds, the Runtime
      removes `tmp/checkpoint`, copies both opened descriptors into staging, and
-     flattens the copied container disk against the pinned backing files. The
+     flattens the copied container disk using the validated backing file
+     descriptors retained for the export transaction. The
      blocking worker retains admission through guest channel reset even on
-     cancellation. Finalization computes all four file checksums in parallel
-     (`disk.qcow2`, `state`, and `guest-rootfs.ext4` with `sha256_file`;
-     `memory` with `sparse_sha256_file`), derives `outbound_disabled` from the
+     cancellation. Finalization computes checksums in parallel: diskless full
+     checkpoints record three checksums (`container_disk_checksum` for
+     `disk.qcow2` and `state_checksum` for `state` with `sha256_file`;
+     `memory_checksum` for `memory` with `sparse_sha256_file`), and checkpoints
+     with `vdb` add the fourth (`guest_rootfs_checksum` for `guest-rootfs.ext4`
+     with `sha256_file`). It then derives `outbound_disabled` from the
      captured policy, writes a `format: "full"` (`format_version: 1`) archive
      with `engine: "native"` to a temporary file, and syncs it; only the
      still-polling caller atomically renames the completed archive into place.

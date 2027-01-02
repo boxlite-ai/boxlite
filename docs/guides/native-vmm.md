@@ -459,8 +459,10 @@ builder box, and logs a warning without publishing a template.
   (`roots/{key}-{gen_uuid}/` containing `root.qcow2`, `state`, and `memory`),
   so stopped boxes continue to restart. Manually deleting referenced
   `roots/{key}-{gen_uuid}/` directories breaks subsequent restarts. Running
-  boxes remain
-  unaffected while their open descriptors and mappings live.
+  boxes remain unaffected while their open descriptors and mappings live, but
+  any subsequent full checkpoint export (`ExportOptions::full()`) re-opens and
+  validates `roots/{key}-{gen_uuid}/root.qcow2` at export time, so deleting the
+  referenced generation directory prevents future full exports from that box.
 - **Deferred custom-kernel staging:** when an explicit `CustomKernel` override
   is configured, warm-restored boxes defer per-box boot asset staging (kernel
   and optional initramfs copies) until a cold-boot fallback or the first
@@ -474,14 +476,19 @@ builder box, and logs a warning without publishing a template.
   live hotplug window to be converged and empty (`requested_mib == boot_mib`,
   `plugged_hotplug_mib == 0`, and `retained_empty_mib == 0`); otherwise
   `resize()` returns `InvalidState`.
-- **Full checkpoint export:** boxes restored from an application snapshot
-  support full memory checkpoint export (`ExportOptions::full()`). Launch pins
-  and re-verifies the private template generation directory
-  (`roots/{key}-{gen_uuid}/`, mode `0700`, with `0400` `root.qcow2`, `state`,
-  and `memory`), binds the verified generation before `Container.PostRestore`
-  (falling back to cold boot on bind failure), and flattens
-  `top -> root.qcow2 -> base_disk` into a standalone `disk.qcow2` so the
-  exported archive is independent of `app-snapshots/`.
+- **Full checkpoint export:** boxes restored from an application snapshot —
+  including boxes stopped via `stop()` and restarted after re-fetching the
+  handle via `runtime.get()` and calling `start()` — support full memory
+  checkpoint export (`ExportOptions::full()`). Under `disk_lock` + `op_lock`
+  across Pause -> Save -> Resume, export validates the backing chain (including
+  `app-snapshots/roots/{key}-{gen_uuid}/root.qcow2`) with `O_NOFOLLOW`,
+  canonical direct-child containment, cycle/alias detection, and a depth limit
+  of 64, then flattens `top -> root.qcow2 -> base_disk` into a standalone
+  `disk.qcow2` so the exported archive is independent of `app-snapshots/`. When
+  using a custom `BOXLITE_APP_SNAPSHOTS.dir`, keep the same `dir` configured
+  with `enabled: true` and non-empty `profiles` in any process that performs
+  full checkpoint export (disabled configs or empty `profiles` fall back to
+  defaults and ignore `dir`).
 
 ## Full memory checkpoint E2E tests
 
