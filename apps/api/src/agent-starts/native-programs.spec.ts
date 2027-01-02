@@ -35,6 +35,7 @@ if [ "\${ANTHROPIC_AUTH_TOKEN:-}" ]; then
   printf '%s\\0' "$ANTHROPIC_BASE_URL"
 fi
 printf '%s\\0' "$@"
+if [ "\${1:-}" = login ]; then test ! -f "$HOME/refused"; exit; fi
 if [ "\${1:-}" = exec ]; then
   printf '%s\\0' "$(cat "$3")"
 fi
@@ -47,7 +48,7 @@ if [ "\${1:-}" = --no-daemon ]; then
   exit 0
 fi
 if [ ! -f "$HOME/quit" ]; then
-  for name in .claude/projects/-workspace/conversation .local/share/muse/sessions/2026/12/28/id/session; do
+  for name in .claude/projects/-workspace/conversation .local/share/muse/sessions/2026/12/28/id/session .copilot/session-state/id/events; do
     mkdir -p "$HOME/\${name%/*}"
     : > "$HOME/$name.jsonl"
   done
@@ -178,6 +179,7 @@ fi
     ['claude', 'claude'],
     ['gemini', 'google'],
     ['muse', 'muse-plan'],
+    ['copilot', 'copilot'],
   ] as const)('keeps the personal %s login in memory', async (agent, account) => {
     expect(TERMINAL_PROGRAMS[agent].account).toBe(account)
     const files = await prepareNative({ agent, cwd: '/workspace' }, jest.fn())
@@ -186,6 +188,7 @@ fi
     expect(files[`${base}/open`]).toContain('XDG_CONFIG_HOME=$HOME/.config')
     save(files)
     if (agent === 'gemini') expect(run()).toEqual(['login', '--no-browser', ''])
+    else if (agent === 'copilot') expect(run()).toEqual(['login', '--device-code', ''])
     else expect(run()).toEqual([''])
   })
 
@@ -198,6 +201,45 @@ fi
       expect(run()).toEqual([...login, ...(agent === 'muse' ? ['resume', '--last'] : ['--continue'])])
     },
   )
+
+  it('signs in to Copilot once per boot, and keeps the task until a conversation is saved', async () => {
+    save(await prepareNative({ agent: 'copilot', cwd: '/workspace', task: 'login' }, jest.fn()))
+    const login = ['login', '--device-code']
+    writeFileSync(join(home, 'refused'), '')
+    const refused = launch(home)
+    expect([refused.status, refused.stdout.split('\0').slice(0, -1)]).toEqual([1, login])
+    rmSync(join(home, 'refused'))
+    writeFileSync(join(home, 'quit'), '')
+    expect(run()).toEqual([...login, '--interactive', ' login'])
+    rmSync(join(home, 'quit'))
+    expect(run()).toEqual(['--interactive', ' login'])
+    expect(run()).toEqual(['--continue'])
+    // A stop clears the sign-in. The conversation is still on the disk.
+    rmSync(join(home, '.copilot/boxlite-signed-in'))
+    expect(run()).toEqual([...login, '--continue'])
+  })
+
+  it('keeps only the Copilot program and conversations on the disk', async () => {
+    const open = (await prepareNative({ agent: 'copilot', cwd: '/workspace' }, jest.fn()))[`${base}/open`]
+    const shm = join(home, 'shm')
+    const disk = join(home, 'disk')
+    // Run the real setup without tmux, with both places inside the test folder.
+    const setup = open.slice(0, open.indexOf('setsid')).replaceAll('/dev/shm', shm).replaceAll('/home/boxlite', disk)
+    const shown = spawnSync(
+      'sh',
+      ['-c', `${setup}\nprintf '%s\\n' "$COPILOT_HOME" "$COPILOT_CACHE_HOME" "$COPILOT_AUTO_UPDATE"`],
+      {
+        encoding: 'utf8',
+        env: { PATH: process.env.PATH },
+      },
+    )
+    expect(shown).toMatchObject({ status: 0, stderr: '' })
+    expect(shown.stdout.split('\n')).toEqual([`${shm}/agent/.copilot`, `${disk}/.cache/copilot`, 'false', ''])
+    const copilot = join(shm, 'agent/.copilot')
+    expect(JSON.parse(readFileSync(join(copilot, 'settings.json'), 'utf8'))).toEqual({ storeTokenPlaintext: true })
+    writeFileSync(join(copilot, 'session-state/conversation'), 'saved')
+    expect(readFileSync(join(disk, base, 'session-state/conversation'), 'utf8')).toBe('saved')
+  })
 
   it.each(['login', '--help', 'Explain "this"\n$(touch injected) and `exit 3`'])(
     'keeps the Codex prompt %j through cancelled setup, then resumes without replay',

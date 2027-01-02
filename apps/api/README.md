@@ -476,6 +476,7 @@ allow two more combinations. The picker and launch service both use [the model m
 | Pi | None | `pi:opencode-go`, `pi:aster`, `pi:openrouter`, `pi:openai-compatible` with Responses, `pi:ollama` |
 | Muse Code | None | `muse:muse` for an API key, or type `muse-plan` for sign-in |
 | Gemini through Antigravity | None | Type `google` for sign-in. Verify personal and Google Cloud accounts separately |
+| GitHub Copilot | None | Type `copilot` for sign-in |
 
 For each pair, install the program in a fresh Box, choose a real model and have it edit a file.
 Reopen the session, ask a follow-up about the edit, and verify the payer in the provider's usage history.
@@ -716,7 +717,7 @@ The API installs pinned native programs, clones the selected public repository a
 terminal with `agent_id` set to `terminal`.
 
 Reopening attaches to the same session without repeating the initial task.
-If you leave the setup screens of Claude Code or Muse Code before it receives the task, reopening gives it the task again.
+If you leave the setup screens of Claude Code, Muse Code or GitHub Copilot before it receives the task, reopening gives it the task again.
 Claude Code and Muse Code can ask for onboarding or workspace trust when the interactive session opens.
 
 With a key, Claude Code starts the first task in Manual mode. A successful start means the terminal opened.
@@ -725,7 +726,7 @@ Open it to approve edits and check the result of the task.
 ### Agents with their own sign-in
 
 `POST /v1/{org}/agent-starts/terminal` takes `{"agent":"claude","repository":"octocat/Hello-World","task":"Explain the build"}`.
-The repository and task are optional. You can also sign in through `gemini`, `muse` or `codex`.
+The repository and task are optional. You can also sign in through `gemini`, `muse`, `copilot` or `codex`.
 
 ```text
 Ana opens Claude Code -> Box + tmux + Claude Code -> Ana signs in inside the terminal
@@ -736,12 +737,12 @@ the Box stops         -> Claude Code and its sign-in are gone, the files stay
 With in-terminal sign-in, the provider's program handles authentication. The following rules protect personal terminals, including [terminals linked to a dashboard account](#codex-cli).
 
 - **Memory only:** the program's settings folder is in `/dev/shm`, so no disk, disk checkpoint or Runner move holds the sign-in. Full checkpoints answer `400`, because they hold memory.
-- **Conversations:** Claude Code's conversations stay on the Box's disk, without the sign-in, because `/dev/shm` is too small for them. Whoever opens a disk checkpoint of the Box can read them.
+- **Conversations:** Claude Code, Muse Code and GitHub Copilot keep them on the Box's disk, without the sign-in. `/dev/shm` is too small for them. Whoever opens a disk checkpoint of the Box can read them.
 - **One member:** an [`agent_terminal`](../../docs/contributing/architecture/platform/schema.md#agent_terminal) row marks the Box. It starts, wakes and recovers only while its organization has one member, and otherwise answers `409`.
 - **Joining:** accepting an invitation first stops every running marked Box and answers `409` until they have stopped. The invitation stays open. A Box that is being recovered meanwhile is stopped again.
 - **Waking:** `auto_resume` is off, so only the person wakes the Box.
 - **Idle stop:** the Box stops 8 hours after its last terminal closes. An open terminal counts as activity.
-- Before reverting personal Box protection, remove `claude`, `google`, `muse-plan` and `codex-cli` from `AGENT_ACCOUNT_TYPES` on every replica. Have owners save their work and delete each Box listed by `SELECT box_id FROM agent_terminal`. The migration refuses rollback until they are deleted.
+- Before reverting personal Box protection, remove `claude`, `google`, `muse-plan`, `copilot` and `codex-cli` from `AGENT_ACCOUNT_TYPES` on every replica. Have owners save their work and delete each Box listed by `SELECT box_id FROM agent_terminal`. The migration refuses rollback until they are deleted.
 
 The [terminal installer](src/agent-starts/terminal-programs.ts) pins the version, address and checksum of each program it downloads. The Box refuses a mismatch.
 To update Claude Code, verify the extracted executable against the checksums in the release manifest.
@@ -753,6 +754,21 @@ Before adding `claude` to `AGENT_ACCOUNT_TYPES`:
 
 Before enabling Google or Muse sign-in, verify where the pinned version stores credentials.
 Stop and wake the Box. Check that files survive and that the program asks for a fresh sign-in.
+
+#### GitHub Copilot
+
+The `copilot` type opens the official [Copilot CLI](https://github.com/github/copilot-cli).
+The terminal runs `copilot login --device-code` first, because the program drops a task that comes before a sign-in.
+
+- **Memory:** the sign-in and settings. A stop clears them, so the next start asks for a new code.
+- **Disk:** the program, which unpacks about 380 MB into `/home/boxlite/.cache/copilot`, and the conversations.
+
+To update it, take both checksums from the release's `SHA256SUMS.txt`.
+Before adding `copilot` to `AGENT_ACCOUNT_TYPES`:
+
+1. Confirm that your use fits the [CLI license](https://github.com/github/copilot-cli/blob/main/LICENSE.md) and GitHub's terms.
+2. Sign in with a real plan, then search the Box's disk for the sign-in, and expect nothing.
+3. Stop and wake the Box. Expect a new sign-in, and then the last conversation.
 
 #### Codex CLI
 

@@ -77,6 +77,12 @@ for name in projects file-history; do
 done`,
   muse: `mkdir -p "$dir/sessions" "$XDG_DATA_HOME/muse"
 ln -sfn "$dir/sessions" "$XDG_DATA_HOME/muse/sessions"`,
+  // The program unpacks itself into its cache, which is larger than the memory disk. Without a keyring it asks before
+  // it writes the sign-in to a file. Here that file is in memory.
+  copilot: `export COPILOT_HOME=$HOME/.copilot COPILOT_CACHE_HOME=/home/boxlite/.cache/copilot COPILOT_AUTO_UPDATE=false
+mkdir -p "$COPILOT_HOME" "$dir/session-state"
+ln -sfn "$dir/session-state" "$COPILOT_HOME/session-state"
+[ -e "$COPILOT_HOME/settings.json" ] || echo '{"storeTokenPlaintext":true}' > "$COPILOT_HOME/settings.json"`,
   gemini: '',
   codex: '',
 }
@@ -86,7 +92,14 @@ ln -sfn "$dir/sessions" "$XDG_DATA_HOME/muse/sessions"`,
 function firstTurn(agent: Launch['agent'], key?: string) {
   if (key && agent === 'muse') return '"$@" exec --prompt-file "$dir/started" || exec "$@"'
   // One word must not select a subcommand. Claude looks for one even after `--`, and a leading space hides it.
-  const prompt = agent === 'gemini' ? '--prompt-interactive ' : agent === 'pi' ? '' : '-- '
+  const prompt = {
+    gemini: '--prompt-interactive ',
+    copilot: '--interactive ',
+    pi: '',
+    claude: '-- ',
+    codex: '-- ',
+    muse: '-- ',
+  }[agent]
   return `task=$(cat "$dir/started")
   case "$task" in [-@/!]*) task=" $task" ;; *[[:space:]]*) ;; *) task=" $task" ;; esac
   exec "$@" ${prompt}"$task"`
@@ -96,6 +109,7 @@ function firstTurn(agent: Launch['agent'], key?: string) {
 const SAVED = {
   claude: '"${CLAUDE_CONFIG_DIR:-$HOME/.claude}"/projects/*/*.jsonl',
   muse: '"${XDG_DATA_HOME:-$HOME/.local/share}"/muse/sessions/*/*/*/*/session.jsonl',
+  copilot: '"${COPILOT_HOME:-$HOME/.copilot}"/session-state/*/events.jsonl',
 }
 
 // tmux runs a fixed argv. Task text is data, never shell syntax or terminal keystrokes.
@@ -146,8 +160,18 @@ exec "$@"
       'set -- "$@" --no-approve --no-context-files --session-dir "$dir/sessions" --provider boxlite --model "$(cat "$dir/model")"',
     )
   if (agent === 'gemini') lines.push('"$@" login --status >/dev/null 2>&1 || "$@" login --no-browser')
+  // Copilot drops the task without a sign-in and cannot report one, so a file beside the sign-in remembers it.
+  if (agent === 'copilot')
+    lines.push(
+      'signed_in=${COPILOT_HOME:-$HOME/.copilot}/boxlite-signed-in',
+      'if [ ! -f "$signed_in" ]; then',
+      '  "$@" login --device-code',
+      '  mkdir -p "${signed_in%/*}"',
+      '  : > "$signed_in"',
+      'fi',
+    )
   // Leaving the setup screens ends these before they save a conversation to resume.
-  if (agent === 'claude' || agent === 'muse')
+  if (agent === 'claude' || agent === 'muse' || agent === 'copilot')
     lines.push(
       `if [ -f "$dir/started" ] && ! ls ${SAVED[agent]} >/dev/null 2>&1; then`,
       '  mv "$dir/started" "$dir/task"',

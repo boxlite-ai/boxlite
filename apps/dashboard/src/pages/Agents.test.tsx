@@ -1816,7 +1816,7 @@ it('does not start an agent without a model after a sign-in', async () => {
 
 it('does not offer to connect an account that is not available', async () => {
   const items = [
-    { provider: 'copilot', status: 'unavailable', models: {} },
+    { provider: 'grok', status: 'unavailable', models: {} },
     { provider: 'chatgpt', status: 'none', models: {} },
   ]
   server.use(http.get(url('/agent-accounts'), () => HttpResponse.json({ items })))
@@ -1824,7 +1824,7 @@ it('does not offer to connect an account that is not available', async () => {
   await until(() => expect(button('Account: Connect ChatGPT')).toBeTruthy())
   items.pop()
   await act(() => client.refetchQueries())
-  await until(() => expect(button('Account: GitHub Copilot (not available yet)')).toBeTruthy())
+  await until(() => expect(button('Account: Grok (not available yet)')).toBeTruthy())
   await type('Task', 'Add docs')
   expect(button('Start')).toHaveProperty('disabled', true)
 })
@@ -2476,6 +2476,27 @@ it('opens Claude Code without a task, an account or a model', async () => {
   expect(sent).toEqual([[{ agent: 'claude' }, true]])
   expect(where()).toBe('/dashboard/agents/box-claude/terminal')
   expect(document.querySelector('textarea[aria-label="Message"]')).toBeNull()
+})
+
+it('opens GitHub Copilot with its own sign-in, not under OpenCode', async () => {
+  const sent: unknown[] = []
+  server.use(
+    http.get(url('/agent-accounts'), () =>
+      HttpResponse.json({ items: [{ provider: 'copilot', status: 'in_box', models: {} }] }),
+    ),
+    http.post(url('/agent-starts/terminal'), async ({ request }) => {
+      sent.push(await request.json())
+      return HttpResponse.json({}, { status: 503 })
+    }),
+  )
+  await open(RoutePath.AGENTS)
+  await until(() => expect(button('Agent: OpenCode')).toBeTruthy())
+  expect(button('Account: GitHub Copilot')).toBeUndefined()
+  await pick('Agent: OpenCode', 'GitHub Copilot')
+  await sees('GitHub Copilot opens in its own terminal')
+  await type('Task', 'Explain the build')
+  await click('Open')
+  await until(() => expect(sent).toEqual([{ agent: 'copilot', task: 'Explain the build' }]))
 })
 
 it('says why Claude Code did not open', async () => {

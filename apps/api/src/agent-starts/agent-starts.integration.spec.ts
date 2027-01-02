@@ -390,6 +390,7 @@ describeIfDatabase('agent starts (real PostgreSQL)', () => {
     ['codex', 'codex-cli'],
     ['gemini', 'google'],
     ['muse', 'muse-plan'],
+    ['copilot', 'copilot'],
   ] as const)('prepares %s for an in-Box sign-in with the requested repository', async (agent, type) => {
     await expect(service.open(ana, agent)).rejects.toMatchObject({ status: 503 })
     expect(calls).toHaveLength(0)
@@ -763,7 +764,8 @@ describe('which program a person can open', () => {
   const check = (agent: unknown) =>
     new ValidationPipe({ transform: true }).transform({ agent }, { type: 'body', metatype: OpenTerminalInput })
   it('takes only personal terminal programs', async () => {
-    for (const agent of ['claude', 'codex', 'gemini', 'muse']) await expect(check(agent)).resolves.toEqual({ agent })
+    for (const agent of ['claude', 'codex', 'copilot', 'gemini', 'muse'])
+      await expect(check(agent)).resolves.toEqual({ agent })
     for (const agent of ['codex-cli', 'pi', 'grok-build', 'constructor', undefined])
       await expect(check(agent)).rejects.toMatchObject({ status: 400 })
   })
