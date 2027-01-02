@@ -400,12 +400,13 @@ export function WalletSection({
         organizationId: selectedOrganization.id,
         couponCode,
       })
-      toast.success(message)
       if (!isCurrent()) return
+      toast.success(message)
       setRedeemCouponSuccess(message)
       setCouponCode('')
     } catch (error) {
-      if (isCurrent()) setRedeemCouponError(String(error))
+      if (!isCurrent()) return
+      setRedeemCouponError(String(error))
       toast.error('Coupon was not redeemed', { description: String(error) })
     }
   }, [selectedOrganization, couponCode, redeemCouponMutation, editCoupon, redeeming])

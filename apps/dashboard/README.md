@@ -1199,7 +1199,9 @@ until the page reloads.
 
 Codes entered in Wallet redeem through `useRedeemCouponMutation`. Success invalidates
 wallet, transactions, invoices, plan, and usage so the next view reflects the
-server's result.
+server's result. A late reply shows its toast only for the request still owned by
+the current Wallet view, so switching organizations keeps another organization's
+result out of the new view.
 
 ### Coupon links
 
