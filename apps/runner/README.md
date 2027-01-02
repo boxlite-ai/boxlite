@@ -201,9 +201,7 @@ messages. Deploy the updated Runner before booting Guests with this protocol.
 Runner binds the session to the native Box ID, PID and start time. A
 replacement Box with the same public name cannot inherit queued work.
 The first frame must arrive within five seconds. Writes time out after
-three seconds. Each newline-delimited JSON frame is limited to 16 KiB and an
-oversized hello or request closes the session with an error response. An
-established session can stay idle between requests.
+three seconds. An established session can stay idle between requests.
 
 Each Box has one session slot. Runner keeps that slot until accepted work
 drains, even if the connection closes. Each session has its own resize
