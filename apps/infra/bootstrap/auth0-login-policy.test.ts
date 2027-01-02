@@ -1080,6 +1080,7 @@ test('Auth0LoginPolicyConfigurator applies, binds last, reads back, and journals
 type ActionHandler = (event: any, api: any) => Promise<void>
 
 const API_AUDIENCE = 'https://api.example.test/api'
+const NEW_SIGN_IN = 'https://boxlite.ai/new_sign_in'
 
 function loadAction(
   context: Record<string, unknown> = {},
@@ -1288,7 +1289,88 @@ test('login policy puts the plain identity claims on an MCP token Auth0 issues w
   )
 
   assert.deepEqual(capture.denied, [])
-  assert.deepEqual(capture.claims, { email_verified: true, email: 'person@example.com', name: 'Person' })
+  assert.deepEqual(capture.claims, {
+    email_verified: true,
+    email: 'person@example.com',
+    name: 'Person',
+    [NEW_SIGN_IN]: true,
+  })
+})
+
+const CONSOLE = { protocol: 'oidc-basic-profile', redirect_uri: 'https://app.example.test/callback' }
+
+for (const [name, secondsAgo, overrides, expected] of [
+  ['a Console sign-in a moment ago', 1, { transaction: CONSOLE }, true],
+  ['a Console session from an hour ago', 3600, { transaction: CONSOLE }, false],
+  ['a Console session with no sign-in time', null, { transaction: CONSOLE }, true],
+  [
+    'a port preview on a session from an hour ago',
+    3600,
+    { transaction: { ...CONSOLE, redirect_uri: 'https://3000-box.preview.example.test/callback' } },
+    false,
+  ],
+  [
+    'a CLI sign-in on a session from an hour ago',
+    3600,
+    { transaction: { ...CONSOLE, redirect_uri: 'http://127.0.0.1:5555/callback' } },
+    true,
+  ],
+  [
+    'a device-code sign-in on a session from an hour ago',
+    3600,
+    { transaction: { protocol: 'oauth2-device-code' } },
+    true,
+  ],
+  [
+    'an MCP client on a session from an hour ago',
+    3600,
+    {
+      client: { client_id: 'https://claude.ai/oauth/claude-code-client-metadata' },
+      resource_server: { identifier: 'https://api.example.test/mcp' },
+      transaction: { ...CONSOLE, redirect_uri: 'https://claude.ai/api/mcp/auth_callback' },
+    },
+    true,
+  ],
+  ['a refresh token with a sign-in a moment ago', 1, { transaction: { protocol: 'oauth2-refresh-token' } }, false],
+  ['a refresh token with no sign-in time', null, { transaction: { protocol: 'oauth2-refresh-token' } }, false],
+] as Array<[string, number | null, Record<string, unknown>, boolean]>) {
+  test(`login policy marks ${name} as ${expected ? 'a new sign-in' : 'not a new sign-in'}`, async () => {
+    const { onExecutePostLogin } = loadAction({}, 'https://api.example.test/mcp')
+    const capture = actionApi()
+
+    await onExecutePostLogin(
+      managedEvent({
+        user: { ...managedEvent().user, email_verified: true },
+        authentication: {
+          methods:
+            secondsAgo === null
+              ? []
+              : [{ name: 'pwd', timestamp: new Date(Date.now() - secondsAgo * 1000).toISOString() }],
+        },
+        ...overrides,
+      }),
+      capture.api,
+    )
+
+    assert.deepEqual(capture.denied, [])
+    assert.equal(capture.claims[NEW_SIGN_IN], expected)
+  })
+}
+
+test('login policy marks a sign-in finished on the verification page as new, however long the page took', async () => {
+  const { onContinuePostLogin } = loadAction()
+  const capture = actionApi()
+
+  await onContinuePostLogin(
+    managedEvent({
+      transaction: CONSOLE,
+      authentication: { methods: [{ name: 'pwd', timestamp: new Date(Date.now() - 600_000).toISOString() }] },
+      prompt: { id: 'ap_verify', fields: {} },
+    }),
+    capture.api,
+  )
+
+  assert.equal(capture.claims[NEW_SIGN_IN], true)
 })
 
 test('login policy without an MCP resource leaves MCP client logins ungated', async () => {

@@ -9,17 +9,22 @@ import { Redis } from 'ioredis'
 import { recordBusinessEvent } from '../common/utils/business-event.util'
 import { Context } from '../common/context/context'
 
-/** The token claims that identify one issued token. */
+/** Set by the Auth0 login policy: false when the token came from a renewal or an existing session. */
+const NEW_SIGN_IN_CLAIM = 'https://boxlite.ai/new_sign_in'
+
+/** The token claims that identify one issued token, and whether a sign-in led to it. */
 export interface IssuedToken {
   iat?: number
   exp?: number
+  [NEW_SIGN_IN_CLAIM]?: unknown
 }
 
 /**
  * Records `user.login success` the first time the API accepts a newly issued
  * token for a user. Sign-in happens at the identity provider, so this first use
- * is the closest point the API sees; a token refresh issues a new token and
- * records again.
+ * is the closest point the API sees. A renewal issues a new token and records
+ * again, because log readers treat it as the person coming back. PostHog
+ * receives only the sign-ins, which the token's claim tells apart.
  */
 @Injectable()
 export class LoginEventRecorder {
@@ -51,10 +56,12 @@ export class LoginEventRecorder {
       return
     }
 
+    const newSignIn = token[NEW_SIGN_IN_CLAIM]
     recordBusinessEvent({
       name: 'user.login',
       outcome: 'success',
       correlationId: userId,
+      newSignIn: typeof newSignIn === 'boolean' ? newSignIn : undefined,
       ctx: Context.user({ userId, authMethod: 'jwt' }),
     })
   }

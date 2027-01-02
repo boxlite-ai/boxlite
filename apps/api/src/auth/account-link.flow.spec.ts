@@ -269,6 +269,23 @@ describe('login-time account link, Action and API together', () => {
       expect(links(calls)).toEqual([])
     })
 
+    it('counts as a new sign-in even when the link page took ten minutes', async () => {
+      const { action } = tenant()
+      const answer = transaction()
+      const signedInAt = new Date(Date.now() - 10 * 60 * 1000).toISOString()
+
+      await action.onContinuePostLogin(
+        google({
+          authentication: { methods: [{ name: 'federated', timestamp: signedInAt }] },
+          prompt: { id: 'ap_link', fields: { password: PASSWORD } },
+        }),
+        answer.api,
+      )
+
+      expect(answer.seen.denied).toEqual([])
+      expect(answer.api.accessToken.setCustomClaim).toHaveBeenCalledWith('https://boxlite.ai/new_sign_in', true)
+    })
+
     it('folds into the password account holding the address once its password checks out', async () => {
       const { action, calls, adopt } = tenant()
       const first = transaction()
