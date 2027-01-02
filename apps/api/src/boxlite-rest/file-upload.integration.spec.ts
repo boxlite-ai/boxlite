@@ -212,7 +212,7 @@ describe('Hosted file upload sessions', () => {
       expect(JSON.parse(received[0].body.toString())).toEqual({ path: '/target', ...metadata })
       expect(findBox.mock.calls).toEqual([['alias', 'org-1']])
       expect(ensureReady).toHaveBeenCalledTimes(1)
-      expect(findRunner).toHaveBeenCalledWith('runner-id')
+      expect(findRunner.mock.calls).toEqual([['runner-id', expect.any(Object)]])
       expect(ensureReady.mock.invocationCallOrder[0]).toBeLessThan(findRunner.mock.invocationCallOrder[0])
     },
   )

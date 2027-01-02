@@ -116,13 +116,13 @@ export class RunnerAdapterV2 implements RunnerAdapter {
   }
 
   // Bypassing the local cache also skips any in-flight read from before a heartbeat.
-  private loadRunnerReport(useCache = true): Promise<Runner | null> {
+  private loadRunnerReport(useCache = true, signal?: AbortSignal): Promise<Runner | null> {
     const loader = () => this.runnerRepository.findOne({ where: { id: this.runner.id }, cache: false })
-    return useCache && this.capabilityCache ? this.capabilityCache.get(this.runner.id, loader) : loader()
+    return useCache && this.capabilityCache ? this.capabilityCache.get(this.runner.id, loader, signal) : loader()
   }
 
   async runnerInfo(signal?: AbortSignal, options?: { cache?: boolean }): Promise<RunnerInfo> {
-    const report = await this.loadRunnerReport(options?.cache)
+    const report = await this.loadRunnerReport(options?.cache, signal)
     signal?.throwIfAborted()
     const age = Date.now() - (report?.lastChecked?.getTime() ?? NaN)
     const fresh = report?.state === RunnerState.READY && age >= 0 && age <= 60_000

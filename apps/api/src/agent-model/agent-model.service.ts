@@ -175,7 +175,7 @@ export class AgentModelService {
     // An agent that waits for its model is busy, even when nobody is watching.
     const stayAwake = () =>
       this.boxes
-        .updateLastActivityAt(caller.boxId, new Date())
+        .updateLastActivityAt(caller.boxId, new Date(), false, 'heartbeat')
         .catch(() => this.logger.warn(`Could not record activity of Box ${caller.boxId}`))
     void stayAwake()
     const heartbeat = setInterval(() => {

@@ -177,6 +177,8 @@ describe('DatabaseTelemetry', () => {
     ['region:30s:region-1', 'region_30s'],
     ['region:60s:region-1', 'region_60s'],
     ['runner:lookup:runner-1', 'runner_lookup'],
+    ['box:lookup:by-id:box-1', 'box_lookup'],
+    ['box:lookup:by-name:private', 'box_lookup'],
     ['runner:proxy-target:runner-1', 'runner_proxy_target'],
     ['other-cache-key', 'other'],
   ])('classifies cache %s without exposing its identifier', async (identifier, cacheName) => {
@@ -188,11 +190,41 @@ describe('DatabaseTelemetry', () => {
       queryResultCache: cache,
     } as any).onModuleInit()
 
-    await cache.getFromCache({ identifier } as any)
+    const parent = trace.getTracer('test').startSpan('lookup')
+    await context.with(trace.setSpan(context.active(), parent), () => cache.getFromCache({ identifier }))
+    parent.end()
 
     const operation = spanExporter.getFinishedSpans().find((span) => span.name === 'typeorm.query_cache_read')
     expect(operation?.attributes).toMatchObject({ 'cache.name': cacheName, 'cache.result': 'hit' })
+    const lookup = spanExporter.getFinishedSpans().find((span) => span.name === 'lookup')
+    if (cacheName === 'box_lookup') {
+      const key = identifier.startsWith('box:lookup:by-id:') ? 'cache.by_id.result' : 'cache.by_name.result'
+      expect(lookup?.attributes[key]).toBe('hit')
+    } else expect(lookup?.attributes['cache.result']).toBe(cacheName === 'runner_lookup' ? 'hit' : undefined)
     expect(Object.values(operation?.attributes ?? {})).not.toContain(identifier)
+  })
+
+  it.each([
+    ['miss', 'hit'],
+    ['hit', 'error'],
+  ])('keeps the ID %s and name %s visible on one lookup', async (idResult, nameResult) => {
+    const hit = { time: 1, duration: 60_000, result: '[]' }
+    const read = jest.fn().mockResolvedValueOnce(idResult === 'hit' ? hit : undefined)
+    if (nameResult === 'error') read.mockRejectedValueOnce(new Error('cache unavailable'))
+    else read.mockResolvedValueOnce(hit)
+    const cache = { getFromCache: read, isExpired: () => false }
+    new DatabaseTelemetry({
+      options: { type: 'postgres' },
+      driver: {},
+      queryResultCache: cache,
+    } as never).onModuleInit()
+    await trace.getTracer('test').startActiveSpan('box.lookup', async (span) => {
+      await cache.getFromCache({ identifier: 'box:lookup:by-id:private' })
+      await cache.getFromCache({ identifier: 'box:lookup:by-name:private' }).catch(() => undefined)
+      span.end()
+    })
+    const lookup = spanExporter.getFinishedSpans().find((s) => s.name === 'box.lookup')
+    expect(lookup?.attributes).toEqual({ 'cache.by_id.result': idResult, 'cache.by_name.result': nameResult })
   })
 
   it('skips pool, cache, and transaction patches for non-PostgreSQL data sources', () => {

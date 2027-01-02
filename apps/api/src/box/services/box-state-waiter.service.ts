@@ -20,6 +20,7 @@ import { context } from '@opentelemetry/api'
 import Redis from 'ioredis'
 import { BOX_EVENT_CHANNEL } from '../../common/constants/constants'
 import { runTimedOperation, WithInstrumentation } from '../../common/decorators/otel.decorator'
+import { type FlightWaitOwner, startFlightWait, trackFlight } from '../../common/utils/singleflight.util'
 import { TypedConfigService } from '../../config/typed-config.service'
 import { BadRequestError } from '../../exceptions/bad-request.exception'
 import { BoxDto } from '../dto/box.dto'
@@ -38,6 +39,7 @@ const FRESH_STATE_READ_FALLBACK_DELAY_MS = 2_000
 const TIMED_OUT_DIAGNOSTIC_READ_DEADLINE_MS = 2_000
 
 export type BoxStateWaitCaller = 'create' | 'start' | 'resume'
+type SubscriptionJoin = (pending: Promise<boolean>) => void
 
 // `admitted` marks a wait that follows an identity this request admitted. From then on a missing
 // row is the platform losing the Box, not the caller naming one that never existed.
@@ -63,7 +65,7 @@ function isWaitRefusal(error: unknown): error is HttpException {
 export class WaitTimeoutDiagnosis extends HttpException {}
 
 class AdmittedBoxMissing extends InternalServerErrorException {}
-interface WaitOptions {
+interface WaitOptions extends FlightWaitOwner {
   onReached?: () => void
   initialBox?: InitialWaitBox
   recoveryBox?: BoxDto
@@ -76,7 +78,7 @@ export class BoxStateWaiterService implements OnModuleInit, OnModuleDestroy {
   private readonly callbacks = new Map<string, Set<(box: Box) => void>>()
   private redisSubscriber?: Redis
   private subscriptionReady = false
-  private awaitSubscription?: () => Promise<boolean>
+  private awaitSubscription?: (onJoin?: SubscriptionJoin) => Promise<boolean>
   private heartbeat?: NodeJS.Timeout
 
   constructor(
@@ -101,8 +103,8 @@ export class BoxStateWaiterService implements OnModuleInit, OnModuleDestroy {
   }
 
   @WithInstrumentation('box.state_subscription')
-  private async ensureSubscribed(): Promise<boolean> {
-    if (this.awaitSubscription) return this.awaitSubscription()
+  private async ensureSubscribed(onJoin?: SubscriptionJoin): Promise<boolean> {
+    if (this.awaitSubscription) return this.awaitSubscription(onJoin)
     const subscriber = this.redis.duplicate({
       lazyConnect: true,
       enableAutoPipelining: false,
@@ -117,9 +119,12 @@ export class BoxStateWaiterService implements OnModuleInit, OnModuleDestroy {
     let probe: Promise<boolean> | undefined
     let subscriptionDenied = false
 
-    const check = (fromHeartbeat = false): Promise<boolean> => {
+    const check = (fromHeartbeat = false, onJoin?: SubscriptionJoin): Promise<boolean> => {
       if (subscriber !== this.redisSubscriber || subscriber.status !== 'ready') return Promise.resolve(false)
-      if (probe) return probe
+      if (probe) {
+        onJoin?.(probe)
+        return probe
+      }
       if (subscriptionDenied && !fromHeartbeat) return Promise.resolve(false)
 
       const connection = subscriber.stream
@@ -147,7 +152,7 @@ export class BoxStateWaiterService implements OnModuleInit, OnModuleDestroy {
         .finally(() => {
           if (probe === attempt) probe = undefined
         })
-      probe = attempt
+      probe = trackFlight(attempt)
       return attempt
     }
 
@@ -172,9 +177,16 @@ export class BoxStateWaiterService implements OnModuleInit, OnModuleDestroy {
       () => check(),
       () => false,
     )
-    this.awaitSubscription = async () => {
+    // Every later caller awaits the same promise, even after it has settled.
+    let connecting = true
+    const connected = () => {
+      connecting = false
+    }
+    void trackFlight(initialSubscription).then(connected, connected)
+    this.awaitSubscription = async (onJoin) => {
+      if (connecting) onJoin?.(initialSubscription)
       await initialSubscription
-      return subscriber.status === 'ready' && (this.subscriptionReady || (await check()))
+      return subscriber.status === 'ready' && (this.subscriptionReady || (await check(false, onJoin)))
     }
     return initialSubscription
   }
@@ -233,9 +245,25 @@ export class BoxStateWaiterService implements OnModuleInit, OnModuleDestroy {
         if (!initialBox?.admitted) {
           return fresh
             ? await this.boxService.findOneByIdOrName(boxId, organizationId, undefined, undefined, false)
-            : await this.boxService.findOneByIdOrName(boxId, organizationId)
+            : await this.boxService.findOneByIdOrName(
+                boxId,
+                organizationId,
+                undefined,
+                undefined,
+                true,
+                'id-or-name',
+                options,
+              )
         }
-        const box = await this.boxService.findOneByIdOrName(boxId, organizationId, undefined, undefined, !fresh, 'id')
+        const box = await this.boxService.findOneByIdOrName(
+          boxId,
+          organizationId,
+          undefined,
+          undefined,
+          !fresh,
+          'id',
+          options,
+        )
         if (box.id !== boxId) throw new NotFoundException()
         return box
       } catch (error) {
@@ -275,10 +303,13 @@ export class BoxStateWaiterService implements OnModuleInit, OnModuleDestroy {
       let diagnosingFailure = false
       let latestBox: Box | undefined
       let freshReadTimer: NodeJS.Timeout | undefined
+      let subscriptionWait: ReturnType<typeof startFlightWait> | undefined
 
-      const claimResult = () => {
+      const claimResult = (status: 'success' | 'error' | 'timeout' = 'success') => {
         if (finished) return false
         finished = true
+        subscriptionWait?.finish(status)
+        options.finishFlightWait?.(status)
         const callbacks = this.callbacks.get(boxId)
         callbacks?.delete(handleBox)
         if (callbacks?.size === 0) this.callbacks.delete(boxId)
@@ -288,7 +319,7 @@ export class BoxStateWaiterService implements OnModuleInit, OnModuleDestroy {
         return true
       }
       const fail = (error: unknown) => {
-        if (claimResult()) reject(error)
+        if (claimResult('error')) reject(error)
       }
       const abort = () => fail(this.abortError())
       const handleBox = (box: Box) => {
@@ -308,7 +339,7 @@ export class BoxStateWaiterService implements OnModuleInit, OnModuleDestroy {
           return
         }
         try {
-          const refusal = this.assertWaitable(box, targetState, Boolean(recoveryBox))
+          const refusal = context.with(waitContext, () => this.assertWaitable(box, targetState, Boolean(recoveryBox)))
           if (refusal) {
             diagnosingFailure = true
             void refusal.catch(fail)
@@ -319,7 +350,7 @@ export class BoxStateWaiterService implements OnModuleInit, OnModuleDestroy {
       }
 
       const timeout = setTimeout(() => {
-        if (!claimResult()) return
+        if (!claimResult('timeout')) return
         resolve(
           context.with(waitContext, () => this.atDeadline(boxId, organizationId, targetState, options, latestBox)),
         )
@@ -357,7 +388,15 @@ export class BoxStateWaiterService implements OnModuleInit, OnModuleDestroy {
 
       // Close the gap between the initial read and subscription on the event path.
       // The request's deadline also applies while Redis is connecting.
-      void this.ensureSubscribed()
+      void this.ensureSubscribed((pending) => {
+        if (finished) return
+        const wait = startFlightWait('box.state_subscription_sf_wait', pending)
+        subscriptionWait = wait
+        void pending.then(
+          (subscribed) => wait.finish(subscribed ? 'success' : 'error'),
+          () => wait.finish('error'),
+        )
+      })
         .then(async (subscribed) => {
           if (!subscribed || finished || recoveryBox) return
           handleBox(await lookup())
@@ -403,6 +442,7 @@ export class BoxStateWaiterService implements OnModuleInit, OnModuleDestroy {
         observation,
         new Promise<never>((_, reject) => {
           deadline = setTimeout(() => {
+            options.finishFlightWait?.('timeout')
             this.logger.warn(`Deadline lookup for box ${boxId} exceeded its diagnostic deadline`)
             reject(
               new RequestTimeoutException({
@@ -425,14 +465,15 @@ export class BoxStateWaiterService implements OnModuleInit, OnModuleDestroy {
     boxId: string,
     organizationId: string,
     targetState: BoxState,
-    { recoveryBox, initialBox }: WaitOptions,
+    options: WaitOptions,
     latestBox?: Box,
   ): Promise<{ dto: BoxDto; reached: boolean }> {
+    const { recoveryBox, initialBox } = options
     let box: Box | undefined
     try {
       const lookup = initialBox?.speculative
         ? this.boxService.findCreatingBox(boxId, organizationId)
-        : this.boxService.findOneByIdOrName(boxId, organizationId, true)
+        : this.boxService.findOneByIdOrName(boxId, organizationId, true, undefined, true, 'id-or-name', options)
       const found = await lookup.catch((error) => {
         if (initialBox?.speculative) throw error
         if (initialBox?.admitted && error instanceof NotFoundException) return undefined

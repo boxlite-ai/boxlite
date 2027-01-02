@@ -15,6 +15,8 @@ import (
 	"time"
 
 	apiclient "github.com/boxlite-ai/boxlite/libs/api-client-go"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // Match JobService's ten-minute stale threshold, allowing clock skew.
@@ -29,7 +31,14 @@ func jobDeadline(job *apiclient.Job) time.Time {
 	return updatedAt.Add(10*time.Minute - 5*time.Second)
 }
 
-func (e *Executor) reportJobStatus(ctx context.Context, job *apiclient.Job, update *apiclient.UpdateJobStatus, result *jobResult) error {
+func (e *Executor) reportJobStatus(ctx context.Context, job *apiclient.Job, update *apiclient.UpdateJobStatus, result *jobResult, report trace.Span) error {
+	var retries int
+	var waited time.Duration
+	if report != nil && report.IsRecording() {
+		defer func() {
+			report.SetAttributes(attribute.Int("retry_count", retries), attribute.Int64("backoff_ms", waited.Milliseconds()))
+		}()
+	}
 	deadline := result.reportBy
 	if deadline.IsZero() {
 		deadline = jobDeadline(job)
@@ -59,6 +68,7 @@ func (e *Executor) reportJobStatus(ctx context.Context, job *apiclient.Job, upda
 			return context.DeadlineExceeded
 		}
 
+		retries = attempt - 1
 		var response *http.Response
 		var err error
 		if result.startup != nil {
@@ -112,12 +122,15 @@ func (e *Executor) reportJobStatus(ctx context.Context, job *apiclient.Job, upda
 			"job_id", job.GetId(), "status", update.Status,
 			"attempt", attempt, "retry_delay", delay, "error", err)
 
+		start := time.Now()
 		timer := time.NewTimer(delay)
 		select {
 		case <-ctx.Done():
+			waited += time.Since(start)
 			timer.Stop()
 			return fmt.Errorf("job status reporting stopped: %w; last request: %w", ctx.Err(), err)
 		case <-timer.C:
+			waited += time.Since(start)
 		}
 		backoff = min(backoff*2, 30*time.Second)
 	}
@@ -194,7 +207,7 @@ func (e *Executor) startHeartbeat(ctx context.Context, job *apiclient.Job) *jobH
 			}
 			ping := &jobResult{status: apiclient.JOBSTATUS_IN_PROGRESS, reportBy: hb.reportBy}
 			pingCtx, pingCancel := context.WithTimeout(hbCtx, 30*time.Second)
-			err := e.reportJobStatus(pingCtx, job, apiclient.NewUpdateJobStatus(apiclient.JOBSTATUS_IN_PROGRESS), ping)
+			err := e.reportJobStatus(pingCtx, job, apiclient.NewUpdateJobStatus(apiclient.JOBSTATUS_IN_PROGRESS), ping, nil)
 			pingCancel()
 			var rejected *jobStatusRejected
 			if errors.As(err, &rejected) {

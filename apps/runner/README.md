@@ -673,12 +673,21 @@ success-path logs or per-output-frame telemetry:
 | --- | --- | --- |
 | `job` | Accepted job execution → completion report returns | `job.id`, `job.type`, `box_id` for box jobs |
 | `job.wait` | Job `createdAt` → runner `Execute` starts; invalid/future timestamps are skipped | Inherited job context |
+| `job.box_lock_wait` | Contended per-Box mutex → acquisition | One span per wait |
 | `job.prepare` | CREATE_BOX payload decoding start → backend create begins | `box_id` |
 | `box.create_prepare` | `Client.Create` validation/options/volume preparation → native lookup begins | `box_id` |
 | `box.plan_agent_mounts` | Child of `box.create_prepare` covering installation and volume conflict checks. Recovery reuses its preflight plan and skips this step. | `box_id` |
-| `box.get_or_create` | Immediately around `Runtime.GetOrCreate` | `box_id` |
+| `box.volume_mount` | Read any prior mount record, prepare the requested volumes and write the final mount record under `box.create_prepare` | One span for a nonempty list; errors end the span before rollback |
+| `box.checkpoint_lock` | First blocked attempt to acquire the target file lock → acquisition, error or cancellation | Includes all retry delays |
+| `box.checkpoint_download` | Archive store download to private staging | Only when a download is needed |
+| `box.checkpoint_checksum` | Read the archive, calculate SHA-256 and check both digest and size | Failure prevents import |
+| `box.checkpoint_import` | Native import call → return | Skipped when reusing a restored candidate |
+| `box.get_or_create` | Native lookup or creation through publication of the replacement | `box_id` |
 | `box.start` | Immediately around `Box.Start`; includes image pull and total VM startup | `box_id` |
-| `update_job_status` | Job status report → API response/retry outcome | `job.id`, `job.status` |
+| `job.status_report` | Claim or terminal report → API response or final failure | `job.id`, `job.status`, `retry_count`, `backoff_ms` |
+| `box.exec.sync.lookup` | Validated synchronous exec → Box handle or lookup failure | Child of the HTTP server span |
+| `box.exec.sync.run` | `Cmd.Exec` → return, timeout or cancellation | Includes the SDK and guest execution |
+| `box.exec.sync.response` | Build the result → `ctx.JSON` returns | Includes JSON encoding and writes to the response writer |
 | `box.exec.start_execution` | Immediately around `Box.StartExecution`, not map registration | `box_id`, `execution_id` |
 | `box.exec.ws_resolve` | Attach execution lookup/adoption → resolution outcome | `box_id`, `execution_id` |
 | `box.exec.ws_accept` | Single-attach claim and WebSocket Upgrade → 101 or rejection | `box_id`, `execution_id` |
@@ -686,11 +695,12 @@ success-path logs or per-output-frame telemetry:
 | `box.exec.wait` | Execution `Wait` start → process exit/error | `box_id`, `execution_id`, `exit_code` |
 | `box.exec.exit_frame` | Exit JSON write start → WebSocket write outcome | `box_id`, `execution_id`, `exit_code` |
 
-`job` is the parent of job execution and `update_job_status`. `backend.Create` remains under `execute_CREATE_BOX`; only secret resolution uses the shorter `job.prepare` context. The `Wait` goroutine uses a
-context explicitly captured from `StartExecution`, so returning the execution ID does not
-detach its lifetime from the trace. `box.exec.wait` measures process completion; the API's
-`box.exec.http` histogram measures execution acceptance through the API response finishing,
-not command completion. Job execution failures set span error status without copying runner error text into attributes
+`job` owns execution, extended startup assignment reads and `job.status_report`. Each report counts retries actually started and the elapsed time spent in backoff, including a wait cut short by shutdown. Compare those values with [API queue and batch write times](../api/README.md#finding-a-slow-create-or-synchronous-exec). Heartbeats do not contribute to a report's totals.
+
+`backend.Create` remains under `execute_CREATE_BOX`; only secret resolution uses the shorter `job.prepare` context.
+For `sync=true`, compare the three sibling stages under the HTTP server span. A failed lookup skips execution; a failed SDK call skips result encoding. Nonzero guest exits still return a result. These spans omit commands, environment values, output and raw SDK errors.
+
+For asynchronous exec, the `Wait` goroutine keeps the context captured from `StartExecution`. `box.exec.wait` measures process lifetime, while `box.exec.http` ends when the API finishes sending the acceptance response. Job execution failures set span error status without copying runner error text into attributes
 or events; the existing log and status report retain the detail, with the trace ID available for correlation. No Rust/VMM change
 or new metric reader is required: durations come from the existing tracing pipeline and
 are stored in `otel_traces` when the collector exports to ClickHouse.

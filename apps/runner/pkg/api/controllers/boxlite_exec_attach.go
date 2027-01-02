@@ -167,7 +167,7 @@ var resolveAttachExec = func(ctx *gin.Context, execId, boxId string) (attachExec
 }
 
 var resolveMainAttach = func(ctx *gin.Context, boxID string) (attachExec, string, error) {
-	bx, err := lookupExecutionBox(ctx, boxID)
+	bx, err := lookupExecutionBox(ctx.Request.Context(), boxID)
 	if err != nil {
 		return nil, "", err
 	}

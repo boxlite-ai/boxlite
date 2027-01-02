@@ -6,6 +6,7 @@ import { ForbiddenException, NotFoundException, ServiceUnavailableException } fr
 import { randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 import { DataSource, EntityManager } from 'typeorm'
+import { withPgOperation } from '../../common/utils/pg-operation'
 import { Box } from '../entities/box.entity'
 import { checkProxyAuthority } from '../../organization/proxy-authority'
 import { OrganizationResourcePermission as Permission } from '../../organization/enums/organization-resource-permission.enum'
@@ -350,15 +351,17 @@ export class ProxyWorkStore {
   // installation or stop receipt. Native destruction can follow a proven
   // stop, but its reference stays pinned through successful deletion.
   async blocksOrdinaryLifecycle(boxId: string, destroyRunner?: string): Promise<boolean> {
-    const rows = await this.db.query(
-      `SELECT 1 FROM box b LEFT JOIN job j ON j."resourceId"=b.id AND j."resourceType"='BOX' AND j.type='OUTBOUND_PROXY'
+    const rows = await withPgOperation({ name: 'box.proxy_completion_check_pg_query' }, () =>
+      this.db.query(
+        `SELECT 1 FROM box b LEFT JOIN job j ON j."resourceId"=b.id AND j."resourceType"='BOX' AND j.type='OUTBOUND_PROXY'
        WHERE b.id=$1 AND (b."outboundProxyId" IS NOT NULL OR j.id IS NOT NULL)
        AND NOT COALESCE((
          $2::text IS NOT NULL AND j."completedAt" IS NOT NULL AND j."runnerId"=$2
          AND b."runnerId"::text=$2 AND b."desiredState"='destroyed'
          AND b.state IN ('stopped','destroying','error') AND j."resultMetadata"::jsonb->>'phase'='stopped'
        ),false) LIMIT 1`,
-      [boxId, destroyRunner ?? null],
+        [boxId, destroyRunner ?? null],
+      ),
     )
     return rows.length > 0
   }
@@ -379,22 +382,24 @@ export class ProxyWorkStore {
 
   async ownsLifecycle(candidate: Box) {
     const target = { boxId: candidate.id, runnerId: candidate.runnerId, organizationId: candidate.organizationId }
-    return this.db.transaction(async (tx) => {
-      const box = await lockBox(tx, target)
-      const refs = await references(tx, box)
-      if (!refs.length) return false
-      if (
-        refs.length === 1 &&
-        refs[0].kind === 'committed' &&
-        refs[0].intent.phase === 'stopped' &&
-        box.state === BoxState.STOPPED &&
-        box.desiredState === BoxDesiredState.STARTED
-      ) {
-        await tx.query("UPDATE box SET state='starting',pending=true WHERE id=$1", [box.id])
-        await this.reserveBoot(tx, target, undefined)
-      }
-      return true
-    })
+    return withPgOperation({ name: 'box.proxy_lifecycle_check_pg_txn' }, () =>
+      this.db.transaction(async (tx) => {
+        const box = await lockBox(tx, target)
+        const refs = await references(tx, box)
+        if (!refs.length) return false
+        if (
+          refs.length === 1 &&
+          refs[0].kind === 'committed' &&
+          refs[0].intent.phase === 'stopped' &&
+          box.state === BoxState.STOPPED &&
+          box.desiredState === BoxDesiredState.STARTED
+        ) {
+          await tx.query("UPDATE box SET state='starting',pending=true WHERE id=$1", [box.id])
+          await this.reserveBoot(tx, target, undefined)
+        }
+        return true
+      }),
+    )
   }
 
   // A Runner may disappear before its first poll. The scan only selects

@@ -144,7 +144,8 @@ import {
   boxOrgIdCacheKeyByName,
 } from '../utils/box-lookup-cache.util'
 import { BoxLookupCacheInvalidationService } from './box-lookup-cache-invalidation.service'
-import { Singleflight } from '../../common/utils/singleflight.util'
+import { type FlightWaitOwner, Singleflight } from '../../common/utils/singleflight.util'
+import { withPgOperation } from '../../common/utils/pg-operation'
 import { copyEntity } from '../../common/utils/entity-copy.util'
 import { Region } from '../../region/entities/region.entity'
 import { BoxActivityService } from './box-activity.service'
@@ -1392,8 +1393,12 @@ export class BoxService {
   // complete entity must keep using findOneByIdOrName instead.
   @WithInstrumentation('box.exec_snapshot_lookup')
   async findStartedExecAdmissionById(boxId: string, organizationId: string): Promise<Box | null> {
-    if (!boxExecSnapshotConfig().readEnabled) return null
+    if (!boxExecSnapshotConfig().readEnabled) {
+      otelTrace.getActiveSpan()?.setAttribute('cache.result', 'bypass')
+      return null
+    }
     const snapshot = await this.boxLookupCacheInvalidationService.getStartedExecSnapshot(boxId, organizationId)
+    otelTrace.getActiveSpan()?.setAttribute('cache.result', snapshot ? 'hit' : 'miss')
     if (!snapshot) return null
     return this.boxRepository.manager.create(Box, { ...snapshot, updatedAt: new Date(snapshot.updatedAt) })
   }
@@ -1402,10 +1407,12 @@ export class BoxService {
   // enforce admission and must never fall back to a name for a missing attempt.
   async findCreatingBox(id: string, organizationId: string): Promise<Box> {
     if (!id || !organizationId) throw new NotFoundException('Missing startup identity')
-    const box = await this.boxRepository.findOne({
-      where: { id, organizationId, state: Not(BoxState.DESTROYED) },
-      cache: false,
-    })
+    const box = await withPgOperation({ name: 'box.creating_lookup_pg_query' }, () =>
+      this.boxRepository.findOne({
+        where: { id, organizationId, state: Not(BoxState.DESTROYED) },
+        cache: false,
+      }),
+    )
     if (!box) throw new NotFoundException(`Box ${id} not found`)
     await this.assertDeletionNotFailed(box)
     return box
@@ -1419,6 +1426,7 @@ export class BoxService {
     lockTimeoutMs?: number,
     useCache = true,
     lookup: 'id' | 'id-or-name' = 'id-or-name',
+    caller?: FlightWaitOwner,
   ): Promise<Box> {
     // A locked lookup runs with cache:false and carries its own lock budget;
     // coalescing it would hand one read/lock window to every waiter that
@@ -1427,11 +1435,14 @@ export class BoxService {
     const cacheable = useCache && lockTimeoutMs === undefined
     const load = () =>
       this.loadOneByIdOrName(boxIdOrName, organizationId, returnDestroyed, lockTimeoutMs, cacheable, lookup)
-    if (!cacheable) return load()
+    if (!cacheable) {
+      otelTrace.getActiveSpan()?.setAttributes({ 'cache.result': 'bypass', 'singleflight.shared': false })
+      return load()
+    }
 
     const key = JSON.stringify([boxIdOrName, organizationId, returnDestroyed, lookup])
     const singleflight = (this.boxLookupSingleflight ??= new Singleflight())
-    const box = await singleflight.run(key, load)
+    const box = await singleflight.run(key, load, 'box.lookup_sf_wait', otelTrace.getActiveSpan(), caller)
     return copyEntity(box)
   }
 
@@ -1952,7 +1963,14 @@ export class BoxService {
     return isTerminalAgent(this.boxRepository.manager, boxId)
   }
 
-  async updateLastActivityAt(boxId: string, lastActivityAt: Date, previewOpen = false): Promise<void> {
+  async updateLastActivityAt(
+    boxId: string,
+    lastActivityAt: Date,
+    previewOpen = false,
+    source: 'request' | 'heartbeat' = 'request',
+  ): Promise<void> {
+    if (source === 'heartbeat')
+      return this.boxActivityService.updateLastActivityAt(boxId, lastActivityAt, undefined, source)
     if (!previewOpen) return this.boxActivityService.updateLastActivityAt(boxId, lastActivityAt)
     return this.observePreviewOpen(boxId, lastActivityAt)
   }

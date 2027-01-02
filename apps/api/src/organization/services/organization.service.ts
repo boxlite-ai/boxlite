@@ -86,7 +86,7 @@ export class OrganizationService implements OnModuleInit, TrackableJobExecutions
   @InjectRedis() private readonly redis: Redis
   private defaultBoxLimitedNetworkEgress: boolean
   private readonly boxAdmissionCache = new TtlLruCache<string, BoxCreationPolicy>(1_000, 60_000)
-  private readonly boxPolicyReads = new Singleflight()
+  private readonly boxPolicyReads = new Singleflight('organization.box_creation_policy_sf_wait')
   private boxPolicyGeneration = 0
   private organizationAccessCache?: OrganizationAccessCache
 

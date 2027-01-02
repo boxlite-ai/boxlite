@@ -111,13 +111,14 @@ export class JobStateHandlerService {
       whereCondition,
       updateData,
       onPersist,
+      transactionSpanName: 'box.startup_settle_pg_txn',
     })
     if (create && job.status === JobStatus.COMPLETED) void this.pinCreatedBoxImage(box, reportedImageDigest)
     if (box.organizationId !== BOX_WARM_POOL_UNASSIGNED_ORGANIZATION) {
       recordBoxJobOutcome(create ? 'box.create' : 'box.start', job.status, box, job)
     }
     if (create && box.creationAdmission !== BoxCreationAdmission.ADMITTED) {
-      await this.creationCompensation?.onCreateSettled(box.id)
+      await this.creationCompensation?.onCreateSettled(box.id, 'awaited')
     }
   }
 

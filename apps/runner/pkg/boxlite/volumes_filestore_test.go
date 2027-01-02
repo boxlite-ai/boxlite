@@ -18,9 +18,12 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/boxlite-ai/runner/pkg/api/dto"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // filestoreTestClient supplies the locks and temporary home used by lifecycle
@@ -844,6 +847,7 @@ func TestFilestoreVolumePlansSubpathWithoutCreatingIt(t *testing.T) {
 }
 
 func TestCreateReclaimsNewMountWhenPreparationFailsBeforeFirstRecord(t *testing.T) {
+	recorder := spanRecorder(t)
 	var homeDir string
 	t.Cleanup(func() {
 		if homeDir != "" {
@@ -881,6 +885,12 @@ func TestCreateReclaimsNewMountWhenPreparationFailsBeforeFirstRecord(t *testing.
 	if got := fake.mounts.Load(); got != 1 {
 		t.Fatalf("mount command ran %d times, want one ready mount before preparation", got)
 	}
+	mount := findRecordedSpan(recorder, "box.volume_mount")
+	prepare := findRecordedSpan(recorder, "box.create_prepare")
+	if mount == nil || prepare == nil || mount.Parent().SpanID() != prepare.SpanContext().SpanID() {
+		t.Fatal("missing volume mount under create preparation")
+	}
+	requireSpanExcludes(t, mount, "10.0.0.7")
 	if got, want := commandLog(t, umountLogPath), []string{root}; !reflect.DeepEqual(got, want) {
 		t.Errorf("umount log = %v, want %v; preparation failed before the first record and stranded the new mount", got, want)
 	}
@@ -1111,6 +1121,7 @@ func TestStartReplayRewritesTheFullRecord(t *testing.T) {
 // NFS mount from ever reclaiming. Same rule as the later-volume-failure path
 // above, one step later in Create.
 func TestCreateRollsBackTheRecordWhenTheFinalWriteFails(t *testing.T) {
+	recorder := spanRecorder(t)
 	ctx := context.Background()
 	base := t.TempDir()
 	useVolumeMountBasePath(t, base)
@@ -1123,9 +1134,11 @@ func TestCreateRollsBackTheRecordWhenTheFinalWriteFails(t *testing.T) {
 	// write path, so the seam removes itself for that one call. The write runs
 	// under the instance mutex on this goroutine, so the swap races nothing.
 	var writes atomic.Int64
+	var finalWriteSpan trace.SpanID
 	var seam func(context.Context, string, boxVolumeMountRecord) error
 	seam = func(ctx context.Context, boxID string, record boxVolumeMountRecord) error {
 		if writes.Add(1) == 2 {
+			finalWriteSpan = trace.SpanContextFromContext(ctx).SpanID()
 			return fmt.Errorf("injected final record write failure")
 		}
 		c.writeRecordSeam = nil
@@ -1156,6 +1169,11 @@ func TestCreateRollsBackTheRecordWhenTheFinalWriteFails(t *testing.T) {
 	if _, statErr := os.Stat(recordPath); !os.IsNotExist(statErr) {
 		t.Fatalf("volume mount record survived the failed create: %v", statErr)
 	}
+	mount := findRecordedSpan(recorder, "box.volume_mount")
+	if mount == nil || mount.SpanContext().SpanID() != finalWriteSpan || mount.Status().Code != codes.Error {
+		t.Fatal("the volume mount span must cover the failed final write and report its error")
+	}
+	requireSpanExcludes(t, mount, "injected final record write failure", "10.0.0.7")
 }
 
 func TestFilestoreTargetRequiredWhenAlreadyMounted(t *testing.T) {
@@ -1632,8 +1650,14 @@ func TestFilestoreMountTimeoutBlocksRetryUntilCompletion(t *testing.T) {
 
 func TestFilestorePreparationTimeoutBlocksRetryUntilCompletion(t *testing.T) {
 	useVolumeMountBasePath(t, t.TempDir())
-	c := filestoreTestClient(t)
 	installFakeFindmnt(t, "10.0.0.7:/vol1")
+	// The late completion reclaims the mount after the caller returns. Keep the
+	// test's mount root installed until that goroutine has exited.
+	synctest.Test(t, checkFilestorePreparationTimeout)
+}
+
+func checkFilestorePreparationTimeout(t *testing.T) {
+	c := filestoreTestClient(t)
 	c.testProbeRunner = func(context.Context, string) (bool, error) { return true, nil }
 	started := make(chan struct{})
 	release := make(chan struct{})

@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+import { ROOT_CONTEXT } from '@opentelemetry/api'
 import { In, MoreThan, Not } from 'typeorm'
 import { Job } from '../entities/job.entity'
 import { JobController } from '../controllers/job.controller'
@@ -240,6 +241,18 @@ describe('JobService.updateJobStatus same-status redelivery gate', () => {
 })
 
 describe('JobService.flushRunnerStatusUpdateBatch EXPORT_CHECKPOINT redelivery', () => {
+  function replayWaiter() {
+    return {
+      jobId: 'job-1',
+      runnerId: 'runner-1',
+      status: JobStatus.COMPLETED,
+      ctx: ROOT_CONTEXT,
+      queuedAt: performance.now(),
+      resolve: jest.fn(),
+      reject: jest.fn(),
+    }
+  }
+
   function replayRepository(type: JobType) {
     const row = {
       id: 'job-1',
@@ -260,7 +273,7 @@ describe('JobService.flushRunnerStatusUpdateBatch EXPORT_CHECKPOINT redelivery',
     const jobRepository = replayRepository(JobType.EXPORT_CHECKPOINT)
     const handlers = { handleJobCompletion: jest.fn().mockResolvedValue(undefined) }
     const service = new JobService(jobRepository as any, {} as any, {} as any, handlers as any)
-    const waiter = { jobId: 'job-1', runnerId: 'runner-1', resolve: jest.fn(), reject: jest.fn() }
+    const waiter = replayWaiter()
 
     await (service as any).flushRunnerStatusUpdateBatch(
       [{ jobId: 'job-1', runnerId: 'runner-1', status: JobStatus.COMPLETED }],
@@ -274,7 +287,7 @@ describe('JobService.flushRunnerStatusUpdateBatch EXPORT_CHECKPOINT redelivery',
     const jobRepository = replayRepository(JobType.IMPORT_CHECKPOINT)
     const handlers = { handleJobCompletion: jest.fn().mockResolvedValue(undefined) }
     const service = new JobService(jobRepository as any, {} as any, {} as any, handlers as any)
-    const waiter = { jobId: 'job-1', runnerId: 'runner-1', resolve: jest.fn(), reject: jest.fn() }
+    const waiter = replayWaiter()
 
     await (service as any).flushRunnerStatusUpdateBatch(
       [{ jobId: 'job-1', runnerId: 'runner-1', status: JobStatus.COMPLETED }],

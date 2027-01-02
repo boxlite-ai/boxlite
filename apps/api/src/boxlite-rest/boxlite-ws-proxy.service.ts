@@ -647,7 +647,7 @@ export class BoxliteWsProxyService {
       // so the autostop cron does not reap a session that's still connected.
       // Best-effort: do not fail the upgrade if this errors.
       billingAdmission.assertAllowed(box.organizationId)
-      this.boxService.updateLastActivityAt(box.id, new Date()).catch((err) => {
+      this.boxService.updateLastActivityAt(box.id, new Date(), false, 'heartbeat').catch((err) => {
         const { error } = attachRefusal(err)
         this.logger.warn(`attach activity update failed route=${route} stage=activity code=${error.code}`)
       })
@@ -722,7 +722,7 @@ export class BoxliteWsProxyService {
     const seen = () => {
       if (billingAdmission.isBlocked(organizationId)) return
       this.boxService
-        .updateLastActivityAt(boxId, new Date())
+        .updateLastActivityAt(boxId, new Date(), false, 'heartbeat')
         .catch(() => this.logger.warn(`terminal activity update failed box=${boxId}`))
     }
     const timer = setInterval(seen, TERMINAL_ACTIVITY_MS)

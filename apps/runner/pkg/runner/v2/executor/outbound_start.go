@@ -15,6 +15,7 @@ import (
 	api "github.com/boxlite-ai/boxlite/libs/api-client-go"
 	sdk "github.com/boxlite-ai/boxlite/sdks/go"
 	"github.com/boxlite-ai/runner/pkg/api/dto"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // Keep only non-secret evidence needed to recheck a delayed success report.
@@ -133,7 +134,7 @@ func (e *Executor) currentStartup(ctx context.Context, id string, proof *startup
 // A nil result means this worker never obtained execution authority. A
 // competing worker may own the attempt, so even a failure report is unsafe.
 func (e *Executor) runStartup(ctx context.Context, job *api.Job, p *dto.OutboundNetworkPolicy) *jobResult {
-	unlock := e.lockBox(job.ResourceId)
+	unlock := e.lockBox(ctx, job.ResourceId)
 	defer unlock()
 	reason := "extended startup failed"
 	deadline := jobDeadline(job)
@@ -147,7 +148,7 @@ func (e *Executor) runStartup(ctx context.Context, job *api.Job, p *dto.Outbound
 		return failed
 	}
 	proof := &startupEvidence{box: job.ResourceId, kind: job.Type, policy: policyDigest(p)}
-	claimCtx, cancel := context.WithDeadline(e.reportCtx, deadline)
+	claimCtx, cancel := context.WithDeadline(trace.ContextWithSpan(e.reportCtx, trace.SpanFromContext(ctx)), deadline)
 	defer cancel()
 	stopClaim := context.AfterFunc(ctx, cancel)
 	defer stopClaim()
@@ -188,7 +189,7 @@ func (e *Executor) runStartup(ctx context.Context, job *api.Job, p *dto.Outbound
 }
 
 func (e *Executor) confirmStartup(ctx context.Context, id string, proof *startupEvidence) error {
-	unlock := e.lockBox(proof.box)
+	unlock := e.lockBox(ctx, proof.box)
 	defer unlock()
 	current, err := e.currentStartup(ctx, id, proof, false)
 	if err != nil {

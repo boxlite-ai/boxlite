@@ -18,6 +18,7 @@ import { BoxEvents } from '../box/constants/box-events.constants'
 import { BoxCreatedEvent } from '../box/events/box-create.event'
 import { SpeculativeAdmissionWork } from '../box/services/box.service'
 import { TypedConfigService } from '../config/typed-config.service'
+import { WithInstrumentation } from '../common/decorators/otel.decorator'
 
 const INFLIGHT_STALE_MS = 10 * 60 * 1000
 // The acquire EVAL and the cleanup ZREM both sit on the create request path —
@@ -84,6 +85,7 @@ export class SpeculativeCreateAdmissionService {
     }
   }
 
+  @WithInstrumentation({ name: 'box.admission_finalize', recordErrorDetails: false })
   async finalize(
     box: Pick<Box, 'id' | 'organizationId'>,
     work: SpeculativeAdmissionWork,

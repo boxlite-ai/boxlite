@@ -910,11 +910,23 @@ describe('BoxliteWsProxyService', () => {
           h.boxService.isTerminalAgent.mockResolvedValue(personal)
           const { socket, proxyReq } = await startHandshake(h)
           proxyReq.emit('upgrade', { headers: {} }, fakeSocket(), Buffer.alloc(0))
+          expect(h.boxService.updateLastActivityAt).toHaveBeenCalledWith(
+            'box-uuid',
+            expect.any(Date),
+            false,
+            'heartbeat',
+          )
           h.boxService.updateLastActivityAt.mockClear()
           await jest.advanceTimersByTimeAsync(150_000)
           expect(socket.destroy).not.toHaveBeenCalled()
           expect(h.boxService.updateLastActivityAt).toHaveBeenCalledTimes(expected)
           socket.emit('close')
+          if (personal) {
+            expect(h.boxService.updateLastActivityAt).toHaveBeenCalledTimes(expected + 1)
+            for (const args of h.boxService.updateLastActivityAt.mock.calls) {
+              expect(args).toEqual(['box-uuid', expect.any(Date), false, 'heartbeat'])
+            }
+          }
           h.boxService.updateLastActivityAt.mockClear()
           await jest.advanceTimersByTimeAsync(150_000)
           expect(h.boxService.updateLastActivityAt).not.toHaveBeenCalled()

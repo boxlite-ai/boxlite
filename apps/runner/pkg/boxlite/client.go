@@ -33,6 +33,7 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/propagation"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // PulledImage is what a box's image reference resolved to on this runner: the
@@ -705,16 +706,27 @@ func (c *Client) createWithMounts(ctx context.Context, boxDto dto.CreateBoxDTO, 
 		opts = append(opts, boxlite.WithUser(boxDto.RunAsUser))
 	}
 
+	mountCtx := ctx
+	var mountSpan trace.Span
+	if len(boxDto.Volumes) > 0 {
+		mountCtx, mountSpan = otel.Tracer("runner").Start(ctx, "box.volume_mount")
+	}
 	var priorVolumeRecord *boxVolumeMountRecord
 	if hasFilestoreRef(boxDto.Volumes) {
 		priorVolumeRecord, err = c.readBoxVolumeMountRecord(boxDto.Id)
 		if err != nil {
+			mountSpan.SetStatus(codes.Error, "volume record read failed")
+			mountSpan.End()
 			return "", "", fmt.Errorf("failed to read existing volume mount record: %w", err)
 		}
 	}
 
-	volumeMounts, err := c.getVolumeMounts(ctx, boxDto.Id, boxDto.Volumes)
+	volumeMounts, err := c.getVolumeMounts(mountCtx, boxDto.Id, boxDto.Volumes)
 	if err != nil {
+		if mountSpan != nil {
+			mountSpan.SetStatus(codes.Error, "volume mount failed")
+			mountSpan.End()
+		}
 		// A filestore volume earlier in the list may already have written its
 		// record entry inside the instance critical section. The failed create
 		// must not leave it behind: no box ever exists to destroy, so the
@@ -734,7 +746,9 @@ func (c *Client) createWithMounts(ctx context.Context, boxDto dto.CreateBoxDTO, 
 	}
 
 	if len(volumeMounts) > 0 {
-		if err := c.recordBoxVolumeMounts(ctx, boxDto.Id, volumeMounts); err != nil {
+		if err := c.recordBoxVolumeMounts(mountCtx, boxDto.Id, volumeMounts); err != nil {
+			mountSpan.SetStatus(codes.Error, "volume record write failed")
+			mountSpan.End()
 			// The final write failed after earlier volumes already published
 			// their entries in-lock. Same rule as the getVolumeMounts path:
 			// no box will exist to destroy, so the dangling entries must not
@@ -744,6 +758,9 @@ func (c *Client) createWithMounts(ctx context.Context, boxDto dto.CreateBoxDTO, 
 			}
 			return "", "", err
 		}
+	}
+	if mountSpan != nil {
+		mountSpan.End()
 	}
 
 	opts = append(opts, boxlite.WithNetwork(network))
@@ -807,6 +824,8 @@ func (c *Client) createWithMounts(ctx context.Context, boxDto dto.CreateBoxDTO, 
 		getOrCreateSpan.SetAttributes(attribute.String("box_id", boxDto.Id))
 		bx, created, err = c.getOrCreateBox(ctx, boxDto, replacementKey, opts)
 		if launch, _ := parentCtx.Value(v2LaunchKey{}).(*v2Launch); launch != nil && err == nil && !created {
+			getOrCreateSpan.SetStatus(codes.Error, "proxy allocation mismatch")
+			getOrCreateSpan.End()
 			bx.Close()
 			return "", "", errors.New("refuse to adopt another allocation")
 		}

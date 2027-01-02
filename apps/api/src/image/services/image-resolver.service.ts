@@ -211,25 +211,29 @@ export class ImageResolverService {
     ) {
       return undefined
     }
-    return this.singleflight.run(`catalog-epoch:${organizationId}`, async () => {
-      try {
-        const raw = await this.boundedCatalogEpochRead(this.redis as Redis, this.catalogEpochKey(organizationId))
-        const remote = raw === null ? 0 : Number(raw)
-        const lastSeen = this.lastSeenEpoch.get(organizationId) ?? ImageResolverService.CATALOG_EPOCH_UNSEEN
-        if (Number.isFinite(remote) && remote !== lastSeen) {
-          // The shared epoch moved under us: everything cached for this
-          // organization answered an epoch that no longer stands.
-          this.invalidateLocalCatalogEntries(organizationId)
-          this.lastSeenEpoch.set(organizationId, remote)
+    return this.singleflight.run(
+      `catalog-epoch:${organizationId}`,
+      async () => {
+        try {
+          const raw = await this.boundedCatalogEpochRead(this.redis as Redis, this.catalogEpochKey(organizationId))
+          const remote = raw === null ? 0 : Number(raw)
+          const lastSeen = this.lastSeenEpoch.get(organizationId) ?? ImageResolverService.CATALOG_EPOCH_UNSEEN
+          if (Number.isFinite(remote) && remote !== lastSeen) {
+            // The shared epoch moved under us: everything cached for this
+            // organization answered an epoch that no longer stands.
+            this.invalidateLocalCatalogEntries(organizationId)
+            this.lastSeenEpoch.set(organizationId, remote)
+          }
+        } catch (error) {
+          // Fail open: the local entries stand until the next window, where the
+          // next check and the pull-failure fallback remain the repair paths.
+          this.logger.warn(`Failed to read the image catalog epoch for ${organizationId}: ${this.errorMessage(error)}`)
+        } finally {
+          this.lastEpochCheckAt.set(organizationId, Date.now())
         }
-      } catch (error) {
-        // Fail open: the local entries stand until the next window, where the
-        // next check and the pull-failure fallback remain the repair paths.
-        this.logger.warn(`Failed to read the image catalog epoch for ${organizationId}: ${this.errorMessage(error)}`)
-      } finally {
-        this.lastEpochCheckAt.set(organizationId, Date.now())
-      }
-    })
+      },
+      'image.catalog_epoch_sf_wait',
+    )
   }
 
   // A connected-but-silent Redis never rejects its GET, and this read sits on
@@ -309,22 +313,26 @@ export class ImageResolverService {
     // whose stale answer it would receive once and whose fill the guard
     // would drop anyway. The fill guard below still protects the cache.
     const generation = this.catalogGenerations.get(organization.id) ?? 0
-    const resolved = await this.singleflight.run(`catalog:${generation}:${key}`, async () => {
-      const resolved = digest
-        ? await this.resolveByDigest(organization, name, ref, digest)
-        : await this.resolveByTag(organization, name, ref, tag ?? IMPLICIT_TAG)
-      assertPinnedOnCatalogHit(resolved)
-      if ((this.catalogGenerations.get(organization.id) ?? 0) === generation) {
-        this.catalogCache.set(
-          key,
-          { ...resolved },
-          resolved.imageId === undefined
-            ? ImageResolverService.CATALOG_MISS_TTL_MS
-            : ImageResolverService.CATALOG_HIT_TTL_MS,
-        )
-      }
-      return resolved
-    })
+    const resolved = await this.singleflight.run(
+      `catalog:${generation}:${key}`,
+      async () => {
+        const resolved = digest
+          ? await this.resolveByDigest(organization, name, ref, digest)
+          : await this.resolveByTag(organization, name, ref, tag ?? IMPLICIT_TAG)
+        assertPinnedOnCatalogHit(resolved)
+        if ((this.catalogGenerations.get(organization.id) ?? 0) === generation) {
+          this.catalogCache.set(
+            key,
+            { ...resolved },
+            resolved.imageId === undefined
+              ? ImageResolverService.CATALOG_MISS_TTL_MS
+              : ImageResolverService.CATALOG_HIT_TTL_MS,
+          )
+        }
+        return resolved
+      },
+      'image.catalog_lookup_sf_wait',
+    )
     return { ...resolved }
   }
 
@@ -333,11 +341,15 @@ export class ImageResolverService {
     const cached = this.credentialCache.get(key)
     if (cached !== undefined) return cached
 
-    return this.singleflight.run(`credential:${key}`, async () => {
-      const route = await this.registryCredentials.routesThroughProxy(organizationId, host, repository)
-      this.credentialCache.set(key, route)
-      return route
-    })
+    return this.singleflight.run(
+      `credential:${key}`,
+      async () => {
+        const route = await this.registryCredentials.routesThroughProxy(organizationId, host, repository)
+        this.credentialCache.set(key, route)
+        return route
+      },
+      'image.credential_lookup_sf_wait',
+    )
   }
 
   /**

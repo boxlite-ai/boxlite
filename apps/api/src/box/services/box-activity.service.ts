@@ -47,7 +47,12 @@ export class BoxActivityService {
    *
    * Relies on the periodic flush to the database.
    */
-  async updateLastActivityAt(boxId: string, lastActivityAt: Date, signal?: AbortSignal): Promise<void> {
+  async updateLastActivityAt(
+    boxId: string,
+    lastActivityAt: Date,
+    signal?: AbortSignal,
+    caller: 'request' | 'heartbeat' = 'request',
+  ): Promise<void> {
     signal?.throwIfAborted()
     const throttle = this.getLocalThrottle()
     if (throttle?.get(boxId)) return
@@ -60,17 +65,21 @@ export class BoxActivityService {
       return
     }
 
-    await this.updateSingleflight.run(boxId, async () => {
-      if (throttle?.get(boxId)) return
-      const { leaseDeadline } = await this.updateLastActivityAtRemote(boxId, lastActivityAt)
-      // Activity is approximate telemetry, not an admission or lifecycle
-      // decision: the window is armed once the remote attempt completes —
-      // including when another instance held the throttle lease — but it
-      // never outlives the lease deadline it is anchored to, so a slow lock
-      // or buffer write cannot suppress updates past the auto-stop margin.
-      // Failed writes are not cached and remain retryable.
-      this.armLocalThrottle(boxId, throttle, leaseDeadline)
-    })
+    await this.updateSingleflight.run(
+      boxId,
+      async () => {
+        if (throttle?.get(boxId)) return
+        const { leaseDeadline } = await this.updateLastActivityAtRemote(boxId, lastActivityAt)
+        // Activity is approximate telemetry, not an admission or lifecycle
+        // decision: the window is armed once the remote attempt completes —
+        // including when another instance held the throttle lease — but it
+        // never outlives the lease deadline it is anchored to, so a slow lock
+        // or buffer write cannot suppress updates past the auto-stop margin.
+        // Failed writes are not cached and remain retryable.
+        this.armLocalThrottle(boxId, throttle, leaseDeadline)
+      },
+      caller === 'request' ? 'box.activity_update_sf_wait' : 'background',
+    )
   }
 
   /** Arms the local window only within the lease it is standing in for. */

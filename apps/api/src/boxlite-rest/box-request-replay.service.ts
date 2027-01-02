@@ -6,6 +6,7 @@ import { HttpException, HttpStatus, Inject, Injectable, Logger, OnModuleDestroy 
 import { getRedisConnectionToken } from '@nestjs-modules/ioredis'
 import type Redis from 'ioredis'
 import { createHash, randomUUID } from 'node:crypto'
+import { startFlightWait, trackFlight } from '../common/utils/singleflight.util'
 
 const RECORD_TTL_SECONDS = 24 * 60 * 60
 export const REPLAY_COMMAND_TIMEOUT_MS = 1_000
@@ -265,14 +266,17 @@ export class BoxRequestReplayService implements OnModuleDestroy {
   ): Promise<{ result: string[]; connection: Redis }> {
     let timer: NodeJS.Timeout | undefined
     let abandoned = false
+    const wait = this.connecting && startFlightWait('box.replay_connect_sf_wait', this.connecting)
     const deadline = new Promise<never>((_resolve, reject) => {
       timer = setTimeout(() => {
         abandoned = true
+        wait?.finish('timeout')
         reject(new Error('Replay reservation deadline exceeded'))
       }, REPLAY_COMMAND_TIMEOUT_MS)
     })
     const claim = async () => {
       const connection = await this.ready()
+      wait?.finish('success')
       if (abandoned) throw new Error('Replay reservation deadline exceeded')
       try {
         const result = await connection.eval(RESERVE_SCRIPT, 1, key, fingerprint, owner, RECORD_TTL_SECONDS, mode)
@@ -294,6 +298,7 @@ export class BoxRequestReplayService implements OnModuleDestroy {
     try {
       return await Promise.race([claim(), deadline])
     } catch (error) {
+      wait?.finish('error')
       throw this.unavailable(error)
     } finally {
       clearTimeout(timer)
@@ -331,7 +336,7 @@ export class BoxRequestReplayService implements OnModuleDestroy {
         this.connecting = undefined
       }
     })()
-    return this.connecting
+    return trackFlight(this.connecting)
   }
 
   private unavailable(error: unknown): HttpException {

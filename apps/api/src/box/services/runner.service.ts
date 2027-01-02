@@ -66,7 +66,7 @@ import {
 import { BoxMigrationState } from '../enums/box-migration-state.enum'
 import { isDiskCapacityExpandable, RunnerDataDiskRef } from '../common/runner-data-disk-ref'
 import { validUsage } from './runner-disk-expansion-policy'
-import { Singleflight } from '../../common/utils/singleflight.util'
+import { type FlightWaitOwner, Singleflight } from '../../common/utils/singleflight.util'
 import { TtlLruCache } from '../../common/utils/ttl-lru-cache.util'
 import { copyEntity } from '../../common/utils/entity-copy.util'
 import { RunnerCapabilityCacheService } from './runner-capability-cache.service'
@@ -284,29 +284,38 @@ export class RunnerService {
   }
 
   @WithInstrumentation('box.runner_lookup')
-  async findOne(id: string): Promise<Runner | null> {
+  async findOne(id: string, caller?: FlightWaitOwner): Promise<Runner | null> {
     const local = this.runnerLookupCache.get(id)
-    if (local) return copyEntity(local)
+    if (local) {
+      trace.getActiveSpan()?.setAttributes({ 'cache.result': 'local_hit', 'singleflight.shared': false })
+      return copyEntity(local)
+    }
 
     // The generation is captured before the lane key is built: callers that
     // arrive after an invalidation must open their own query rather than join
     // the one in flight from before it, whose stale answer they would then
     // receive and persist. The fill guard below only protects the cache.
     const generation = this.runnerLookupGeneration
-    const runner = await this.lookupSingleflight.run(`runner:lookup:${generation}:${id}`, async () => {
-      const runner = await this.runnerRepository.findOne({
-        where: { id },
-        cache: {
-          id: runnerLookupCacheKeyById(id),
-          milliseconds: RUNNER_LOOKUP_CACHE_TTL_MS,
-        },
-      })
-      if (runner && this.runnerLookupGeneration === generation) {
-        this.runnerLookupCache.set(id, runner)
-        this.runnerApiVersionCache.set(id, runner.apiVersion)
-      }
-      return runner
-    })
+    const runner = await this.lookupSingleflight.run(
+      `runner:lookup:${generation}:${id}`,
+      async () => {
+        const runner = await this.runnerRepository.findOne({
+          where: { id },
+          cache: {
+            id: runnerLookupCacheKeyById(id),
+            milliseconds: RUNNER_LOOKUP_CACHE_TTL_MS,
+          },
+        })
+        if (runner && this.runnerLookupGeneration === generation) {
+          this.runnerLookupCache.set(id, runner)
+          this.runnerApiVersionCache.set(id, runner.apiVersion)
+        }
+        return runner
+      },
+      'box.runner_lookup_sf_wait',
+      trace.getActiveSpan(),
+      caller,
+    )
     return runner ? copyEntity(runner) : null
   }
 
@@ -465,13 +474,17 @@ export class RunnerService {
     if (cached) return cached.map((runner) => copyEntity(runner))
 
     const generation = this.runnerSelectionGeneration
-    const runners = await this.lookupSingleflight.run(`runner:available:${generation}:${cacheKey}`, async () => {
-      const topScored = await loadTopRunners()
-      if (topScored.length > 0 && generation === this.runnerSelectionGeneration) {
-        this.topScoreRunnersCache.set(cacheKey, topScored)
-      }
-      return topScored
-    })
+    const runners = await this.lookupSingleflight.run(
+      `runner:available:${generation}:${cacheKey}`,
+      async () => {
+        const topScored = await loadTopRunners()
+        if (topScored.length > 0 && generation === this.runnerSelectionGeneration) {
+          this.topScoreRunnersCache.set(cacheKey, topScored)
+        }
+        return topScored
+      },
+      'box.runner_select_sf_wait',
+    )
     return runners.map((runner) => copyEntity(runner))
   }
 
@@ -1179,18 +1192,22 @@ export class RunnerService {
     if (cached !== undefined) return cached
 
     const generation = this.runnerLookupGeneration
-    return this.lookupSingleflight.run(`runner:apiVersion:${generation}:${runnerId}`, async () => {
-      const result = await this.runnerRepository.findOneOrFail({
-        select: ['apiVersion'],
-        where: { id: runnerId },
-        cache: {
-          id: `runner:apiVersion:${runnerId}`,
-          milliseconds: 60 * 60 * 1000,
-        },
-      })
-      if (this.runnerLookupGeneration === generation) this.runnerApiVersionCache.set(runnerId, result.apiVersion)
-      return result.apiVersion
-    })
+    return this.lookupSingleflight.run(
+      `runner:apiVersion:${generation}:${runnerId}`,
+      async () => {
+        const result = await this.runnerRepository.findOneOrFail({
+          select: ['apiVersion'],
+          where: { id: runnerId },
+          cache: {
+            id: `runner:apiVersion:${runnerId}`,
+            milliseconds: 60 * 60 * 1000,
+          },
+        })
+        if (this.runnerLookupGeneration === generation) this.runnerApiVersionCache.set(runnerId, result.apiVersion)
+        return result.apiVersion
+      },
+      'box.runner_api_version_sf_wait',
+    )
   }
 
   private async updateRunner(

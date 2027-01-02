@@ -36,7 +36,7 @@ import { TtlLruCache } from '../../common/utils/ttl-lru-cache.util'
 
 @Injectable()
 export class RegionService {
-  private readonly lookupSingleflight = new Singleflight()
+  private readonly lookupSingleflight = new Singleflight('region.lookup_sf_wait')
   // Region topology changes are rare. Writes invalidate this instance; other
   // replicas may serve a changed Region for up to five minutes.
   private readonly localRegionCache = new TtlLruCache<string, Region>(1_000, 5 * 60_000)
