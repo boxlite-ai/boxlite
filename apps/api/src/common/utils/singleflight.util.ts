@@ -4,9 +4,13 @@
  */
 
 import { trace, TraceFlags, type Span, type SpanContext } from '@opentelemetry/api'
-import { startTimedOperation } from '../decorators/otel.decorator'
+import { startTimedOperation, type TimedOperation } from '../decorators/otel.decorator'
 
 type WaitName = `${string}.${string}_sf_wait`
+
+// A caller racing one shared read can finish its own timer early. The
+// underlying promise and the other callers' timers remain independent.
+export type FlightWaitOwner = { finishFlightWait?: TimedOperation['finish'] }
 
 // Key by promise identity: invalidation can replace a loader while its callers
 // still wait. Retain only trace IDs, never the lookup key or request context.
@@ -27,8 +31,9 @@ export function startFlightWait(name: WaitName, pending: Promise<unknown>) {
   return wait
 }
 
-export function waitForFlight<T>(name: WaitName, pending: Promise<T>): Promise<T> {
+export function waitForFlight<T>(name: WaitName, pending: Promise<T>, caller?: FlightWaitOwner): Promise<T> {
   const wait = startFlightWait(name, pending)
+  if (caller) caller.finishFlightWait = wait.finish
   void pending.then(
     () => wait.finish('success'),
     () => wait.finish('error'),
@@ -47,10 +52,11 @@ export class Singleflight {
     loader: () => Promise<T>,
     waitName: WaitName | 'background' | undefined = this.waitName,
     lookupSpan?: Span,
+    caller?: FlightWaitOwner,
   ): Promise<T> {
     const existing = this.inFlight.get(key) as Promise<T> | undefined
     lookupSpan?.setAttribute('singleflight.shared', !!existing)
-    if (existing) return waitName && waitName !== 'background' ? waitForFlight(waitName, existing) : existing
+    if (existing) return waitName && waitName !== 'background' ? waitForFlight(waitName, existing, caller) : existing
 
     const pending = Promise.resolve()
       .then(loader)

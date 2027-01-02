@@ -144,7 +144,7 @@ import {
   boxOrgIdCacheKeyByName,
 } from '../utils/box-lookup-cache.util'
 import { BoxLookupCacheInvalidationService } from './box-lookup-cache-invalidation.service'
-import { Singleflight } from '../../common/utils/singleflight.util'
+import { type FlightWaitOwner, Singleflight } from '../../common/utils/singleflight.util'
 import { withPgOperation } from '../../common/utils/pg-operation'
 import { copyEntity } from '../../common/utils/entity-copy.util'
 import { Region } from '../../region/entities/region.entity'
@@ -1426,6 +1426,7 @@ export class BoxService {
     lockTimeoutMs?: number,
     useCache = true,
     lookup: 'id' | 'id-or-name' = 'id-or-name',
+    caller?: FlightWaitOwner,
   ): Promise<Box> {
     // A locked lookup runs with cache:false and carries its own lock budget;
     // coalescing it would hand one read/lock window to every waiter that
@@ -1441,7 +1442,7 @@ export class BoxService {
 
     const key = JSON.stringify([boxIdOrName, organizationId, returnDestroyed, lookup])
     const singleflight = (this.boxLookupSingleflight ??= new Singleflight())
-    const box = await singleflight.run(key, load, 'box.lookup_sf_wait', otelTrace.getActiveSpan())
+    const box = await singleflight.run(key, load, 'box.lookup_sf_wait', otelTrace.getActiveSpan(), caller)
     return copyEntity(box)
   }
 

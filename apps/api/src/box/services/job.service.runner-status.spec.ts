@@ -6,13 +6,16 @@
 import { ConflictException, NotFoundException, ServiceUnavailableException } from '@nestjs/common'
 import { In } from 'typeorm'
 import { AsyncLocalStorageContextManager } from '@opentelemetry/context-async-hooks'
-import { context, propagation, ROOT_CONTEXT, trace } from '@opentelemetry/api'
+import { context, createContextKey, propagation, ROOT_CONTEXT, trace } from '@opentelemetry/api'
 import { BasicTracerProvider, ReadableSpan } from '@opentelemetry/sdk-trace-base'
 import { DatabaseTelemetry } from '../../common/utils/database-telemetry'
 import { describePgQuery } from '../../common/utils/pg-operation'
 import { W3CTraceContextPropagator } from '@opentelemetry/core'
 import { JobStatus, JobType, ResourceType } from '../dto/job.dto'
 import { Job } from '../entities/job.entity'
+import { BoxRepository } from '../repositories/box.repository'
+import { BOX_WARM_POOL_UNASSIGNED_ORGANIZATION } from '../constants/box.constants'
+import { JobStateHandlerService } from './job-state-handler.service'
 import { JOB_STATUS_BATCH_MAX_SIZE, JOB_STATUS_BATCH_MAX_WAIT_MS, JobService } from './job.service'
 
 const jobId = '00000000-0000-4000-8000-000000000001'
@@ -334,6 +337,112 @@ describe('JobService.updateRunnerJobStatus', () => {
         batch_write_ms: expect.any(Number),
       })
     }
+  })
+
+  it('restores an expired startup trace and scopes its transaction name to the Box write', async () => {
+    const job = makeJob(JobStatus.IN_PROGRESS)
+    job.payload = '{"outbound":{"mode":"enabled"}}'
+    job.updatedAt = new Date(0)
+    const saved = tracerProvider.getTracer('test').startSpan('saved')
+    job.traceContext = {}
+    propagation.inject(trace.setSpan(ROOT_CONTEXT, saved), job.traceContext)
+    saved.end()
+    const box = {
+      state: 'starting',
+      organizationId: BOX_WARM_POOL_UNASSIGNED_ORGANIZATION,
+      assertValid: jest.fn(),
+      enforceInvariants: () => ({}),
+    }
+    const builder = {
+      update: jest.fn().mockReturnThis(),
+      set: jest.fn().mockReturnThis(),
+      where: jest.fn().mockReturnThis(),
+      returning: jest.fn().mockReturnThis(),
+      execute: jest.fn().mockResolvedValue({ raw: [] }),
+    }
+    const current = Object.assign(makeJob(JobStatus.IN_PROGRESS), job)
+    const tx = {
+      findOne: async (entity: unknown) => (entity === Job ? current : box),
+      save: jest.fn(),
+      createQueryBuilder: () => builder,
+    }
+    const manager = { transaction: async (fn: (em: typeof tx) => Promise<void>) => fn(tx) }
+    new DatabaseTelemetry({ options: { type: 'postgres' }, driver: {}, manager } as never).onModuleInit()
+    const boxes = Object.assign(Object.create(BoxRepository.prototype), {
+      repository: { manager },
+      upsertLastActivity: jest.fn(),
+      invalidateLookupCacheOnUpdate: jest.fn(),
+      emitUpdateEvents: () => void manager.transaction(async () => undefined),
+      afterBoxWrite: async () => manager.transaction(async () => undefined),
+    })
+    const handler = Object.assign(Object.create(JobStateHandlerService.prototype), { boxRepository: boxes })
+    const jobs = { find: jest.fn().mockResolvedValueOnce([job]).mockResolvedValueOnce([]) }
+    await new JobService(jobs as never, {} as never, {} as never, handler).handleStaleJobs()
+    expect(tx.save).toHaveBeenCalledWith(Job, expect.objectContaining({ status: JobStatus.FAILED }))
+    expect(box.state).toBe('error')
+    const transactions = spans.filter((s) => s.attributes['db.transaction.outcome'])
+    expect({
+      parent: transactions[0]?.parentSpanContext?.spanId,
+      names: transactions.map((s) => s.name),
+    }).toEqual({
+      parent: saved.spanContext().spanId,
+      names: ['box.startup_settle_pg_txn', 'db.transaction', 'db.transaction'],
+    })
+  })
+
+  describe.each(['claim', 'terminal', 'unmatched'])('pool context after a %s report', (path) => {
+    it.each([false, true])('releases batch waiters even without a driver span, failure=%s', async (fail) => {
+      const job = makeJob(path === 'terminal' ? JobStatus.COMPLETED : JobStatus.IN_PROGRESS)
+      const { service, jobRepository } = makeService([], null)
+      const key = createContextKey('boxlite.pg.operation')
+      let inherited = ROOT_CONTEXT
+      const statement = path === 'unmatched' ? jobRepository.findBy : jobRepository.query
+      statement.mockImplementation(async () => {
+        inherited = context.active()
+        if (fail) throw new Error('statement failed')
+        return path === 'unmatched' ? [] : [[job], 1]
+      })
+      const result = updateRunnerJobStatus(service, job.id, job.runnerId, job.status)
+      if (fail) await expect(result).rejects.toThrow('statement failed')
+      else if (path === 'unmatched') await expect(result).rejects.toBeInstanceOf(NotFoundException)
+      else await expect(result).resolves.toMatchObject({ id: job.id })
+      expect(inherited.getValue(key)).toBeDefined()
+      expect(inherited.getValue(key)).not.toHaveProperty('participants', expect.any(Array))
+    })
+  })
+
+  it('keeps every Job linked when duplicate reports exceed the SDK link limit', async () => {
+    const jobs = Array.from({ length: JOB_STATUS_BATCH_MAX_SIZE }, (_, i) =>
+      Object.assign(makeJob(JobStatus.IN_PROGRESS), { id: `00000000-0000-4000-8000-${String(i).padStart(12, '0')}` }),
+    )
+    const { service, jobRepository } = makeService([], null)
+    const tracer = tracerProvider.getTracer('test')
+    jobRepository.query.mockImplementation(async () => {
+      const statement = tracer.startSpan('pg.query:UPDATE')
+      describePgQuery(statement)
+      statement.end()
+      return [jobs, jobs.length]
+    })
+    const report = (job: Job) => updateRunnerJobStatus(service, job.id, job.runnerId, JobStatus.IN_PROGRESS)
+    const distinct = (job: Job) =>
+      tracer.startActiveSpan(job.id, async (parent) => {
+        await report(job)
+        parent.end()
+      })
+    const first = jobs.slice(0, 3).map(distinct)
+    const duplicates = Array.from({ length: 130 - jobs.length }, () => report(jobs[2]))
+    await Promise.all([...first, ...duplicates, ...jobs.slice(3).map(distinct)])
+    expect(jobRepository.query).toHaveBeenCalledTimes(1)
+    const batch = spans.find((s) => s.name === 'box.job_status_batch_pg_query')
+    const reports = spans.filter((s) => s.name === 'box.job_status_update')
+    expect(reports).toHaveLength(130)
+    expect(reports.filter((s) => s.links[0]?.context.spanId === batch?.spanContext().spanId)).toHaveLength(129)
+    expect(batch?.links).toHaveLength(128)
+    expect(batch?.links.map((link) => link.context.traceId)).toEqual(
+      expect.arrayContaining(jobs.slice(1).map((job) => spans.find((s) => s.name === job.id)?.spanContext().traceId)),
+    )
+    expect(batch?.attributes['batch.links_omitted']).toBe(1)
+    expect(batch?.droppedLinksCount).toBe(0)
   })
 
   it('parents consecutive claim-only batches to their own reports even when the timer belongs to the first', async () => {

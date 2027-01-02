@@ -25,6 +25,10 @@ import { BoxCreationQuotaService } from '../../box/services/box-creation-quota.s
 import { SpeculativeCreateAdmissionService } from '../../boxlite-rest/speculative-create-admission.service'
 import { BoxliteBoxController } from '../../boxlite-rest/boxlite-box.controller'
 import { RunnerService } from '../../box/services/runner.service'
+import { RunnerCapabilityCacheService } from '../../box/services/runner-capability-cache.service'
+import { RunnerAdapterV2 } from '../../box/runner-adapter/runnerAdapter.v2'
+import { resolveNestedVirtualization } from '../../box/runner-adapter/nested-virtualization-policy'
+import { RunnerState } from '../../box/enums/runner-state.enum'
 import { ImageAdmissionService } from '../../image/services/image-admission.service'
 import { ImageResolverService } from '../../image/services/image-resolver.service'
 import { BoxStateWaiterService } from '../../box/services/box-state-waiter.service'
@@ -225,6 +229,36 @@ describe('API timing trace relationships', () => {
     }
     const points = await histogramPoints('box_lookup_sf_wait_duration')
     expect(points).toMatchObject([{ attributes: { status: fail ? 'error' : 'success' }, value: { count: 2 } }])
+  })
+
+  it('ends only the timed-out capability wait while the shared report can still populate the cache', async () => {
+    jest.useFakeTimers()
+    try {
+      const report = { lastChecked: new Date(), state: RunnerState.READY, nestedVirtualizationEnabled: true }
+      let release!: (value: typeof report) => void
+      const pending = new Promise<typeof report>((resolve) => (release = resolve))
+      const findOne = jest.fn().mockReturnValue(pending)
+      const adapter = Object.assign(Object.create(RunnerAdapterV2.prototype), {
+        runner: { id: 'runner' },
+        runnerRepository: { findOne },
+        capabilityCache: new RunnerCapabilityCacheService(),
+      })
+      const leader = adapter.runnerInfo()
+      const short = resolveNestedVirtualization(adapter, 3000)
+      const long = resolveNestedVirtualization(adapter, 15000)
+      await jest.advanceTimersByTimeAsync(3000)
+      await expect(short).resolves.toBe(false)
+      const waits = () => finishedSpans().filter((span) => span.name === 'box.runner_capability_sf_wait')
+      expect(waits().map((s) => s.status.message)).toEqual(['timeout'])
+      release(report)
+      await expect(long).resolves.toBe(true)
+      await leader
+      await expect(adapter.runnerInfo()).resolves.toMatchObject({ nestedVirtualizationEnabled: true })
+      expect(findOne).toHaveBeenCalledTimes(1)
+      expect(waits().map((s) => s.status.code)).toEqual([SpanStatusCode.ERROR, SpanStatusCode.OK])
+    } finally {
+      jest.useRealTimers()
+    }
   })
 
   it('links an exec waiting on a heartbeat, without timing other heartbeats as waiters', async () => {
@@ -558,6 +592,48 @@ describe('API timing trace relationships', () => {
     metricExporter.reset()
   })
 
+  it.each(['timeout', 'abort'])(
+    'closes the caller’s shared state read on %s before the loader finishes',
+    async (exit) => {
+      jest.useFakeTimers()
+      const subscriber = Object.assign(new EventEmitter(), {
+        status: 'ready',
+        connect: async () => undefined,
+        subscribe: async () => 1,
+        disconnect: jest.fn(),
+      })
+      const box = { id: 'box-1', state: BoxState.CREATING }
+      let release!: (value: typeof box) => void
+      const pending = new Promise<typeof box>((resolve) => (release = resolve))
+      const findOne = jest.fn().mockReturnValueOnce(pending).mockResolvedValue(box)
+      const service: BoxService = Object.assign(Object.create(BoxService.prototype), { boxRepository: { findOne } })
+      const waiter = new BoxStateWaiterService(
+        service,
+        { duplicate: () => subscriber } as never,
+        { get: () => false } as never,
+      )
+      try {
+        const abort = new AbortController()
+        const leader = service.findOneByIdOrName(box.id, 'org', exit === 'timeout' ? true : undefined)
+        const waiting = waiter.waitForStarted(box.id, 'org', 1, undefined, box, abort.signal).catch((error) => error)
+        await jest.advanceTimersByTimeAsync(0)
+        if (exit === 'abort') abort.abort()
+        else await jest.advanceTimersByTimeAsync(3000)
+        await expect(waiting).resolves.toMatchObject(exit === 'abort' ? { name: 'AbortError' } : { status: 408 })
+        const waits = () => finishedSpans().filter((span) => span.name === 'box.lookup_sf_wait')
+        expect(waits().map((s) => s.status.message)).toEqual([exit === 'abort' ? 'error' : 'timeout'])
+        release(box)
+        await expect(leader).resolves.toMatchObject(box)
+        await jest.advanceTimersByTimeAsync(0)
+        expect(waits()).toHaveLength(1)
+        expect(findOne).toHaveBeenCalledTimes(exit === 'abort' ? 1 : 2)
+      } finally {
+        waiter.onModuleDestroy()
+        jest.useRealTimers()
+      }
+    },
+  )
+
   it('keeps timeout DTO enrichment under the original wait span', async () => {
     jest.useFakeTimers()
     try {
@@ -589,7 +665,7 @@ describe('API timing trace relationships', () => {
     }
   })
 
-  it('measures exec setup separately from the response and preserves parentage', async () => {
+  function execFixture(sync?: boolean) {
     const box = {
       id: 'box-1',
       organizationId: 'org-1',
@@ -636,6 +712,7 @@ describe('API timing trace relationships', () => {
     const req = {
       method: 'POST',
       url: '/exec',
+      body: { sync },
       user: { userId: 'user-1', role: 'user', email: 'user@boxlite.dev', apiKey: {}, organizationId: 'org-1' },
       get: () => undefined,
     }
@@ -646,13 +723,20 @@ describe('API timing trace relationships', () => {
       closed: false,
     })
 
-    await controller.proxyExec(
-      { organizationId: 'org-1', organization: { id: 'org-1', suspended: false } } as any,
-      'box-1',
-      req as any,
-      res as any,
-      jest.fn(),
-    )
+    const exec = () =>
+      controller.proxyExec(
+        { organizationId: 'org-1', organization: { id: 'org-1', suspended: false } } as any,
+        'box-1',
+        req as any,
+        res as any,
+        jest.fn(),
+      )
+    return { exec, res, autoResume, runnerService }
+  }
+
+  it('measures exec setup separately from the response and preserves parentage', async () => {
+    const { exec, res } = execFixture()
+    await exec()
 
     const beforeFinish = await histogramNames()
     expect(beforeFinish).not.toContain('box_exec_http_duration')
@@ -686,6 +770,25 @@ describe('API timing trace relationships', () => {
         .find((span) => span.name === 'box.runner_proxy_setup')
         ?.spanContext().spanId,
     )
+  })
+
+  it('ends a shared Runner wait when auto-resume rejects without cancelling the original read', async () => {
+    const { exec, autoResume, runnerService } = execFixture(true)
+    const refusal = new Error('resume refused')
+    autoResume.ensureReady = jest.fn().mockRejectedValue(refusal)
+    let release!: (value: null) => void
+    runnerService.runnerRepository.findOne.mockReturnValue(new Promise<null>((resolve) => (release = resolve)))
+    const leader = runnerService.findOne('runner-1')
+    await expect(exec()).rejects.toBe(refusal)
+    const waits = () => finishedSpans().filter((span) => span.name === 'box.runner_lookup_sf_wait')
+    expect(waits().map((s) => s.status.code)).toEqual([SpanStatusCode.ERROR])
+    release(null)
+    await expect(leader).resolves.toBeNull()
+    expect(runnerService.runnerRepository.findOne).toHaveBeenCalledTimes(1)
+    expect(waits()).toHaveLength(1)
+    expect(await histogramPoints('box_runner_lookup_sf_wait_duration')).toMatchObject([
+      { attributes: { status: 'error' }, value: { count: 1 } },
+    ])
   })
 
   it('records response audit lease acquisition and completion writes', async () => {

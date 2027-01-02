@@ -677,7 +677,7 @@ success-path logs or per-output-frame telemetry:
 | `job.prepare` | CREATE_BOX payload decoding start → backend create begins | `box_id` |
 | `box.create_prepare` | `Client.Create` validation/options/volume preparation → native lookup begins | `box_id` |
 | `box.plan_agent_mounts` | Child of `box.create_prepare` covering installation and volume conflict checks. Recovery reuses its preflight plan and skips this step. | `box_id` |
-| `box.volume_mount` | Read any prior mount record and prepare all requested volumes under `box.create_prepare` | One span for the entire list when nonempty |
+| `box.volume_mount` | Read any prior mount record, prepare the requested volumes and write the final mount record under `box.create_prepare` | One span for a nonempty list; errors end the span before rollback |
 | `box.checkpoint_lock` | First blocked attempt to acquire the target file lock → acquisition, error or cancellation | Includes all retry delays |
 | `box.checkpoint_download` | Archive store download to private staging | Only when a download is needed |
 | `box.checkpoint_checksum` | Read the archive, calculate SHA-256 and check both digest and size | Failure prevents import |

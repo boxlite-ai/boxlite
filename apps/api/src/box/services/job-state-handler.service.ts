@@ -8,7 +8,6 @@ import { ProxyWorkStore } from '../outbound-proxy/proxy-work.store'
 import { Injectable, Logger, Optional } from '@nestjs/common'
 import { EventEmitter2 } from '@nestjs/event-emitter'
 import { PlatformReason } from '../../common/context/platform-reason.enum'
-import { withPgOperation } from '../../common/utils/pg-operation'
 import { EntityManager, In } from 'typeorm'
 import { hasExtendedOutbound } from '../utils/extended-outbound'
 import { BoxState } from '../enums/box-state.enum'
@@ -108,13 +107,12 @@ export class JobStateHandlerService {
       }
       Object.assign(updateData, await this.startupFailure(source, failure, 'Extended startup failed'))
     }
-    const box = await withPgOperation({ name: 'box.startup_settle_pg_txn' }, () =>
-      this.boxRepository.updateWhere(job.resourceId, {
-        whereCondition,
-        updateData,
-        onPersist,
-      }),
-    )
+    const box = await this.boxRepository.updateWhere(job.resourceId, {
+      whereCondition,
+      updateData,
+      onPersist,
+      transactionSpanName: 'box.startup_settle_pg_txn',
+    })
     if (create && job.status === JobStatus.COMPLETED) void this.pinCreatedBoxImage(box, reportedImageDigest)
     if (box.organizationId !== BOX_WARM_POOL_UNASSIGNED_ORGANIZATION) {
       recordBoxJobOutcome(create ? 'box.create' : 'box.start', job.status, box, job)

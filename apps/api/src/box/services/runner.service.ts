@@ -66,7 +66,7 @@ import {
 import { BoxMigrationState } from '../enums/box-migration-state.enum'
 import { isDiskCapacityExpandable, RunnerDataDiskRef } from '../common/runner-data-disk-ref'
 import { validUsage } from './runner-disk-expansion-policy'
-import { Singleflight } from '../../common/utils/singleflight.util'
+import { type FlightWaitOwner, Singleflight } from '../../common/utils/singleflight.util'
 import { TtlLruCache } from '../../common/utils/ttl-lru-cache.util'
 import { copyEntity } from '../../common/utils/entity-copy.util'
 import { RunnerCapabilityCacheService } from './runner-capability-cache.service'
@@ -284,7 +284,7 @@ export class RunnerService {
   }
 
   @WithInstrumentation('box.runner_lookup')
-  async findOne(id: string): Promise<Runner | null> {
+  async findOne(id: string, caller?: FlightWaitOwner): Promise<Runner | null> {
     const local = this.runnerLookupCache.get(id)
     if (local) {
       trace.getActiveSpan()?.setAttributes({ 'cache.result': 'local_hit', 'singleflight.shared': false })
@@ -314,6 +314,7 @@ export class RunnerService {
       },
       'box.runner_lookup_sf_wait',
       trace.getActiveSpan(),
+      caller,
     )
     return runner ? copyEntity(runner) : null
   }

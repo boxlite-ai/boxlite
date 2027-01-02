@@ -68,6 +68,7 @@ import { RunnerProxyAgents } from './runner-proxy-agents'
 import type { AutoResumeEntry } from '../box/services/box-auto-resume.service'
 import { captureRequestExecMode, getRequestExecMode } from '../common/utils/http-telemetry.util'
 import { requestTiming } from '../common/utils/request-timing.util'
+import type { FlightWaitOwner } from '../common/utils/singleflight.util'
 import { startRunnerConnectionInstrumentation } from './runner-connection-telemetry'
 import { requestContext, UserContext } from '../common/decorators/user-context.decorator'
 import { Context } from '../common/context/context'
@@ -1126,18 +1127,35 @@ export class BoxliteProxyController {
     if (res.destroyed || res.writableEnded) return
     const parentContext = context.active()
     const attributes = { component: BoxliteProxyController.name, method: 'proxyToRunner' }
-    const setup = startTimedOperation('box.runner_proxy_setup', attributes, attributes, parentContext)
+    const setup: TimedOperation & FlightWaitOwner = startTimedOperation(
+      'box.runner_proxy_setup',
+      attributes,
+      attributes,
+      parentContext,
+    )
     let request: RunnerProxyRequest | undefined
     let setupError: unknown
     try {
       request = await context.with(setup.ctx, () =>
-        this.prepareRunnerProxy(authContext, boxId, targetPathForRunnerBox, req, res, parentContext, policy, opts),
+        this.prepareRunnerProxy(
+          authContext,
+          boxId,
+          targetPathForRunnerBox,
+          req,
+          res,
+          parentContext,
+          setup,
+          policy,
+          opts,
+        ),
       )
       // Readiness may have started the Box, so this refusal is not retryable.
       if (policy.guestWork && billingAdmission.isBlocked(authContext.organizationId)) {
         throw new InsufficientBalanceError()
       }
     } catch (error) {
+      // Auto-resume may fail while a shared Runner lookup is still pending.
+      setup.finishFlightWait?.('error')
       setupError = error
       throw error
     } finally {
@@ -1231,6 +1249,7 @@ export class BoxliteProxyController {
     req: Request,
     res: Response,
     parentContext: TelemetryContext,
+    setup: FlightWaitOwner,
     policy: ProxyActivityPolicy,
     // admit throws to refuse the request after activity is recorded and before
     // any resume.
@@ -1356,7 +1375,7 @@ export class BoxliteProxyController {
     // waiting on a lookup that may never answer. Its rejection is consumed up
     // front so one landing after that first throw cannot surface as unhandled;
     // when the resume succeeds, the lookup's own failure is still surfaced here.
-    const runnerLookup = this.runnerService.findOne(box.runnerId)
+    const runnerLookup = this.runnerService.findOne(box.runnerId, setup)
     void runnerLookup.catch(() => undefined)
     await resume
     const runner = await runnerLookup

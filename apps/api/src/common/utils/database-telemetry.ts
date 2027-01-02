@@ -19,14 +19,22 @@ type PostgresPool = {
   connect: (...args: any[]) => unknown
 }
 
+const boxIdPrefix = 'box:lookup:by-id:'
+
 function queryCacheName(options: QueryResultCacheOptions): string {
   const key = options.identifier
   if (key?.startsWith('region:30s:')) return 'region_30s'
   if (key?.startsWith('region:60s:')) return 'region_60s'
   if (key?.startsWith('runner:lookup:')) return 'runner_lookup'
-  if (key?.startsWith('box:lookup:by-id:') || key?.startsWith('box:lookup:by-name:')) return 'box_lookup'
+  if (key?.startsWith(boxIdPrefix) || key?.startsWith('box:lookup:by-name:')) return 'box_lookup'
   if (key?.startsWith('runner:proxy-target:')) return 'runner_proxy_target'
   return 'other'
+}
+
+// A Box lookup can try ID and then name, with different cache outcomes.
+function lookupResultKey(name: string, identifier?: string): string | undefined {
+  if (name === 'runner_lookup') return 'cache.result'
+  if (name === 'box_lookup') return identifier?.startsWith(boxIdPrefix) ? 'cache.by_id.result' : 'cache.by_name.result'
 }
 
 @Injectable()
@@ -116,6 +124,7 @@ export class DatabaseTelemetry implements OnModuleInit {
     const read = cache.getFromCache.bind(cache)
     cache.getFromCache = async (...args: Parameters<QueryResultCache['getFromCache']>) => {
       const name = queryCacheName(args[0])
+      const resultKey = lookupResultKey(name, args[0].identifier)
       const operation = startTimedOperation('typeorm.query_cache_read', {
         'cache.system': 'typeorm',
         'cache.name': name,
@@ -123,11 +132,11 @@ export class DatabaseTelemetry implements OnModuleInit {
       try {
         const cached = await context.with(operation.ctx, () => read(...args))
         const result = cached === undefined ? 'miss' : cache.isExpired(cached) ? 'stale' : 'hit'
-        if (name === 'box_lookup' || name === 'runner_lookup')
-          trace.getActiveSpan()?.setAttribute('cache.result', result)
+        if (resultKey) trace.getActiveSpan()?.setAttribute(resultKey, result)
         operation.finish('success', undefined, { 'cache.result': result })
         return cached
       } catch (error) {
+        if (resultKey) trace.getActiveSpan()?.setAttribute(resultKey, 'error')
         operation.finish('error', error)
         throw error
       }

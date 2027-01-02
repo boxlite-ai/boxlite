@@ -6,7 +6,7 @@
 import { Injectable } from '@nestjs/common'
 import { Runner } from '../entities/runner.entity'
 import { TtlLruCache } from '../../common/utils/ttl-lru-cache.util'
-import { trackFlight, waitForFlight } from '../../common/utils/singleflight.util'
+import { startFlightWait, trackFlight } from '../../common/utils/singleflight.util'
 
 // `invalidateRunnerCache` retires entries on the replica that learns about a
 // change; other replicas serve their cached report until the TTL expires,
@@ -40,7 +40,7 @@ export class RunnerCapabilityCacheService {
     this.ttlMs > 0 ? new TtlLruCache<string, Runner | null>(CAPABILITY_CACHE_CAPACITY, this.ttlMs) : undefined
   private readonly inFlight = new Map<string, Promise<Runner | null>>()
 
-  async get(runnerId: string, loader: () => Promise<Runner | null>): Promise<Runner | null> {
+  async get(runnerId: string, loader: () => Promise<Runner | null>, signal?: AbortSignal): Promise<Runner | null> {
     if (!this.cache) return loader()
     const cached = this.cache.get(runnerId)
     if (cached !== undefined) return cached === null ? null : this.copyReport(cached)
@@ -48,17 +48,27 @@ export class RunnerCapabilityCacheService {
     // The promise identifies this runner's current read. A retired read may
     // finish, but it cannot fill the cache or remove a newer read.
     let pending = this.inFlight.get(runnerId)
+    const wait = pending && startFlightWait('box.runner_capability_sf_wait', pending)
+    const onTimeout = wait && signal ? () => wait.finish('timeout') : undefined
     if (!pending) {
       pending = Promise.resolve().then(loader)
       this.inFlight.set(runnerId, trackFlight(pending))
-    } else {
-      pending = waitForFlight('box.runner_capability_sf_wait', pending)
+    } else if (onTimeout) {
+      // The discovery deadline belongs to this caller. The shared read can
+      // still serve other callers and populate the cache after it expires.
+      if (signal.aborted) onTimeout()
+      else signal.addEventListener('abort', onTimeout, { once: true })
     }
     try {
       const report = await pending
+      wait?.finish()
       if (this.inFlight.get(runnerId) === pending) this.cache.set(runnerId, report)
       return report === null ? null : this.copyReport(report)
+    } catch (error) {
+      wait?.finish('error')
+      throw error
     } finally {
+      if (onTimeout) signal.removeEventListener('abort', onTimeout)
       if (this.inFlight.get(runnerId) === pending) this.inFlight.delete(runnerId)
     }
   }

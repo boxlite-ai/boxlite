@@ -41,7 +41,7 @@ import { canReplayOutbound, OutboundPolicy } from '../runner-adapter/network-pol
 import { BOX_WARM_POOL_UNASSIGNED_ORGANIZATION, BOX_CREATE_TIMEOUT_ERROR_REASON } from '../constants/box.constants'
 import { TypedConfigService } from '../../config/typed-config.service'
 import { WithInstrumentation } from '../../common/decorators/otel.decorator'
-import { withPgOperation } from '../../common/utils/pg-operation'
+import { type PgTransactionName, withPgOperation } from '../../common/utils/pg-operation'
 import type { BoxCreationQuotaService } from '../services/box-creation-quota.service'
 import { BoxCreationAdmission } from '../enums/box-creation-admission.enum'
 import { requireMayRun } from '../utils/terminal-agent'
@@ -1146,13 +1146,14 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
       ownsLock?: () => Promise<boolean>
       warmAdmission?: { organizationId: string; limit: number }
       onPersist?: (manager: EntityManager) => Promise<void>
+      transactionSpanName?: PgTransactionName
       cause?: BoxStateCause
       onLocked?: (manager: EntityManager, current: Box) => Promise<void>
     },
   ): Promise<Box> {
     const { updateData, whereCondition, lockTimeoutMs } = params
 
-    const [updatedBox, previousBox, openedMigration] = await this.manager.transaction(async (entityManager) => {
+    const persist = async (entityManager: EntityManager) => {
       if (lockTimeoutMs !== undefined) {
         await entityManager.query("SELECT set_config('lock_timeout', $1, true)", [`${lockTimeoutMs}ms`])
       }
@@ -1232,7 +1233,12 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
         (await this.isDraining(entityManager, box.runnerId)) &&
         (await this.openMigrations(entityManager, [box])) > 0
       return [box, previousBox, opened] as const
-    })
+    }
+
+    // Post-commit events can start independent billing and activity transactions.
+    const [updatedBox, previousBox, openedMigration] = await (params.transactionSpanName
+      ? withPgOperation({ name: params.transactionSpanName }, () => this.manager.transaction(persist))
+      : this.manager.transaction(persist))
 
     if (openedMigration) this.eventEmitter.emit(BoxEvents.MIGRATION_OPENED, id)
     await this.invalidateLookupCacheOnUpdate(updatedBox, previousBox)

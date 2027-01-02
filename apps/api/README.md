@@ -4424,15 +4424,19 @@ Start with `box.create_http` or `box.exec.http`. For speculative creation, compa
 | Startup state or ordinary completion check | `box.creating_lookup_pg_query`, `box.proxy_completion_check_pg_query` |
 | Runner callback | `box.job_status_update`: `queue_wait_ms` per caller, `batch_write_ms` for the shared write and `batch_size` in distinct Jobs |
 | Batch write | `box.job_status_batch_pg_query` for claims only; `box.job_status_batch_pg_txn` when any report is terminal |
-| Extended outbound startup | `box.startup_settle_pg_txn` in the individual Job's trace |
+| Extended outbound startup | `box.startup_settle_pg_txn` covers the Box and Job write, including expiry. It follows the saved Job trace. Billing and organization activity after commit have separate transactions. |
 | Exec lookup | `box.exec_snapshot_lookup` reports `cache.result` as `hit`, `miss` or `bypass`. On `box.lookup` and `box.runner_lookup`, `singleflight.shared` identifies a join. Follow the wait span's link to the caller doing the read. |
 | Exec after forwarding | Follow `box.runner_proxy_upstream` to the [Runner timing spans](../runner/README.md#timing-spans). |
 
-The `_pg_query` names identify existing driver spans. The `_pg_txn` spans include pool acquisition, statements and commit or rollback. They retain `db_transaction_duration` and `db.transaction.outcome`. PostgreSQL row-lock waits count toward statement duration. A shared write appears once, under the first selected report, with links to the other participants.
+The `_pg_query` names identify existing driver spans. The `_pg_txn` spans include pool acquisition, statements and commit or rollback. They retain `db_transaction_duration` and `db.transaction.outcome`. PostgreSQL row-lock waits count toward statement duration.
 
-Concurrent callers can share a pending result (singleflight). Each joining request gets a business-specific child span such as `box.lookup_sf_wait` and a histogram such as `box_lookup_sf_wait_duration` in milliseconds. A local cache hit or the caller starting the work adds no wait. The shared read can itself hit the TypeORM cache.
+A shared write appears once, under the first selected report. Other recorded reports link back to it. When the batch span reaches its link limit (128 by default), it favors distinct Jobs over retries and records the number of omitted links in `batch.links_omitted`.
 
-The same naming applies to authentication, organization access and policy, regions, image resolution, Commerce limits, Runner selection and capabilities, activity, compensation, quota repair, state subscription and replay connection setup. A caller with its own deadline ends its wait when that deadline expires. If a background repair has no parent span, the caller's wait is still visible, but its link and the repair's SQL can be absent.
+On `box.lookup`, check `cache.by_id.result` and `cache.by_name.result` separately. An ID miss can issue SQL before a name hit. Each successful `typeorm.query_cache_read` shows its own `cache.result`; a failed read appears as `error` on the parent.
+
+Concurrent callers can share a pending result (singleflight). Each joining request gets a business-specific child span such as `box.lookup_sf_wait` and a histogram such as `box_lookup_sf_wait_duration` in milliseconds. A local cache hit, the caller starting the work and background heartbeats add no wait. A request joining a heartbeat's write still records its wait.
+
+The same naming applies to authentication, organization access and policy, regions, image resolution, Commerce limits, Runner selection and capabilities, activity, compensation, quota repair, state subscription and replay connection setup. A timeout, cancellation or failed auto-resume ends that caller's wait even if the shared read continues. If a background repair has no parent span, the caller's wait is still visible, but its link and the repair's SQL can be absent.
 
 ### Runner selection attribution
 

@@ -722,13 +722,11 @@ func (c *Client) createWithMounts(ctx context.Context, boxDto dto.CreateBoxDTO, 
 	}
 
 	volumeMounts, err := c.getVolumeMounts(mountCtx, boxDto.Id, boxDto.Volumes)
-	if mountSpan != nil {
-		if err != nil {
-			mountSpan.SetStatus(codes.Error, "volume mount failed")
-		}
-		mountSpan.End()
-	}
 	if err != nil {
+		if mountSpan != nil {
+			mountSpan.SetStatus(codes.Error, "volume mount failed")
+			mountSpan.End()
+		}
 		// A filestore volume earlier in the list may already have written its
 		// record entry inside the instance critical section. The failed create
 		// must not leave it behind: no box ever exists to destroy, so the
@@ -748,7 +746,9 @@ func (c *Client) createWithMounts(ctx context.Context, boxDto dto.CreateBoxDTO, 
 	}
 
 	if len(volumeMounts) > 0 {
-		if err := c.recordBoxVolumeMounts(ctx, boxDto.Id, volumeMounts); err != nil {
+		if err := c.recordBoxVolumeMounts(mountCtx, boxDto.Id, volumeMounts); err != nil {
+			mountSpan.SetStatus(codes.Error, "volume record write failed")
+			mountSpan.End()
 			// The final write failed after earlier volumes already published
 			// their entries in-lock. Same rule as the getVolumeMounts path:
 			// no box will exist to destroy, so the dangling entries must not
@@ -758,6 +758,9 @@ func (c *Client) createWithMounts(ctx context.Context, boxDto dto.CreateBoxDTO, 
 			}
 			return "", "", err
 		}
+	}
+	if mountSpan != nil {
+		mountSpan.End()
 	}
 
 	opts = append(opts, boxlite.WithNetwork(network))

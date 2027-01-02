@@ -62,6 +62,10 @@ function makeWaiterWithStalledActivity() {
   return { ...harness, getLastActivityAt }
 }
 
+function cachedLookupArgs(returnDestroyed?: boolean) {
+  return ['box-1', 'org-1', returnDestroyed, undefined, true, 'id-or-name', expect.any(Object)]
+}
+
 describe('BoxStateWaiterService', () => {
   it('diagnoses a missing admitted Box before inspecting a namesake pending deletion', async () => {
     const { waiter, boxService } = makeWaiter()
@@ -160,7 +164,7 @@ describe('BoxStateWaiterService', () => {
     const pending = waiter.waitForStarted('box-1', 'org-1', 30).catch((error) => error)
     await jest.advanceTimersByTimeAsync(0)
 
-    expect(boxService.findOneByIdOrName.mock.calls[1]).toEqual(['box-1', 'org-1'])
+    expect(boxService.findOneByIdOrName.mock.calls[1]).toEqual(cachedLookupArgs())
 
     await jest.advanceTimersByTimeAsync(2000)
     expect(boxService.findOneByIdOrName.mock.calls[2]).toEqual(['box-1', 'org-1', undefined, undefined, false])
@@ -310,7 +314,7 @@ describe('BoxStateWaiterService', () => {
 
     // The re-read ran on the cached lane and settled the failure before the
     // 2s fresh-read backstop could fire.
-    expect(boxService.findOneByIdOrName).toHaveBeenCalledWith('box-1', 'org-1')
+    expect(boxService.findOneByIdOrName).toHaveBeenCalledWith(...cachedLookupArgs())
     const error = await pending
     expect(error).toBeInstanceOf(BoxReadinessError)
     expect(error.getResponse()).toMatchObject({ code: 'internal', boxId: 'box-1' })
@@ -411,7 +415,7 @@ describe('BoxStateWaiterService', () => {
     await jest.advanceTimersByTimeAsync(0)
 
     expect(boxService.findOneByIdOrName).toHaveBeenCalledTimes(1)
-    expect(boxService.findOneByIdOrName).toHaveBeenCalledWith('box-1', 'org-1')
+    expect(boxService.findOneByIdOrName).toHaveBeenCalledWith(...cachedLookupArgs())
 
     subscriber.emit('message', BOX_EVENT_CHANNEL, JSON.stringify({ box: { id: 'box-1', state: BoxState.STARTED } }))
     await expect(pending).resolves.toEqual({ id: 'box-1', state: BoxState.STARTED })
@@ -465,7 +469,7 @@ describe('BoxStateWaiterService', () => {
     await jest.advanceTimersByTimeAsync(0)
     // The re-read ran on the cached lane despite freshFromInsert...
     expect(boxService.findOneByIdOrName).toHaveBeenCalledTimes(1)
-    expect(boxService.findOneByIdOrName).toHaveBeenCalledWith('box-1', 'org-1')
+    expect(boxService.findOneByIdOrName).toHaveBeenCalledWith(...cachedLookupArgs())
     // ...and settled the wait before the 2s fresh-read backstop could fire.
     await expect(pending).resolves.toEqual({ id: 'box-1', state: BoxState.STARTED })
     expect(boxService.findOneByIdOrName).toHaveBeenCalledTimes(1)
@@ -710,7 +714,7 @@ describe('BoxStateWaiterService', () => {
       await jest.advanceTimersByTimeAsync(28_000)
 
       await expect(result).resolves.toMatchObject({ id: 'box-1', state })
-      expect(boxService.findOneByIdOrName).toHaveBeenLastCalledWith('box-1', 'org-1', true)
+      expect(boxService.findOneByIdOrName).toHaveBeenLastCalledWith(...cachedLookupArgs(true))
       expect(onStarted).toHaveBeenCalledTimes(state === BoxState.STARTED ? 1 : 0)
     } finally {
       jest.useRealTimers()
@@ -837,7 +841,7 @@ describe('BoxStateWaiterService', () => {
       expect(error).toBeInstanceOf(WaitTimeoutDiagnosis)
       expect(error.getResponse()).toMatchObject({ code, boxId: initial.id })
       expect(lookup.mock.calls.slice(-2)).toEqual([
-        [initial.id, 'org-1', true],
+        cachedLookupArgs(true),
         [initial.id, 'org-1', true, undefined, false],
       ])
     } finally {
@@ -857,7 +861,7 @@ describe('BoxStateWaiterService', () => {
       const lookup = deferred<{ id: string; state: BoxState }>()
       boxService.findOneByIdOrName.mockReturnValueOnce(lookup.promise)
       await jest.advanceTimersByTimeAsync(28_000)
-      expect(boxService.findOneByIdOrName).toHaveBeenLastCalledWith('box-1', 'org-1', true)
+      expect(boxService.findOneByIdOrName).toHaveBeenLastCalledWith(...cachedLookupArgs(true))
 
       controller.abort()
       lookup.resolve({ id: 'box-1', state: BoxState.STARTED })
@@ -883,7 +887,7 @@ describe('BoxStateWaiterService', () => {
         await jest.advanceTimersByTimeAsync(28_000)
 
         expect(settled).toHaveBeenCalledWith({ id: 'box-1', state: BoxState.STARTED })
-        expect(boxService.findOneByIdOrName).toHaveBeenLastCalledWith('box-1', 'org-1', true)
+        expect(boxService.findOneByIdOrName).toHaveBeenLastCalledWith(...cachedLookupArgs(true))
       } finally {
         subscription.resolve(1)
         await jest.advanceTimersByTimeAsync(30_000)
@@ -911,7 +915,7 @@ describe('BoxStateWaiterService', () => {
         const deadlineLookup = deferred<{ id: string; state: BoxState; errorReason: string }>()
         boxService.findOneByIdOrName.mockReturnValueOnce(deadlineLookup.promise)
         await jest.advanceTimersByTimeAsync(28_000)
-        expect(boxService.findOneByIdOrName).toHaveBeenLastCalledWith('box-1', 'org-1', true)
+        expect(boxService.findOneByIdOrName).toHaveBeenLastCalledWith(...cachedLookupArgs(true))
 
         const started = { id: 'box-1', state: BoxState.STARTED }
         if (lateObservation === 'event') {

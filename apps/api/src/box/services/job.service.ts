@@ -47,7 +47,7 @@ import {
   trace,
   type Context as OtelContext,
 } from '@opentelemetry/api'
-import { withPgOperation } from '../../common/utils/pg-operation'
+import { type PgOperation, withPgOperation } from '../../common/utils/pg-operation'
 import { PaginatedList } from '../../common/interfaces/paginated-list.interface'
 import { DEFAULT_STALE_TIMEOUT_MINUTES, STALE_JOB_ERROR_REASON } from '../constants/box.constants'
 import { runnerJobQueueKey } from '../constants/runner-job-queue'
@@ -925,11 +925,12 @@ export class JobService implements OnModuleDestroy {
         }
       }
     }
+    const write: PgOperation = { participants: waiters }
     try {
       // The job type is known only after RETURNING. Claim-only batches need no Box writes.
       const terminal = rows.some((row) => isTerminal(row.status))
-      const name = terminal ? 'box.job_status_batch_pg_txn' : 'box.job_status_batch_pg_query'
-      await withPgOperation({ name, participants: waiters }, () =>
+      write.name = terminal ? 'box.job_status_batch_pg_txn' : 'box.job_status_batch_pg_query'
+      await withPgOperation(write, () =>
         terminal ? this.jobRepository.manager.transaction(persist) : persist(this.jobRepository.manager),
       )
     } catch (error) {
@@ -942,6 +943,9 @@ export class JobService implements OnModuleDestroy {
       for (const waiter of waiters) waiter.reject(error)
       return
     } finally {
+      // Pool idle timers inherit the operation context. Release the callbacks
+      // and report payloads even if the driver never created a span.
+      write.participants = undefined
       const elapsed = performance.now() - started
       for (const waiter of waiters) {
         trace.getSpan(waiter.ctx)?.setAttributes({
@@ -998,14 +1002,15 @@ export class JobService implements OnModuleDestroy {
     if (unmatched.length === 0) return
     const missingIds = [...new Set(unmatched.map((waiter) => waiter.jobId))]
     let storedById: Map<string, Job>
+    const read: PgOperation = { participants: unmatched }
     try {
-      const stored = await withPgOperation({ participants: unmatched }, () =>
-        this.jobRepository.findBy({ id: In(missingIds) }),
-      )
+      const stored = await withPgOperation(read, () => this.jobRepository.findBy({ id: In(missingIds) }))
       storedById = new Map(stored.map((job) => [job.id, job]))
     } catch (error) {
       for (const waiter of unmatched) waiter.reject(error)
       return
+    } finally {
+      read.participants = undefined
     }
     // Each job contributes only one payload to this batch. Joined callbacks
     // share the commit result, including a rollback after an in-memory update.
@@ -1345,8 +1350,10 @@ export class JobService implements OnModuleDestroy {
 
       for (const job of staleJobs) {
         try {
-          if (extendedStart(job)) await this.expireStartup(job, threshold)
-          else await this.updateJobStatus(job.id, JobStatus.FAILED, STALE_JOB_ERROR_REASON, undefined, threshold)
+          if (extendedStart(job)) {
+            const jobContext = propagation.extract(otelContext.active(), job.traceContext ?? {})
+            await otelContext.with(jobContext, this.expireStartup, this, job, threshold)
+          } else await this.updateJobStatus(job.id, JobStatus.FAILED, STALE_JOB_ERROR_REASON, undefined, threshold)
         } catch (error) {
           this.logger.error(`Error marking job ${job.id} as failed: ${error.message}`, error.stack)
         }

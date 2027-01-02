@@ -20,7 +20,7 @@ import { context } from '@opentelemetry/api'
 import Redis from 'ioredis'
 import { BOX_EVENT_CHANNEL } from '../../common/constants/constants'
 import { runTimedOperation, WithInstrumentation } from '../../common/decorators/otel.decorator'
-import { startFlightWait, trackFlight } from '../../common/utils/singleflight.util'
+import { type FlightWaitOwner, startFlightWait, trackFlight } from '../../common/utils/singleflight.util'
 import { TypedConfigService } from '../../config/typed-config.service'
 import { BadRequestError } from '../../exceptions/bad-request.exception'
 import { BoxDto } from '../dto/box.dto'
@@ -65,7 +65,7 @@ function isWaitRefusal(error: unknown): error is HttpException {
 export class WaitTimeoutDiagnosis extends HttpException {}
 
 class AdmittedBoxMissing extends InternalServerErrorException {}
-interface WaitOptions {
+interface WaitOptions extends FlightWaitOwner {
   onReached?: () => void
   initialBox?: InitialWaitBox
   recoveryBox?: BoxDto
@@ -245,9 +245,25 @@ export class BoxStateWaiterService implements OnModuleInit, OnModuleDestroy {
         if (!initialBox?.admitted) {
           return fresh
             ? await this.boxService.findOneByIdOrName(boxId, organizationId, undefined, undefined, false)
-            : await this.boxService.findOneByIdOrName(boxId, organizationId)
+            : await this.boxService.findOneByIdOrName(
+                boxId,
+                organizationId,
+                undefined,
+                undefined,
+                true,
+                'id-or-name',
+                options,
+              )
         }
-        const box = await this.boxService.findOneByIdOrName(boxId, organizationId, undefined, undefined, !fresh, 'id')
+        const box = await this.boxService.findOneByIdOrName(
+          boxId,
+          organizationId,
+          undefined,
+          undefined,
+          !fresh,
+          'id',
+          options,
+        )
         if (box.id !== boxId) throw new NotFoundException()
         return box
       } catch (error) {
@@ -293,6 +309,7 @@ export class BoxStateWaiterService implements OnModuleInit, OnModuleDestroy {
         if (finished) return false
         finished = true
         subscriptionWait?.finish(status)
+        options.finishFlightWait?.(status)
         const callbacks = this.callbacks.get(boxId)
         callbacks?.delete(handleBox)
         if (callbacks?.size === 0) this.callbacks.delete(boxId)
@@ -425,6 +442,7 @@ export class BoxStateWaiterService implements OnModuleInit, OnModuleDestroy {
         observation,
         new Promise<never>((_, reject) => {
           deadline = setTimeout(() => {
+            options.finishFlightWait?.('timeout')
             this.logger.warn(`Deadline lookup for box ${boxId} exceeded its diagnostic deadline`)
             reject(
               new RequestTimeoutException({
@@ -447,14 +465,15 @@ export class BoxStateWaiterService implements OnModuleInit, OnModuleDestroy {
     boxId: string,
     organizationId: string,
     targetState: BoxState,
-    { recoveryBox, initialBox }: WaitOptions,
+    options: WaitOptions,
     latestBox?: Box,
   ): Promise<{ dto: BoxDto; reached: boolean }> {
+    const { recoveryBox, initialBox } = options
     let box: Box | undefined
     try {
       const lookup = initialBox?.speculative
         ? this.boxService.findCreatingBox(boxId, organizationId)
-        : this.boxService.findOneByIdOrName(boxId, organizationId, true)
+        : this.boxService.findOneByIdOrName(boxId, organizationId, true, undefined, true, 'id-or-name', options)
       const found = await lookup.catch((error) => {
         if (initialBox?.speculative) throw error
         if (initialBox?.admitted && error instanceof NotFoundException) return undefined
