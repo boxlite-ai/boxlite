@@ -1303,6 +1303,78 @@ pub(super) fn chain_references(root: &Path, candidate: &Path) -> BoxliteResult<b
     }
 }
 
+/// Read the entire chain for destructive operations. A partial chain is unsafe
+/// for deciding whether a file can be removed.
+pub(super) fn complete_backing_chain(root: &Path) -> BoxliteResult<Vec<PathBuf>> {
+    let mut current = root.canonicalize()?;
+    let mut seen = std::collections::HashSet::new();
+    let mut chain = Vec::new();
+    append_backing_links(root, &mut chain)?;
+    if root.is_symlink() {
+        chain.push(current.clone());
+    }
+    loop {
+        if !seen.insert(current.clone()) || !current.metadata()?.is_file() {
+            return Err(BoxliteError::Storage(format!(
+                "Cannot verify QCOW2 backing chain at {}",
+                current.display()
+            )));
+        }
+        if !has_qcow2_magic(&current)? {
+            if current.extension().is_some_and(|ext| ext == "qcow2") {
+                return Err(BoxliteError::Storage(format!(
+                    "Invalid QCOW2 backing file {}",
+                    current.display()
+                )));
+            }
+            return Ok(chain);
+        }
+        let Some(backing) = read_backing_file_path(&current)? else {
+            return Ok(chain);
+        };
+        current.set_file_name(backing);
+        let canonical = current.canonicalize().map_err(|e| {
+            BoxliteError::Storage(format!(
+                "Cannot inspect backing file {}: {e}",
+                current.display()
+            ))
+        })?;
+        // Preserve the names of backing symlinks as well as their targets:
+        // deleting a directory containing a link would break the header.
+        append_backing_links(&current, &mut chain)?;
+        current = canonical;
+        chain.push(current.clone());
+    }
+}
+
+fn append_backing_links(path: &Path, chain: &mut Vec<PathBuf>) -> BoxliteResult<()> {
+    let mut prefix = PathBuf::new();
+    for component in path.components() {
+        prefix.push(component);
+        if std::fs::symlink_metadata(&prefix)?.file_type().is_symlink() {
+            chain.push(prefix.clone());
+            if let Some(name) = prefix.file_name()
+                && let Some(parent) = prefix.parent()
+                && let Ok(parent) = parent.canonicalize()
+            {
+                chain.push(parent.join(name));
+            }
+        }
+    }
+    let mut link = path.to_owned();
+    while std::fs::symlink_metadata(&link)?.file_type().is_symlink() {
+        let parent = link.parent().unwrap_or(Path::new(".")).canonicalize()?;
+        chain.push(parent.join(link.file_name().unwrap_or_default()));
+        let target = std::fs::read_link(&link)?;
+        link = if target.is_absolute() {
+            target
+        } else {
+            parent.join(target)
+        };
+    }
+    Ok(())
+}
+
 /// Check if `target` appears in the backing chain of `chain_root`.
 ///
 /// Walks the full qcow2 backing chain from `chain_root` and returns `true`
@@ -1311,6 +1383,7 @@ pub(super) fn chain_references(root: &Path, candidate: &Path) -> BoxliteResult<b
 /// Used by snapshot removal to ensure no other disk depends on the snapshot
 /// being deleted — including other snapshot disks, clone bases, and the
 /// box's current container disk.
+#[allow(dead_code)] // Public disk utility retained for crate consumers.
 pub fn is_backing_dependency(target: &Path, chain_root: &Path) -> BoxliteResult<bool> {
     let target_canonical = match target.canonicalize() {
         Ok(p) => p,
@@ -1324,15 +1397,8 @@ pub fn is_backing_dependency(target: &Path, chain_root: &Path) -> BoxliteResult<
         }
     };
 
-    for backing in read_backing_chain(chain_root)? {
-        let canonical = backing.canonicalize().map_err(|e| {
-            BoxliteError::Storage(format!(
-                "Failed to canonicalize backing file {}: {}",
-                backing.display(),
-                e
-            ))
-        })?;
-        if canonical == target_canonical {
+    for backing in complete_backing_chain(chain_root)? {
+        if backing == target_canonical {
             return Ok(true);
         }
     }
@@ -1907,6 +1973,39 @@ mod tests {
         assert_eq!(capped.len(), MAX_BACKING_CHAIN_DEPTH);
         assert_eq!(capped.first(), Some(&prev));
         assert!(!capped.contains(&base));
+        assert!(is_backing_dependency(&base, &deeper).unwrap());
+        let complete = complete_backing_chain(&deeper).unwrap();
+        assert!(complete.len() >= MAX_BACKING_CHAIN_DEPTH + 1);
+        assert!(complete.contains(&base.canonicalize().unwrap()));
+
+        write_qcow2_with_backing(&base, Some(&deeper.to_string_lossy()));
+        assert!(
+            complete_backing_chain(&deeper).is_err(),
+            "cycles must fail closed"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn complete_backing_chain_keeps_intermediate_symlink_paths() {
+        let dir = TempDir::new().unwrap();
+        let real_dir = dir.path().join("real-snapshot");
+        std::fs::create_dir(&real_dir).unwrap();
+        let real_disk = real_dir.join("disk.qcow2");
+        write_qcow2_with_backing(&real_disk, None);
+
+        let home = dir.path().join("source-box");
+        let snapshots = home.join("snapshots");
+        std::fs::create_dir_all(&snapshots).unwrap();
+        let link = snapshots.join("s1");
+        std::os::unix::fs::symlink(&real_dir, &link).unwrap();
+        let overlay = dir.path().join("clone.qcow2");
+        let linked_disk = link.join("disk.qcow2");
+        write_qcow2_with_backing(&overlay, Some(&linked_disk.to_string_lossy()));
+
+        let chain = complete_backing_chain(&overlay).unwrap();
+        assert!(chain.contains(&link));
+        assert!(chain.contains(&real_disk.canonicalize().unwrap()));
     }
 
     #[test]

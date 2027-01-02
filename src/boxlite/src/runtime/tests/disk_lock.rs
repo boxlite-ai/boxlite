@@ -87,6 +87,532 @@ async fn disk_lock_create_provision_stop_shutdown_and_restart_pair_lifetimes() {
 }
 
 #[tokio::test]
+async fn cleanup_admits_only_boxes_with_external_backing_dependencies() {
+    let home = TempDir::new_in("/tmp").unwrap();
+    let runtime = RuntimeImpl::new_for_test(options(&home)).unwrap();
+    let removed = create(&runtime).await;
+    let dependent = create(&runtime).await;
+    let unrelated = create(&runtime).await;
+
+    let removed_home = runtime.layout.boxes_dir().join(removed.id().as_str());
+    let backing = removed_home.join("snapshots/s1/disk.qcow2");
+    let dependent_child = runtime
+        .layout
+        .boxes_dir()
+        .join(dependent.id().as_str())
+        .join("disks/disk.qcow2");
+    std::fs::create_dir_all(backing.parent().unwrap()).unwrap();
+    std::fs::create_dir_all(dependent_child.parent().unwrap()).unwrap();
+    std::fs::write(&backing, b"backing").unwrap();
+    std::fs::write(&dependent_child, b"dependent").unwrap();
+
+    let dependencies = runtime.base_disk_mgr.dependencies();
+    let intent = dependencies.begin(&dependent_child, &backing).unwrap();
+    dependencies.commit(intent).unwrap();
+
+    // An unrelated Box may be doing disk work. Its admission must not prevent
+    // cleanup of a different Box's backing chain.
+    let unrelated_state = runtime.box_manager.update_box(unrelated.id()).unwrap();
+    let unrelated_locker = runtime
+        .disk_lock_manager
+        .retrieve(unrelated_state.lock_id.unwrap())
+        .unwrap();
+    let _unrelated_guard = crate::lock::LockGuard::new_async(unrelated_locker.as_ref()).await;
+
+    let result = runtime.with_dependent_disk_admissions(removed.id(), &removed_home, || true);
+    assert_eq!(result, Some(true));
+}
+
+#[tokio::test]
+async fn cleanup_skips_dependency_index_rows_without_a_box_record() {
+    let home = TempDir::new_in("/tmp").unwrap();
+    let runtime = RuntimeImpl::new_for_test(options(&home)).unwrap();
+    let removed = create(&runtime).await;
+    let dependent = create(&runtime).await;
+
+    let removed_home = runtime.layout.boxes_dir().join(removed.id().as_str());
+    let backing = removed_home.join("snapshots/s1/disk.qcow2");
+    let dependent_child = runtime
+        .layout
+        .boxes_dir()
+        .join(dependent.id().as_str())
+        .join("disks/disk.qcow2");
+    std::fs::create_dir_all(backing.parent().unwrap()).unwrap();
+    std::fs::create_dir_all(dependent_child.parent().unwrap()).unwrap();
+    std::fs::write(&backing, b"backing").unwrap();
+    std::fs::write(&dependent_child, b"dependent").unwrap();
+
+    let dependencies = runtime.base_disk_mgr.dependencies();
+    let intent = dependencies.begin(&dependent_child, &backing).unwrap();
+    dependencies.commit(intent).unwrap();
+
+    // Leave the dependency index behind to model an interrupted Box record
+    // deletion. The missing row has no lock to acquire and must not block
+    // cleanup retries forever.
+    runtime.box_manager.remove_box(dependent.id()).unwrap();
+
+    let result = runtime.with_dependent_disk_admissions(removed.id(), &removed_home, || true);
+    assert_eq!(result, Some(true));
+}
+
+#[tokio::test]
+async fn shutdown_waits_for_pending_box_storage_cleanup_worker() {
+    let home = TempDir::new_in("/tmp").unwrap();
+    let runtime = RuntimeImpl::new_for_test(options(&home)).unwrap();
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        started_tx.send(()).unwrap();
+        release_rx.recv().unwrap();
+    });
+    runtime
+        .pending_cleanup_retry_workers
+        .lock()
+        .unwrap()
+        .push(worker);
+    started_rx
+        .recv_timeout(std::time::Duration::from_secs(1))
+        .unwrap();
+
+    let runtime_for_shutdown = Arc::clone(&runtime);
+    let shutdown = tokio::spawn(async move { runtime_for_shutdown.shutdown(None).await });
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    assert!(
+        !shutdown.is_finished(),
+        "shutdown returned before cleanup worker"
+    );
+
+    release_tx.send(()).unwrap();
+    shutdown.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn shutdown_waits_for_pending_box_provision() {
+    let home = TempDir::new_in("/tmp").unwrap();
+    let runtime = RuntimeImpl::new_for_test(options(&home)).unwrap();
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let pending_move = PendingProvisionGuard::new(Arc::clone(&runtime.pending_provisions));
+    let worker = std::thread::spawn(move || {
+        let _pending_move = pending_move;
+        started_tx.send(()).unwrap();
+        release_rx.recv().unwrap();
+    });
+    started_rx
+        .recv_timeout(std::time::Duration::from_secs(1))
+        .unwrap();
+
+    let runtime_for_shutdown = Arc::clone(&runtime);
+    let shutdown = tokio::spawn(async move { runtime_for_shutdown.shutdown(None).await });
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    assert!(
+        !shutdown.is_finished(),
+        "shutdown returned before the provision move worker"
+    );
+
+    release_tx.send(()).unwrap();
+    shutdown.await.unwrap().unwrap();
+    worker.join().unwrap();
+}
+
+#[tokio::test]
+async fn shutdown_sync_waits_for_cleanup_worker_when_box_query_fails() {
+    let home = TempDir::new_in("/tmp").unwrap();
+    let runtime = RuntimeImpl::new_for_test(options(&home)).unwrap();
+    let db = rusqlite::Connection::open(runtime.layout.db_dir().join("boxlite.db")).unwrap();
+    db.execute_batch("DROP TABLE box_config;").unwrap();
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        started_tx.send(()).unwrap();
+        release_rx.recv().unwrap();
+    });
+    runtime
+        .pending_cleanup_retry_workers
+        .lock()
+        .unwrap()
+        .push(worker);
+    started_rx
+        .recv_timeout(std::time::Duration::from_secs(1))
+        .unwrap();
+
+    let runtime_for_shutdown = Arc::clone(&runtime);
+    let shutdown = tokio::task::spawn_blocking(move || runtime_for_shutdown.shutdown_sync());
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    assert!(
+        !shutdown.is_finished(),
+        "sync shutdown returned before cleanup worker"
+    );
+
+    release_tx.send(()).unwrap();
+    shutdown.await.unwrap();
+}
+
+#[tokio::test]
+async fn shutdown_sync_waits_for_pending_box_provision() {
+    let home = TempDir::new_in("/tmp").unwrap();
+    let runtime = RuntimeImpl::new_for_test(options(&home)).unwrap();
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let pending_move = PendingProvisionGuard::new(Arc::clone(&runtime.pending_provisions));
+    let worker = std::thread::spawn(move || {
+        let _pending_move = pending_move;
+        started_tx.send(()).unwrap();
+        release_rx.recv().unwrap();
+    });
+    started_rx
+        .recv_timeout(std::time::Duration::from_secs(1))
+        .unwrap();
+
+    let runtime_for_shutdown = Arc::clone(&runtime);
+    let shutdown = tokio::task::spawn_blocking(move || runtime_for_shutdown.shutdown_sync());
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    assert!(
+        !shutdown.is_finished(),
+        "sync shutdown returned before provision move worker"
+    );
+
+    release_tx.send(()).unwrap();
+    shutdown.await.unwrap();
+    worker.join().unwrap();
+}
+
+#[tokio::test]
+async fn failed_clone_intent_retarget_cleans_staging_and_intent() {
+    let home = TempDir::new_in("/tmp").unwrap();
+    let runtime = RuntimeImpl::new_for_test(options(&home)).unwrap();
+    let staging = TempDir::new_in(runtime.layout.boxes_dir()).unwrap();
+    let staged_child = staging.path().join("disks/disk.qcow2");
+    std::fs::create_dir_all(staged_child.parent().unwrap()).unwrap();
+    std::fs::write(&staged_child, b"staged child").unwrap();
+    let staging_path = staging.path().to_path_buf();
+    let backing = runtime.layout.bases_dir().join("unregistered.qcow2");
+    let dependencies = runtime.base_disk_mgr.dependencies();
+    let backing_intent = dependencies.begin(&staged_child, &backing).unwrap();
+    dependencies.invalidate().unwrap();
+
+    let lock_id = runtime.lock_manager.allocate().unwrap();
+    let locker = runtime.lock_manager.retrieve(lock_id).unwrap();
+    let source_admission = Arc::new(crate::lock::OwnedLockGuard::new_async(locker).await);
+    let result = runtime
+        .provision_box(
+            staging_path.clone(),
+            None,
+            BoxOptions::default(),
+            None,
+            None,
+            Some(CloneDependency {
+                base_disk_id: crate::BaseDiskIDMint::mint(),
+                source_admission,
+                backing_intent,
+                staging_guard: Some(staging),
+            }),
+        )
+        .await;
+
+    assert!(result.is_err());
+    assert!(!staging_path.exists());
+    dependencies
+        .initialize_from_filesystem(&runtime.layout.boxes_dir(), &runtime.layout.bases_dir())
+        .unwrap();
+    assert!(!dependencies.has_dependents(&backing).unwrap());
+}
+
+#[tokio::test]
+async fn abandoned_provision_move_cleans_unpublished_home_and_intent() {
+    let home = TempDir::new_in("/tmp").unwrap();
+    let runtime = RuntimeImpl::new_for_test(options(&home)).unwrap();
+    let staging = TempDir::new_in(runtime.layout.boxes_dir()).unwrap();
+    let staged_child = staging.path().join("disks/disk.qcow2");
+    std::fs::create_dir_all(staged_child.parent().unwrap()).unwrap();
+    std::fs::write(&staged_child, b"staged child").unwrap();
+
+    let box_home = runtime.layout.boxes_dir().join("unpublished-box");
+    let final_child = box_home.join("disks/disk.qcow2");
+    let backing = runtime.layout.bases_dir().join("unregistered.qcow2");
+    let dependencies = runtime.base_disk_mgr.dependencies().clone();
+    let intent = dependencies.begin(&staged_child, &backing).unwrap();
+    dependencies.retarget(intent, &final_child).unwrap();
+
+    let (move_done_tx, move_done_rx) = tokio::sync::oneshot::channel();
+    let (published_tx, published_rx) = tokio::sync::oneshot::channel();
+    let monitor = spawn_provision_cleanup_monitor(
+        Arc::clone(&runtime._runtime_lock),
+        PendingProvisionGuard::new(Arc::clone(&runtime.pending_provisions)),
+        box_home.clone(),
+        staging.path().to_path_buf(),
+        dependencies.clone(),
+        Some(intent),
+        move_done_rx,
+        published_rx,
+    );
+
+    std::fs::rename(staging.path(), &box_home).unwrap();
+    move_done_tx.send(()).unwrap();
+    drop(published_tx); // Simulate cancellation before the DB row is published.
+    monitor.await.unwrap();
+
+    assert!(!box_home.exists());
+    assert!(!dependencies.has_dependents(&backing).unwrap());
+}
+
+#[tokio::test]
+async fn cancelled_provision_waiter_does_not_cancel_box_persistence() {
+    let home = TempDir::new_in("/tmp").unwrap();
+    let runtime = RuntimeImpl::new_for_test(options(&home)).unwrap();
+    let staging = TempDir::new_in(runtime.layout.boxes_dir()).unwrap();
+    let staging_path = staging.path().to_path_buf();
+    let name = "cancelled-provision-waiter".to_owned();
+    let runtime_for_provision = Arc::clone(&runtime);
+    let provision = tokio::spawn(async move {
+        runtime_for_provision
+            .provision_box(
+                staging_path,
+                Some(name),
+                BoxOptions::default(),
+                None,
+                None,
+                None,
+            )
+            .await
+    });
+
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let pending = *runtime
+            .pending_provisions
+            .count
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if pending > 0
+            || runtime
+                .box_manager
+                .box_by_name("cancelled-provision-waiter")
+                .unwrap()
+                .is_some()
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "provisioning did not start"
+        );
+        tokio::task::yield_now().await;
+    }
+
+    provision.abort();
+    let _ = provision.await;
+    runtime
+        .wait_pending_provisions_async(Some(deadline))
+        .await
+        .unwrap();
+    assert!(
+        runtime
+            .box_manager
+            .box_by_name("cancelled-provision-waiter")
+            .unwrap()
+            .is_some(),
+        "dropping the caller must not abandon a staged Box"
+    );
+}
+
+#[tokio::test]
+async fn cancelled_clone_waiter_finishes_staged_clone_with_committed_backing() {
+    let home = TempDir::new_in("/tmp").unwrap();
+    let runtime = RuntimeImpl::new_for_test(options(&home)).unwrap();
+    let source = create(&runtime).await;
+    let (source_config, _) = runtime.box_manager.box_by_id(source.id()).unwrap().unwrap();
+    let source_disk = source_config.box_home.join("disks/disk.qcow2");
+    crate::disk::Qcow2Helper::create_disk(&source_disk, true)
+        .unwrap()
+        .leak();
+
+    let gate = Arc::new(ProvisionMoveTestGate::new());
+    *runtime
+        .provision_move_test_gate
+        .lock()
+        .unwrap_or_else(|error| error.into_inner()) = Some(Arc::clone(&gate));
+    let clone_name = "cancelled-clone-waiter".to_owned();
+    let clone =
+        tokio::spawn(async move { source.clone_box(Default::default(), Some(clone_name)).await });
+
+    gate.started.notified().await;
+    clone.abort();
+    let _ = clone.await;
+    gate.resume.notify_one();
+
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    runtime
+        .wait_pending_provisions_async(Some(deadline))
+        .await
+        .unwrap();
+    let (clone_config, _) = runtime
+        .box_manager
+        .box_by_name("cancelled-clone-waiter")
+        .unwrap()
+        .expect("the clone must persist after its waiter is cancelled");
+    let child_disk = clone_config.box_home.join("disks/disk.qcow2");
+    let dependencies = runtime.base_disk_mgr.dependencies();
+    let backing = std::path::PathBuf::from(
+        crate::disk::read_backing_file_path(&child_disk)
+            .unwrap()
+            .expect("clone overlay must keep its backing path"),
+    );
+    assert_eq!(
+        dependencies.backing_for_child(&child_disk).unwrap(),
+        Some(backing)
+    );
+    assert_eq!(runtime.box_manager.all_boxes(true).unwrap().len(), 2);
+    *runtime
+        .provision_move_test_gate
+        .lock()
+        .unwrap_or_else(|error| error.into_inner()) = None;
+}
+
+#[tokio::test]
+async fn missing_box_home_keeps_cleanup_pending_when_snapshot_delete_fails() {
+    let home = TempDir::new_in("/tmp").unwrap();
+    let runtime = RuntimeImpl::new_for_test(options(&home)).unwrap();
+    let box_id = BoxIDMint::mint().to_string();
+    let box_home = runtime.layout.boxes_dir().join(&box_id);
+    let snapshot = crate::litebox::snapshot_mgr::SnapshotInfo {
+        id: "snapshot-row".to_owned(),
+        box_id: box_id.clone(),
+        name: "snapshot".to_owned(),
+        created_at: 1,
+        disk_info: crate::disk::DiskInfo {
+            base_path: box_home
+                .join("snapshots/snapshot/disk.qcow2")
+                .to_string_lossy()
+                .into_owned(),
+            container_disk_bytes: 0,
+            size_bytes: 0,
+        },
+    };
+    runtime.snapshot_mgr.store().save(&snapshot).unwrap();
+    let db = rusqlite::Connection::open(runtime.layout.db_dir().join("boxlite.db")).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER reject_snapshot_delete BEFORE DELETE ON snapshot
+         BEGIN SELECT RAISE(ABORT, 'injected snapshot delete failure'); END;",
+    )
+    .unwrap();
+
+    runtime.cleanup_box_storage_exclusive(&box_id, &box_home, &[]);
+    assert!(
+        runtime
+            .pending_box_storage_cleanup
+            .lock()
+            .unwrap()
+            .contains_key(&box_id)
+    );
+    assert!(
+        runtime
+            .snapshot_mgr
+            .get(&box_id, "snapshot")
+            .unwrap()
+            .is_some()
+    );
+
+    db.execute_batch("DROP TRIGGER reject_snapshot_delete;")
+        .unwrap();
+    runtime.cleanup_box_storage_exclusive(&box_id, &box_home, &[]);
+    assert!(
+        !runtime
+            .pending_box_storage_cleanup
+            .lock()
+            .unwrap()
+            .contains_key(&box_id)
+    );
+    assert!(
+        runtime
+            .snapshot_mgr
+            .get(&box_id, "snapshot")
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn retry_clears_container_edge_after_file_was_removed() {
+    let home = TempDir::new_in("/tmp").unwrap();
+    let runtime = RuntimeImpl::new_for_test(options(&home)).unwrap();
+    let box_id = BoxIDMint::mint().to_string();
+    let box_home = runtime.layout.boxes_dir().join(&box_id);
+    let container = box_home.join("disks/disk.qcow2");
+    let snapshot = box_home.join("snapshots/retained/disk.qcow2");
+    let consumer = runtime.layout.boxes_dir().join("external/disks/disk.qcow2");
+    std::fs::create_dir_all(container.parent().unwrap()).unwrap();
+    std::fs::create_dir_all(snapshot.parent().unwrap()).unwrap();
+    std::fs::create_dir_all(consumer.parent().unwrap()).unwrap();
+    std::fs::write(&container, b"container").unwrap();
+    std::fs::write(&snapshot, b"snapshot").unwrap();
+    std::fs::write(&consumer, b"consumer").unwrap();
+
+    let dependencies = runtime.base_disk_mgr.dependencies();
+    let container_intent = dependencies
+        .begin(&container, &runtime.layout.bases_dir().join("base.qcow2"))
+        .unwrap();
+    dependencies.commit(container_intent).unwrap();
+    let consumer_intent = dependencies.begin(&consumer, &snapshot).unwrap();
+    dependencies.commit(consumer_intent).unwrap();
+
+    let db = rusqlite::Connection::open(runtime.layout.db_dir().join("boxlite.db")).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER reject_container_edge_delete BEFORE DELETE ON backing_dependency
+         WHEN OLD.child_path LIKE '%/disks/disk.qcow2'
+         BEGIN SELECT RAISE(ABORT, 'injected edge delete failure'); END;",
+    )
+    .unwrap();
+    runtime.cleanup_box_storage_exclusive(&box_id, &box_home, &[]);
+    assert!(!container.exists());
+    assert!(
+        dependencies
+            .backing_for_child(&container)
+            .unwrap()
+            .is_some()
+    );
+
+    db.execute_batch("DROP TRIGGER reject_container_edge_delete;")
+        .unwrap();
+    runtime.cleanup_box_storage_exclusive(&box_id, &box_home, &[]);
+    assert!(
+        dependencies
+            .backing_for_child(&container)
+            .unwrap()
+            .is_none(),
+        "retry must remove the edge for the already absent container"
+    );
+}
+
+#[tokio::test]
+async fn missing_container_edge_is_kept_while_external_dependency_remains() {
+    let home = TempDir::new_in("/tmp").unwrap();
+    let runtime = RuntimeImpl::new_for_test(options(&home)).unwrap();
+    let box_id = BoxIDMint::mint().to_string();
+    let box_home = runtime.layout.boxes_dir().join(&box_id);
+    let container = box_home.join("disks/disk.qcow2");
+    let consumer = runtime.layout.boxes_dir().join("external/disk.qcow2");
+    let base = runtime.layout.bases_dir().join("base.qcow2");
+    std::fs::create_dir_all(container.parent().unwrap()).unwrap();
+    std::fs::create_dir_all(consumer.parent().unwrap()).unwrap();
+
+    let dependencies = runtime.base_disk_mgr.dependencies();
+    let container_intent = dependencies.begin(&container, &base).unwrap();
+    dependencies.commit(container_intent).unwrap();
+    let consumer_intent = dependencies.begin(&consumer, &container).unwrap();
+    dependencies.commit(consumer_intent).unwrap();
+
+    runtime.cleanup_box_storage_exclusive(&box_id, &box_home, &[]);
+    assert!(
+        dependencies
+            .backing_for_child(&container)
+            .unwrap()
+            .is_some(),
+        "cleanup must preserve the chain while an external child references the missing container"
+    );
+}
+
+#[tokio::test]
 async fn disk_lock_db_insert_failure_rolls_back_create_and_provision() {
     let home = TempDir::new_in("/tmp").unwrap();
     let runtime = RuntimeImpl::new_for_test(options(&home)).unwrap();
@@ -623,6 +1149,54 @@ async fn disk_lock_clone_recovers_after_staging_failure_and_rejects_ref_write_fa
     assert_eq!(
         box_dirs,
         std::collections::BTreeSet::from([config.box_home])
+    );
+}
+
+#[tokio::test]
+async fn disk_lock_clone_returns_persisted_box_when_backing_intent_commit_fails() {
+    let home = TempDir::new_in("/tmp").unwrap();
+    let runtime = RuntimeImpl::new_for_test(options(&home)).unwrap();
+    let source = create(&runtime).await;
+    let (config, _) = runtime.box_manager.box_by_id(source.id()).unwrap().unwrap();
+    let source_disk = config.box_home.join("disks/disk.qcow2");
+    crate::disk::Qcow2Helper::create_disk(&source_disk, true)
+        .unwrap()
+        .leak();
+
+    let database = rusqlite::Connection::open(runtime.layout.db_dir().join("boxlite.db")).unwrap();
+    let source_disk_canonical = source_disk.canonicalize().unwrap();
+    let source_disk_sql = source_disk_canonical.to_string_lossy();
+    database
+        .execute_batch(&format!(
+            "CREATE TRIGGER reject_backing_commit BEFORE UPDATE OF state ON backing_dependency
+             WHEN NEW.state = 'committed'
+              AND NEW.child_path != '{source_disk_sql}'
+              AND NEW.child_path LIKE '%/boxes/%/disks/disk.qcow2'
+             BEGIN SELECT RAISE(ABORT, 'injected backing commit failure'); END;"
+        ))
+        .unwrap();
+    let clone_result = source.clone_box(Default::default(), None).await;
+    database
+        .execute_batch("DROP TRIGGER reject_backing_commit")
+        .unwrap();
+
+    let clone = clone_result.expect("a persisted clone must be returned when edge commit fails");
+    assert_eq!(runtime.box_manager.all_boxes(true).unwrap().len(), 2);
+    let (clone_config, _) = runtime.box_manager.box_by_id(clone.id()).unwrap().unwrap();
+    let child_disk = clone_config.box_home.join("disks/disk.qcow2");
+    let backing = std::path::PathBuf::from(
+        crate::disk::read_backing_file_path(&child_disk)
+            .unwrap()
+            .unwrap(),
+    );
+    let dependencies = runtime.base_disk_mgr.dependencies();
+    assert!(dependencies.has_dependents(&backing).unwrap());
+    assert!(dependencies.backing_for_child(&child_disk).is_err());
+
+    dependencies.recover_intents().unwrap();
+    assert_eq!(
+        dependencies.backing_for_child(&child_disk).unwrap(),
+        Some(backing)
     );
 }
 

@@ -7,6 +7,10 @@ How BoxLite's code fits together, for contributors: the runtime, and the hosted 
 
 - [Outbound connection and replacement contract](outbound-contract.md): shared target ownership,
   transport selection, ordinary replacement, and persistence failures.
+- [Box deletion and QCOW2 backing-chain GC](qcow2-backing-gc.md): clone-base and snapshot
+  dependency checks, runtime removal order, startup retry, and orphan collection.
+- [Box 删除与 QCOW2 backing 链 GC 设计（中文）](qcow2-backing-gc.zh-CN.md)：克隆基础盘和快照依赖、
+  Runtime 删除顺序、启动重试与孤儿回收。
 - [Hosted platform](platform/README.md): how the `apps/` services fit together, their
   [interfaces](platform/api.md), and their [data model](platform/schema.md).
 - [VMM](vmm/README.md): BoxLite's own VMM, which is replacing libkrun.

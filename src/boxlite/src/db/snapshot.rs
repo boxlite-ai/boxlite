@@ -7,7 +7,7 @@
 
 use rusqlite::OptionalExtension;
 
-use super::{Database, db_err};
+use super::{Database, db_err, with_full_sync};
 use crate::litebox::snapshot_mgr::SnapshotInfo;
 use boxlite_shared::errors::{BoxliteError, BoxliteResult};
 
@@ -24,18 +24,27 @@ impl SnapshotStore {
         Self { db }
     }
 
+    pub(crate) fn backing_dependencies(&self) -> super::BackingDependencyStore {
+        super::BackingDependencyStore::new(self.db.clone())
+    }
+
     /// Insert a new snapshot record.
     pub(crate) fn save(&self, info: &SnapshotInfo) -> BoxliteResult<()> {
         let json = serde_json::to_string(info).map_err(|e| {
             BoxliteError::Database(format!("Failed to serialize SnapshotInfo: {}", e))
         })?;
         let conn = self.db.conn();
-        db_err!(conn.execute(
-            "INSERT INTO snapshot (id, box_id, name, created_at, json) \
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-            rusqlite::params![info.id, info.box_id, info.name, info.created_at, json],
-        ))?;
-        Ok(())
+        // Snapshot files and their parent entries are synced before this row
+        // is published. Keep the row equally durable so startup orphan cleanup
+        // cannot delete a snapshot whose creation already returned successfully.
+        with_full_sync(&conn, || {
+            db_err!(conn.execute(
+                "INSERT INTO snapshot (id, box_id, name, created_at, json) \
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                rusqlite::params![info.id, info.box_id, info.name, info.created_at, json],
+            ))?;
+            Ok(())
+        })
     }
 
     /// Find a snapshot by box ID and name.
@@ -255,7 +264,7 @@ mod tests {
     #[test]
     fn test_unique_name_per_box() {
         let db = test_db();
-        let store = SnapshotStore::new(db);
+        let store = SnapshotStore::new(db.clone());
 
         store.save(&make_snapshot("s1", "box-1", "snap-a")).unwrap();
 
@@ -265,6 +274,12 @@ mod tests {
 
         // Same name for different box should succeed.
         store.save(&make_snapshot("s3", "box-2", "snap-a")).unwrap();
+
+        let synchronous: i64 = db
+            .conn()
+            .pragma_query_value(None, "synchronous", |row| row.get(0))
+            .unwrap();
+        assert_eq!(synchronous, 1, "snapshot save must restore NORMAL sync");
     }
 
     #[test]

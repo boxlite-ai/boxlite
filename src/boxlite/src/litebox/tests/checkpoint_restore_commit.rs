@@ -116,6 +116,7 @@ async fn create_restore_box(
             Some(ContainerID::new()),
             None,
             Some(true),
+            None,
         )
         .await
         .unwrap();

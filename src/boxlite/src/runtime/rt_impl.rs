@@ -18,6 +18,7 @@ use crate::vmm::controller::{ShimHandler, VmmHandler};
 use boxlite_shared::{BoxliteError, BoxliteResult};
 use chrono::Utc;
 use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock, Weak};
 use tokio::sync::OnceCell;
@@ -172,13 +173,153 @@ fn remove_uncommitted_app_restore_disk(box_id: &BoxID, box_layout: &BoxFilesyste
 /// data dir), where a plain `rename()` fails with "Invalid cross-device link".
 fn move_dir_cross_fs(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
     match std::fs::rename(src, dst) {
-        Ok(()) => Ok(()),
+        Ok(()) => {
+            sync_directory_tree(dst)?;
+            sync_parent_directory(src)?;
+            if src.parent() != dst.parent() {
+                sync_parent_directory(dst)?;
+            }
+            Ok(())
+        }
         Err(e) if e.raw_os_error() == Some(libc::EXDEV) => {
             copy_dir_recursive(src, dst)?;
-            std::fs::remove_dir_all(src)
+            sync_directory_tree(dst)?;
+            sync_parent_directory(dst)?;
+            std::fs::remove_dir_all(src).and_then(|()| sync_parent_directory(src))
         }
         Err(e) => Err(e),
     }
+}
+
+fn sync_parent_directory(path: &std::path::Path) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::File::open(parent)?.sync_all()?;
+    }
+    Ok(())
+}
+
+fn sync_directory_tree(path: &std::path::Path) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(path)? {
+        let entry = entry?;
+        let child = entry.path();
+        let file_type = entry.file_type()?;
+        if file_type.is_dir() {
+            sync_directory_tree(&child)?;
+        } else if file_type.is_file() {
+            std::fs::File::open(child)?.sync_all()?;
+        }
+    }
+    std::fs::File::open(path)?.sync_all()
+}
+
+fn cleanup_clone_staging_after_error(
+    staging: tempfile::TempDir,
+    dependencies: &crate::db::BackingDependencyStore,
+    intent: crate::db::BackingIntent,
+    reason: &str,
+) {
+    let staging_path = staging.path().to_path_buf();
+    drop(staging);
+    match staging_path.try_exists() {
+        Ok(false) => {
+            if let Err(error) = dependencies.cancel_intents_under(&staging_path) {
+                tracing::warn!(
+                    path = %staging_path.display(),
+                    %error,
+                    reason,
+                    "Could not cancel clone intents after staging cleanup"
+                );
+            }
+            if let Err(error) = dependencies.reconcile_intent(intent) {
+                tracing::warn!(
+                    path = %staging_path.display(),
+                    %error,
+                    reason,
+                    "Could not reconcile clone intent after staging cleanup"
+                );
+            }
+        }
+        Ok(true) => tracing::warn!(
+            path = %staging_path.display(),
+            reason,
+            "Keeping clone backing intent because staging cleanup failed"
+        ),
+        Err(error) => tracing::warn!(
+            path = %staging_path.display(),
+            %error,
+            reason,
+            "Keeping clone backing intent after uncertain staging cleanup"
+        ),
+    }
+}
+
+fn cleanup_unpublished_box_home(
+    box_home: &std::path::Path,
+    staging_dir: &std::path::Path,
+    dependencies: &crate::db::BackingDependencyStore,
+    intent: Option<crate::db::BackingIntent>,
+) -> BoxliteResult<()> {
+    for path in [box_home, staging_dir] {
+        match std::fs::remove_dir_all(path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(BoxliteError::Storage(format!(
+                    "Failed to clean unpublished box path {}: {error}",
+                    path.display()
+                )));
+            }
+        }
+    }
+    if let Some(intent) = intent
+        && let Err(error) = dependencies.cancel(intent)
+    {
+        tracing::warn!(
+            path = %box_home.display(),
+            %error,
+            "Could not cancel clone backing intent after unpublished box cleanup"
+        );
+    }
+    Ok(())
+}
+
+fn spawn_provision_cleanup_monitor(
+    runtime_lock: Arc<RuntimeLock>,
+    pending: PendingProvisionGuard,
+    box_home: PathBuf,
+    staging_dir: PathBuf,
+    dependencies: crate::db::BackingDependencyStore,
+    intent: Option<crate::db::BackingIntent>,
+    move_done: tokio::sync::oneshot::Receiver<()>,
+    published: tokio::sync::oneshot::Receiver<()>,
+) -> tokio::task::JoinHandle<()> {
+    // This async monitor owns cleanup until the Box row is durable. The
+    // publication receiver closes if provisioning exits before persistence.
+    // Wait for the move worker first so cleanup cannot race a directory copy.
+    tokio::spawn(async move {
+        let _ = move_done.await;
+        if published.await.is_err() {
+            let cleanup_path = box_home.clone();
+            let cleanup = tokio::task::spawn_blocking(move || {
+                let _pending = pending;
+                let _runtime_lock = runtime_lock;
+                cleanup_unpublished_box_home(&box_home, &staging_dir, &dependencies, intent)
+            });
+            match cleanup.await {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => tracing::warn!(
+                    path = %cleanup_path.display(),
+                    %error,
+                    "Could not clean unpublished box after provisioning was abandoned"
+                ),
+                Err(error) => tracing::warn!(
+                    path = %cleanup_path.display(),
+                    %error,
+                    "Unpublished box cleanup task failed after provisioning was abandoned"
+                ),
+            }
+        }
+    })
 }
 
 /// Recursively copy a directory tree, preserving symlinks as symlinks.
@@ -431,6 +572,39 @@ impl Drop for PendingRollbackGuard {
     }
 }
 
+/// Tracks provisioning workers and cleanup that shutdown must wait for before
+/// releasing the runtime home lock.
+struct PendingProvisionGuard(Arc<RollbackTracker>);
+
+impl PendingProvisionGuard {
+    fn new(tracker: Arc<RollbackTracker>) -> Self {
+        tracker.increment();
+        Self(tracker)
+    }
+}
+
+impl Drop for PendingProvisionGuard {
+    fn drop(&mut self) {
+        self.0.decrement();
+    }
+}
+
+#[cfg(test)]
+struct ProvisionMoveTestGate {
+    started: tokio::sync::Notify,
+    resume: tokio::sync::Notify,
+}
+
+#[cfg(test)]
+impl ProvisionMoveTestGate {
+    fn new() -> Self {
+        Self {
+            started: tokio::sync::Notify::new(),
+            resume: tokio::sync::Notify::new(),
+        }
+    }
+}
+
 /// Runtime inner implementation.
 ///
 /// **Locking Strategy**:
@@ -495,6 +669,11 @@ pub struct RuntimeImpl {
     /// Shared disk admission in a separate namespace, using persisted lifecycle IDs.
     pub(crate) disk_lock_manager: Arc<dyn LockManager>,
     sync_cleanup_pending: AtomicBool,
+    pending_box_storage_cleanup:
+        std::sync::Mutex<HashMap<String, (PathBuf, Vec<crate::BaseDiskID>)>>,
+    box_storage_cleanup_lock: std::sync::Mutex<()>,
+    pending_cleanup_retry_active: AtomicBool,
+    pending_cleanup_retry_workers: std::sync::Mutex<Vec<std::thread::JoinHandle<()>>>,
 
     /// Abstract factory for boxes' network control backends (the one place a
     /// concrete backend is chosen). Boxes create their backend through this, so
@@ -518,6 +697,10 @@ pub struct RuntimeImpl {
     /// Tracks in-flight async/background `CleanupGuard` rollbacks so
     /// `shutdown()` / `shutdown_sync()` wait for them before returning.
     pending_rollbacks: Arc<RollbackTracker>,
+    /// Tracks in-flight Box provisioning through staging moves and persistence.
+    pending_provisions: Arc<RollbackTracker>,
+    #[cfg(test)]
+    provision_move_test_gate: std::sync::Mutex<Option<Arc<ProvisionMoveTestGate>>>,
 }
 
 /// Synchronized state protected by RwLock.
@@ -572,6 +755,8 @@ const IMAGE_DISK_GUEST_BINARY_HEADROOM_BYTES: u64 = 512 * 1024 * 1024;
 pub(crate) struct CloneDependency {
     pub base_disk_id: crate::BaseDiskID,
     pub source_admission: Arc<crate::lock::OwnedLockGuard>,
+    pub backing_intent: crate::db::BackingIntent,
+    pub staging_guard: Option<tempfile::TempDir>,
 }
 
 impl RuntimeImpl {
@@ -922,10 +1107,17 @@ impl RuntimeImpl {
             lock_manager,
             disk_lock_manager,
             sync_cleanup_pending: AtomicBool::new(false),
+            pending_box_storage_cleanup: std::sync::Mutex::new(HashMap::new()),
+            box_storage_cleanup_lock: std::sync::Mutex::new(()),
+            pending_cleanup_retry_active: AtomicBool::new(false),
+            pending_cleanup_retry_workers: std::sync::Mutex::new(Vec::new()),
             network_factory: crate::net::default_factory(),
             _runtime_lock: Arc::new(runtime_lock),
             shutdown_token: CancellationToken::new(),
             pending_rollbacks: Arc::new(RollbackTracker::new()),
+            pending_provisions: Arc::new(RollbackTracker::new()),
+            #[cfg(test)]
+            provision_move_test_gate: std::sync::Mutex::new(None),
         });
 
         tracing::debug!("initialized runtime");
@@ -1127,6 +1319,8 @@ impl RuntimeImpl {
                     crate::volumes::VolumeReferenceMode::Selector,
                     None,
                     restore_key.clone(),
+                    None,
+                    None,
                 )
                 .await
             {
@@ -1404,7 +1598,7 @@ impl RuntimeImpl {
     }
 
     /// Remove a box completely by ID or name.
-    pub fn remove(&self, id_or_name: &str, force: bool) -> BoxliteResult<()> {
+    pub fn remove(self: &Arc<Self>, id_or_name: &str, force: bool) -> BoxliteResult<()> {
         let box_id = self.resolve_id(id_or_name)?;
         self.remove_box(&box_id, force)
     }
@@ -1582,6 +1776,96 @@ impl RuntimeImpl {
         self.pending_rollbacks.wait_sync(timeout)
     }
 
+    async fn wait_pending_provisions_async(
+        &self,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Result<(), ()> {
+        self.pending_provisions.wait_async(deadline).await
+    }
+
+    fn wait_pending_provisions_sync(&self, timeout: std::time::Duration) -> bool {
+        self.pending_provisions.wait_sync(timeout)
+    }
+
+    async fn wait_pending_cleanup_retry_async(
+        &self,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Result<(), ()> {
+        loop {
+            let has_running_worker = {
+                let mut workers = self
+                    .pending_cleanup_retry_workers
+                    .lock()
+                    .expect("pending cleanup retry worker lock poisoned");
+                workers.retain(|worker| !worker.is_finished());
+                !workers.is_empty()
+            };
+            if !has_running_worker {
+                return Ok(());
+            }
+
+            let pause = tokio::time::sleep(std::time::Duration::from_millis(10));
+            if let Some(deadline) = deadline {
+                tokio::time::timeout_at(deadline, pause)
+                    .await
+                    .map_err(|_| ())?;
+            } else {
+                pause.await;
+            }
+        }
+    }
+
+    fn wait_pending_cleanup_retry_sync(&self, timeout: std::time::Duration) -> bool {
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            let has_running_worker = {
+                let mut workers = self
+                    .pending_cleanup_retry_workers
+                    .lock()
+                    .expect("pending cleanup retry worker lock poisoned");
+                workers.retain(|worker| !worker.is_finished());
+                !workers.is_empty()
+            };
+            if !has_running_worker {
+                return true;
+            }
+
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            std::thread::sleep(
+                std::time::Duration::from_millis(10).min(deadline.saturating_duration_since(now)),
+            );
+        }
+    }
+
+    fn wait_pending_shutdown_work_sync(&self, timeout: std::time::Duration) -> bool {
+        let deadline = std::time::Instant::now() + timeout;
+        let rollbacks_done = self.wait_pending_rollbacks_sync(
+            deadline.saturating_duration_since(std::time::Instant::now()),
+        );
+        if !rollbacks_done {
+            tracing::warn!("Pending rollbacks timed out during sync shutdown");
+        }
+        let cleanup_done = self.wait_pending_cleanup_retry_sync(
+            deadline.saturating_duration_since(std::time::Instant::now()),
+        );
+        if !cleanup_done {
+            tracing::warn!("Pending box storage cleanup timed out during sync shutdown");
+        }
+        let provisions_done = self.wait_pending_provisions_sync(
+            deadline.saturating_duration_since(std::time::Instant::now()),
+        );
+        if !provisions_done {
+            tracing::warn!("Pending box provisioning timed out during sync shutdown");
+        }
+        if !rollbacks_done || !cleanup_done || !provisions_done {
+            self.sync_cleanup_pending.store(true, Ordering::Release);
+        }
+        rollbacks_done && cleanup_done && provisions_done
+    }
+
     #[cfg(test)]
     pub(crate) fn pending_rollbacks_weak(&self) -> Weak<RollbackTracker> {
         Arc::downgrade(&self.pending_rollbacks)
@@ -1610,15 +1894,32 @@ impl RuntimeImpl {
         use std::collections::HashSet;
 
         let timeout_duration = timeout_to_duration(timeout);
-        let deadline = timeout_duration.map(|d| tokio::time::Instant::now() + d);
+        let mut deadline = timeout_duration.map(|d| tokio::time::Instant::now() + d);
 
         // Even if already cancelled, wait for any in-flight rollbacks within the deadline.
         if self.shutdown_token.is_cancelled() {
-            return if self.wait_pending_rollbacks_async(deadline).await.is_err() {
+            let rollbacks_pending = self.wait_pending_rollbacks_async(deadline).await.is_err();
+            let cleanup_pending = self
+                .wait_pending_cleanup_retry_async(deadline)
+                .await
+                .is_err();
+            let provisions_pending = self.wait_pending_provisions_async(deadline).await.is_err();
+            return if rollbacks_pending || cleanup_pending || provisions_pending {
                 self.sync_cleanup_pending.store(true, Ordering::Release);
-                Err(BoxliteError::Internal(
-                    "Shutdown completed with errors: pending rollbacks: timeout".to_string(),
-                ))
+                let mut pending = Vec::new();
+                if rollbacks_pending {
+                    pending.push("pending rollbacks");
+                }
+                if cleanup_pending {
+                    pending.push("pending box storage cleanup");
+                }
+                if provisions_pending {
+                    pending.push("pending box provisioning");
+                }
+                Err(BoxliteError::Internal(format!(
+                    "Shutdown completed with errors: {}: timeout",
+                    pending.join(", ")
+                )))
             } else {
                 Ok(())
             };
@@ -1631,6 +1932,18 @@ impl RuntimeImpl {
         self.watchers.reap_pending_exits();
         // Drop must retry if any await below is cancelled or incomplete.
         self.sync_cleanup_pending.store(true, Ordering::Release);
+
+        // Let any provision that passed its shutdown check finish (including
+        // its blocking DB write) before sweeping persisted boxes. Otherwise a
+        // late provision can publish after this shutdown snapshot was taken.
+        let provisioning_timed_out = self.wait_pending_provisions_async(deadline).await.is_err();
+        if provisioning_timed_out {
+            self.sync_cleanup_pending.store(true, Ordering::Release);
+            // The provisioning wait may consume the whole shutdown budget.
+            // Give existing boxes a fresh budget to stop before returning the
+            // provisioning timeout to the caller.
+            deadline = timeout_duration.map(|duration| tokio::time::Instant::now() + duration);
+        }
 
         // Collect all active non-detached boxes
         let mut active_boxes: Vec<SharedBoxImpl> = {
@@ -1651,6 +1964,9 @@ impl RuntimeImpl {
         // When the DB is unavailable or times out, keep sync_cleanup_pending set
         // instead of failing shutdown() so in-memory active boxes and watchers
         // still drain (matches watcher_shutdown_reaps_child_after_failed_state_read).
+        if provisioning_timed_out {
+            errors.push("pending box provisioning: timeout".to_string());
+        }
         let box_manager = self.box_manager.clone();
         let sweep_task = tokio::task::spawn_blocking(move || box_manager.all_boxes(true));
         let sweep_result = if let Some(dl) = deadline {
@@ -1737,6 +2053,22 @@ impl RuntimeImpl {
             tracing::warn!("Pending rollbacks timed out during shutdown");
             errors.push("pending rollbacks: timeout".to_string());
         }
+        if self
+            .wait_pending_cleanup_retry_async(deadline)
+            .await
+            .is_err()
+        {
+            self.sync_cleanup_pending.store(true, Ordering::Release);
+            tracing::warn!("Pending box storage cleanup timed out during shutdown");
+            errors.push("pending box storage cleanup: timeout".to_string());
+        }
+        if self.wait_pending_provisions_async(deadline).await.is_err() {
+            self.sync_cleanup_pending.store(true, Ordering::Release);
+            tracing::warn!("Pending box provisioning timed out during shutdown");
+            if !provisioning_timed_out {
+                errors.push("pending box provisioning: timeout".to_string());
+            }
+        }
 
         if errors.is_empty() {
             if !db_paused_sweep_failed && !active_boxes.is_empty() && !has_db_only_running {
@@ -1768,10 +2100,8 @@ impl RuntimeImpl {
     pub(crate) fn shutdown_sync_inner(&self, wait_rollbacks: bool) {
         if self.shutdown_token.is_cancelled() && !self.sync_cleanup_pending.load(Ordering::Acquire)
         {
-            if wait_rollbacks
-                && !self.wait_pending_rollbacks_sync(std::time::Duration::from_secs(5))
-            {
-                tracing::warn!("Pending rollbacks timed out during sync shutdown");
+            if wait_rollbacks {
+                self.wait_pending_shutdown_work_sync(std::time::Duration::from_secs(5));
             }
             return;
         }
@@ -1779,11 +2109,33 @@ impl RuntimeImpl {
         self.watchers.reap_pending_exits();
         self.sync_cleanup_pending.store(false, Ordering::Release);
 
+        let provision_timeout = if wait_rollbacks {
+            std::time::Duration::from_secs(5)
+        } else {
+            std::time::Duration::ZERO
+        };
+        let provisioning_timed_out = !self.wait_pending_provisions_sync(provision_timeout);
+        if provisioning_timed_out {
+            self.sync_cleanup_pending.store(true, Ordering::Release);
+            tracing::warn!(
+                "Sync shutdown continuing with active boxes while provisioning is in progress"
+            );
+            // The explicit shutdown path must still stop already-persisted
+            // boxes. Drop uses a zero wait and leaves cleanup to the pending
+            // provision monitor when it cannot safely wait here.
+            if !wait_rollbacks {
+                return;
+            }
+        }
+
         let boxes = match self.box_manager.all_boxes(true) {
             Ok(b) => b,
             Err(e) => {
                 self.sync_cleanup_pending.store(true, Ordering::Release);
                 eprintln!("[boxlite] Failed to query boxes during sync shutdown: {e}");
+                if wait_rollbacks {
+                    self.wait_pending_shutdown_work_sync(std::time::Duration::from_secs(5));
+                }
                 return;
             }
         };
@@ -2021,9 +2373,8 @@ impl RuntimeImpl {
             let _ = std::fs::remove_file(box_layout.pid_file_path());
         }
 
-        if wait_rollbacks && !self.wait_pending_rollbacks_sync(std::time::Duration::from_secs(5)) {
-            self.sync_cleanup_pending.store(true, Ordering::Release);
-            tracing::warn!("Pending rollbacks timed out during sync shutdown");
+        if wait_rollbacks {
+            self.wait_pending_shutdown_work_sync(std::time::Duration::from_secs(5));
         }
     }
 
@@ -2085,7 +2436,7 @@ impl RuntimeImpl {
     /// # Errors
     /// - Box not found
     /// - Box is active and force=false
-    pub(crate) fn remove_box(&self, id: &BoxID, force: bool) -> BoxliteResult<()> {
+    pub(crate) fn remove_box(self: &Arc<Self>, id: &BoxID, force: bool) -> BoxliteResult<()> {
         crate::litebox::box_impl::BoxImpl::try_with_operation(self, id, || {
             self.remove_box_locked(id, force)
         })
@@ -2093,7 +2444,7 @@ impl RuntimeImpl {
 
     #[cfg(test)]
     pub(crate) fn remove_box_with_before_stop_hook<F>(
-        &self,
+        self: &Arc<Self>,
         id: &BoxID,
         force: bool,
         before_stop: F,
@@ -2185,12 +2536,16 @@ impl RuntimeImpl {
     }
 
     /// Caller holds the box's entity lock, if the box has one.
-    pub(crate) fn remove_box_locked(&self, id: &BoxID, force: bool) -> BoxliteResult<()> {
+    pub(crate) fn remove_box_locked(
+        self: &Arc<Self>,
+        id: &BoxID,
+        force: bool,
+    ) -> BoxliteResult<()> {
         self.remove_box_locked_inner(id, force, || {})
     }
 
     fn remove_box_locked_inner<F>(
-        &self,
+        self: &Arc<Self>,
         id: &BoxID,
         force: bool,
         before_stop: F,
@@ -2309,42 +2664,23 @@ impl RuntimeImpl {
             }
 
             // 1. Remove all base disk refs for this box (returns affected base IDs for GC)
-            let affected_base_ids = self
+            match self
                 .base_disk_mgr
                 .store()
                 .remove_all_refs_for_box(id.as_ref())
-                .unwrap_or_default();
-
-            // 2. Delete container disk file
-            let disks_dir = box_impl.config.box_home.join("disks");
-            let container = disks_dir.join(crate::disk::constants::filenames::CONTAINER_DISK);
-            let _ = std::fs::remove_file(&container);
-
-            // 3. Remove all snapshots for this box (files + DB records).
-            self.snapshot_mgr
-                .remove_all_for_box(id.as_ref(), &box_impl.config.box_home);
-
-            // 4. GC each affected base (may cascade to parents)
-            for base_id in affected_base_ids {
-                self.gc_removed_box_base(id, &base_id);
+            {
+                Ok(affected) => {
+                    self.cleanup_removed_box_storage(id, &box_impl.config.box_home, &affected)
+                }
+                Err(error) => {
+                    tracing::warn!(box_id = %id, %error, "Keeping box directory after reference cleanup failed")
+                }
             }
 
             // Invalidate cache and finish exec tokens atomically
             self.finish_removed_box_state(id, box_impl.config.name.as_deref(), force);
 
-            // Delete box directory + its socket binding symlink
             box_impl.config.sockets().remove();
-            let box_home = &box_impl.config.box_home;
-            if box_home.exists()
-                && let Err(e) = std::fs::remove_dir_all(box_home)
-            {
-                tracing::warn!(
-                    box_id = %id,
-                    path = %box_home.display(),
-                    error = %e,
-                    "Failed to cleanup box directory"
-                );
-            }
 
             tracing::info!(box_id = %id, "Removed in-memory box");
             return Ok(());
@@ -2354,66 +2690,476 @@ impl RuntimeImpl {
         Err(BoxliteError::NotFound(id.to_string()))
     }
 
-    /// Other boxes can fork or move a backing file between directories. Keep their
-    /// disk admissions stable from the first header read through the final unlink.
-    /// Removal owns the victim's admission; a busy clone keeps its creator's admission
-    /// through registration, even if its client has dropped the request.
-    fn gc_removed_box_base(&self, removed: &BoxID, base_id: &crate::BaseDiskID) {
-        let store = self.base_disk_mgr.store();
-        if store.has_dependents(base_id).unwrap_or(true) {
-            return;
-        }
-        let Ok(Some(base)) = store.find_by_id(base_id) else {
-            return;
-        };
-
-        let disk_admissions = || -> Option<Vec<_>> {
-            let mut admissions: Vec<_> = self
-                .box_manager
-                .all_boxes(true)
-                .ok()?
-                .into_iter()
-                .filter(|(config, _)| &config.id != removed)
-                .map(|(config, state)| Some((config.id, state.lock_id?)))
-                .collect::<Option<_>>()?;
-            if let Some(creator) = admissions
-                .iter()
-                .position(|(id, _)| id.as_str() == base.source_box_id())
-            {
-                admissions.swap(0, creator);
+    /// Return the Box IDs whose indexed disk paths depend on `excluded_home`.
+    ///
+    /// Paths outside `boxes/` are intermediate base layers rather than Box
+    /// owners. The traversal still follows them so a clone disk above such a
+    /// layer is admitted, while unrelated Boxes never enter the lock set.
+    fn dependent_box_ids_for_cleanup(
+        &self,
+        removed: &BoxID,
+        excluded_home: &std::path::Path,
+    ) -> Option<std::collections::HashSet<BoxID>> {
+        let boxes_dir = self.layout.boxes_dir().canonicalize().ok()?;
+        let child_paths = self
+            .base_disk_mgr
+            .dependencies()
+            .external_child_paths(excluded_home)
+            .ok()?;
+        let mut ids = std::collections::HashSet::new();
+        for child in child_paths {
+            let Ok(relative) = child.strip_prefix(&boxes_dir) else {
+                continue;
+            };
+            let Some(component) = relative.components().next() else {
+                continue;
+            };
+            let Some(id) = component.as_os_str().to_str().and_then(BoxID::parse) else {
+                continue;
+            };
+            if &id != removed {
+                ids.insert(id);
             }
+        }
+        Some(ids)
+    }
+
+    /// Keep only external dependent Box admissions stable from dependency
+    /// queries through the final unlink. A busy dependent defers cleanup
+    /// instead of blocking unrelated Boxes in the Runtime.
+    fn with_dependent_disk_admissions<T>(
+        &self,
+        removed: &BoxID,
+        excluded_home: &std::path::Path,
+        operation: impl FnOnce() -> T,
+    ) -> Option<T> {
+        let disk_admissions = || -> Option<Vec<(BoxID, crate::lock::LockId)>> {
+            let mut admissions = Vec::new();
+            for id in self.dependent_box_ids_for_cleanup(removed, excluded_home)? {
+                match self.box_manager.box_by_id(&id) {
+                    // A dependency index can outlive a Box row while recovery
+                    // finishes. The missing Box cannot hold a disk lock, so it
+                    // must not block cleanup forever.
+                    Ok(None) => continue,
+                    Ok(Some((_, state))) => {
+                        admissions.push((id, state.lock_id?));
+                    }
+                    // A storage error means the lock set is incomplete. Defer
+                    // cleanup and retry after the database becomes readable.
+                    Err(error) => {
+                        tracing::warn!(
+                            box_id = %id,
+                            error = ?error,
+                            "Cannot load dependent Box while admitting storage cleanup"
+                        );
+                        return None;
+                    }
+                }
+            }
+            admissions.sort_by(|left, right| left.0.as_str().cmp(right.0.as_str()));
             Some(admissions)
         };
-        let Some(admissions) = disk_admissions() else {
-            return;
-        };
-        let Some(lockers) = admissions
+        let admissions = disk_admissions()?;
+        let lockers = admissions
             .iter()
             .map(|(_, id)| self.disk_lock_manager.retrieve(*id).ok())
-            .collect::<Option<Vec<_>>>()
-        else {
-            return;
-        };
-        let Some(_guards) = lockers
+            .collect::<Option<Vec<_>>>()?;
+        let _guards = lockers
             .iter()
             .map(|locker| crate::lock::ReadLockGuard::try_new(locker.as_ref()))
-            .collect::<Option<Vec<_>>>()
-        else {
-            return;
-        };
+            .collect::<Option<Vec<_>>>()?;
 
         // A clone can commit or a lock ID can be recycled while acquiring the guards.
         if disk_admissions().as_ref() != Some(&admissions) {
+            return None;
+        }
+        Some(operation())
+    }
+
+    /// Reclaim bases before removing their snapshot ancestors. If inspection
+    /// cannot be completed, leave the directory for recovery.
+    fn cleanup_removed_box_storage(
+        self: &Arc<Self>,
+        removed: &BoxID,
+        home: &std::path::Path,
+        affected: &[crate::BaseDiskID],
+    ) {
+        self.defer_box_storage_cleanup(removed.as_str(), home, affected);
+        let admitted = self.with_dependent_disk_admissions(removed, home, || {
+            let _cleanup = self
+                .box_storage_cleanup_lock
+                .lock()
+                .expect("box storage cleanup lock poisoned");
+            let made_progress =
+                self.cleanup_box_storage_exclusive(removed.as_str(), home, affected);
+            self.retry_pending_box_storage_cleanup(removed.as_str(), made_progress);
+        });
+        if admitted.is_none() {
+            tracing::debug!(box_id = %removed, "Deferring box storage cleanup until disk admissions are available");
+            self.schedule_pending_box_storage_retry();
+        }
+    }
+
+    fn defer_box_storage_cleanup(
+        &self,
+        id: &str,
+        home: &std::path::Path,
+        affected: &[crate::BaseDiskID],
+    ) {
+        self.pending_box_storage_cleanup
+            .lock()
+            .expect("pending box storage cleanup lock poisoned")
+            .insert(id.to_owned(), (home.to_path_buf(), affected.to_vec()));
+    }
+
+    fn finish_box_storage_cleanup(&self, id: &str) {
+        self.pending_box_storage_cleanup
+            .lock()
+            .expect("pending box storage cleanup lock poisoned")
+            .remove(id);
+    }
+
+    fn retry_pending_box_storage_cleanup(&self, just_removed: &str, initial_progress: bool) {
+        let mut exclude_just_removed = true;
+        let mut made_progress_before_pass = initial_progress;
+        loop {
+            let pending_before = self
+                .pending_box_storage_cleanup
+                .lock()
+                .expect("pending box storage cleanup lock poisoned")
+                .iter()
+                .map(|(id, (home, affected))| (id.clone(), home.clone(), affected.clone()))
+                .collect::<Vec<_>>();
+            let pending = pending_before
+                .iter()
+                .filter(|(id, _, _)| !exclude_just_removed || id.as_str() != just_removed)
+                .cloned()
+                .collect::<Vec<_>>();
+            let mut made_progress = made_progress_before_pass;
+            made_progress_before_pass = false;
+            for (id, home, affected) in pending {
+                made_progress |= self.cleanup_box_storage_exclusive(&id, &home, &affected);
+            }
+            let pending_after = self
+                .pending_box_storage_cleanup
+                .lock()
+                .expect("pending box storage cleanup lock poisoned")
+                .keys()
+                .cloned()
+                .collect::<Vec<_>>();
+            made_progress |= pending_before
+                .iter()
+                .any(|(id, _, _)| !pending_after.contains(id));
+            if !made_progress {
+                break;
+            }
+            exclude_just_removed = false;
+        }
+    }
+
+    fn schedule_pending_box_storage_retry(self: &Arc<Self>) {
+        let mut workers = self
+            .pending_cleanup_retry_workers
+            .lock()
+            .expect("pending cleanup retry worker lock poisoned");
+        workers.retain(|worker| !worker.is_finished());
+        if self.shutdown_token.is_cancelled() {
             return;
         }
+        if self
+            .pending_cleanup_retry_active
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+
+        let weak_runtime = Arc::downgrade(self);
+        let spawn = std::thread::Builder::new()
+            .name("box-storage-cleanup-retry".into())
+            .spawn(move || loop {
+                let Some(runtime) = weak_runtime.upgrade() else {
+                    break;
+                };
+                if runtime.shutdown_token.is_cancelled() {
+                    runtime
+                        .pending_cleanup_retry_active
+                        .store(false, Ordering::Release);
+                    break;
+                }
+                let pending = runtime
+                    .pending_box_storage_cleanup
+                    .lock()
+                    .expect("pending box storage cleanup lock poisoned")
+                    .iter()
+                    .map(|(id, (home, affected))| (id.clone(), home.clone(), affected.clone()))
+                    .collect::<Vec<_>>();
+                if pending.is_empty() {
+                    runtime
+                        .pending_cleanup_retry_active
+                        .store(false, Ordering::Release);
+                    let has_new_pending = !runtime
+                        .pending_box_storage_cleanup
+                        .lock()
+                        .expect("pending box storage cleanup lock poisoned")
+                        .is_empty();
+                    if has_new_pending
+                        && runtime
+                            .pending_cleanup_retry_active
+                            .compare_exchange(
+                                false,
+                                true,
+                                Ordering::AcqRel,
+                                Ordering::Acquire,
+                            )
+                            .is_ok()
+                    {
+                        continue;
+                    }
+                    break;
+                }
+
+                let pending_ids = pending
+                    .iter()
+                    .map(|(id, _, _)| id.clone())
+                    .collect::<Vec<_>>();
+                let _cleanup = runtime
+                    .box_storage_cleanup_lock
+                    .lock()
+                    .expect("box storage cleanup lock poisoned");
+                let mut admission_blocked = false;
+                let mut made_progress = false;
+                for (id, home, affected) in pending {
+                    if runtime.shutdown_token.is_cancelled() {
+                        break;
+                    }
+                    let Some(box_id) = BoxID::parse(&id) else {
+                        tracing::error!(box_id = %id, "Skipping pending cleanup with an invalid Box ID");
+                        continue;
+                    };
+                    match runtime.with_dependent_disk_admissions(&box_id, &home, || {
+                        runtime.cleanup_box_storage_exclusive(&id, &home, &affected)
+                    }) {
+                        Some(progress) => made_progress |= progress,
+                        None => admission_blocked = true,
+                    }
+                }
+
+                runtime
+                    .pending_cleanup_retry_active
+                    .store(false, Ordering::Release);
+                let pending_after = runtime
+                    .pending_box_storage_cleanup
+                    .lock()
+                    .expect("pending box storage cleanup lock poisoned")
+                    .keys()
+                    .cloned()
+                    .collect::<Vec<_>>();
+                let still_pending = !pending_after.is_empty();
+                let has_new_pending = pending_after
+                    .iter()
+                    .any(|id| !pending_ids.contains(id));
+                made_progress |= pending_ids
+                    .iter()
+                    .any(|id| !pending_after.contains(id));
+                // Entries are visited in HashMap order. A later entry may
+                // release a base that an earlier entry needed, or make
+                // partial cleanup progress before a later error. Revisit the
+                // queue while a pass changed storage; a pass with no progress
+                // stops, avoiding a busy loop on persistent errors.
+                if (admission_blocked && still_pending)
+                    || has_new_pending
+                    || (made_progress && still_pending)
+                {
+                    if runtime
+                        .pending_cleanup_retry_active
+                        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok()
+                    {
+                        drop(_cleanup);
+                        if admission_blocked {
+                            // Do not keep the Runtime alive while waiting for
+                            // another operation to release its disk admission.
+                            // The next iteration upgrades the Weak again; if
+                            // all external handles were dropped meanwhile,
+                            // Runtime::drop can run and cancel this worker.
+                            drop(runtime);
+                            std::thread::sleep(std::time::Duration::from_millis(250));
+                        }
+                        continue;
+                    }
+                }
+                break;
+            });
+        match spawn {
+            Ok(worker) => workers.push(worker),
+            Err(error) => {
+                self.pending_cleanup_retry_active
+                    .store(false, Ordering::Release);
+                tracing::warn!(%error, "Could not start pending box storage cleanup retry worker");
+            }
+        }
+    }
+
+    /// Requires stable disk admissions, or the runtime lock during startup.
+    fn cleanup_box_storage_exclusive(
+        &self,
+        removed: &str,
+        home: &std::path::Path,
+        affected: &[crate::BaseDiskID],
+    ) -> bool {
         let boxes_dir = self.layout.boxes_dir();
-        self.base_disk_mgr.try_gc_base(base_id, &boxes_dir);
+        let home_exists = match home.try_exists() {
+            Ok(exists) => exists,
+            Err(error) => {
+                tracing::warn!(box_id = %removed, %error, "Cannot inspect box directory");
+                self.defer_box_storage_cleanup(removed, home, affected);
+                return false;
+            }
+        };
+        if !home_exists {
+            let snapshot_result =
+                self.snapshot_mgr
+                    .remove_all_for_box(removed, home, &Default::default());
+            let mut made_progress = snapshot_result.made_progress;
+            let retain = snapshot_result.retain_box_home;
+            match self
+                .base_disk_mgr
+                .dependencies()
+                .remove_children_under(home)
+            {
+                Ok(deleted) => {
+                    made_progress |= deleted > 0;
+                    if retain {
+                        self.defer_box_storage_cleanup(removed, home, affected);
+                    } else {
+                        self.finish_box_storage_cleanup(removed);
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(box_id = %removed, %error, "Could not clear removed box backing edges");
+                    self.defer_box_storage_cleanup(removed, home, affected);
+                }
+            }
+            for base_id in affected {
+                made_progress |= self.base_disk_mgr.try_gc_base(base_id, &boxes_dir);
+            }
+            return made_progress;
+        }
+        // The active disk can itself be a backing file in an interrupted
+        // operation. Inspect external chains before unlinking it.
+        let paths = match self.base_disk_mgr.external_backing_paths(&boxes_dir, home) {
+            Ok(paths) => paths,
+            Err(error) => {
+                tracing::warn!(box_id = %removed, %error, "Keeping box directory after incomplete disk inspection");
+                self.defer_box_storage_cleanup(removed, home, affected);
+                return false;
+            }
+        };
+        let mut made_progress = false;
+        let container = home
+            .join("disks")
+            .join(crate::disk::constants::filenames::CONTAINER_DISK);
+        let dependencies = self.base_disk_mgr.dependencies();
+        let (container_path, container_exists) = match container.canonicalize() {
+            Ok(path) => (path, true),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                match dependencies.normalized_path(&container) {
+                    Ok(path) => (path, false),
+                    Err(error) => {
+                        tracing::warn!(box_id = %removed, %error, "Cannot resolve removed container disk path");
+                        self.defer_box_storage_cleanup(removed, home, affected);
+                        return false;
+                    }
+                }
+            }
+            Err(error) => {
+                tracing::warn!(box_id = %removed, %error, "Cannot inspect removed container disk");
+                self.defer_box_storage_cleanup(removed, home, affected);
+                return false;
+            }
+        };
+        if paths.contains(&container_path) {
+            self.defer_box_storage_cleanup(removed, home, affected);
+            return false;
+        }
+        if container_exists {
+            match std::fs::remove_file(&container) {
+                Ok(()) => made_progress = true,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    tracing::warn!(box_id = %removed, %error, "Keeping box directory after disk removal failed");
+                    self.defer_box_storage_cleanup(removed, home, affected);
+                    return false;
+                }
+            }
+        }
+        if let Err(error) = dependencies.remove_child(&container) {
+            tracing::warn!(box_id = %removed, %error, "Could not clear removed container backing edge");
+            self.defer_box_storage_cleanup(removed, home, affected);
+            return made_progress;
+        }
+        for base_id in affected {
+            made_progress |= self.base_disk_mgr.try_gc_base(base_id, &boxes_dir);
+        }
+        let snapshot_result = match self.base_disk_mgr.external_backing_paths(&boxes_dir, home) {
+            Ok(paths) => self.snapshot_mgr.remove_all_for_box(removed, home, &paths),
+            Err(error) => {
+                tracing::warn!(box_id = %removed, %error, "Keeping box directory after incomplete disk inspection");
+                self.defer_box_storage_cleanup(removed, home, affected);
+                return made_progress;
+            }
+        };
+        made_progress |= snapshot_result.made_progress;
+        let mut retain = snapshot_result.retain_box_home;
+        if retain {
+            for base_id in affected {
+                made_progress |= self.base_disk_mgr.try_gc_base(base_id, &boxes_dir);
+            }
+            let snapshot_result = match self.base_disk_mgr.external_backing_paths(&boxes_dir, home)
+            {
+                Ok(paths) => self.snapshot_mgr.remove_all_for_box(removed, home, &paths),
+                Err(error) => {
+                    tracing::warn!(box_id = %removed, %error, "Keeping box directory after incomplete disk inspection");
+                    self.defer_box_storage_cleanup(removed, home, affected);
+                    return made_progress;
+                }
+            };
+            made_progress |= snapshot_result.made_progress;
+            retain = snapshot_result.retain_box_home;
+        }
+        if retain {
+            self.defer_box_storage_cleanup(removed, home, affected);
+            return made_progress;
+        }
+        if let Err(error) = std::fs::remove_dir_all(home) {
+            tracing::warn!(box_id = %removed, %error, "Failed to remove box directory");
+            self.defer_box_storage_cleanup(removed, home, affected);
+            return made_progress;
+        }
+        made_progress = true;
+        if let Err(error) = self
+            .base_disk_mgr
+            .dependencies()
+            .remove_children_under(home)
+        {
+            tracing::warn!(box_id = %removed, %error, "Could not clear removed box backing edges");
+            self.defer_box_storage_cleanup(removed, home, affected);
+            return made_progress;
+        }
+        // The removed box's snapshots may themselves have held the last
+        // reference to a base that was kept during the first pass.
+        for base_id in affected {
+            made_progress |= self.base_disk_mgr.try_gc_base(base_id, &boxes_dir);
+        }
+        self.finish_box_storage_cleanup(removed);
+        made_progress
     }
 
     /// Caller must hold this box's lifecycle and disk write admissions and pass
     /// its refreshed config/state and the admitted lock ID.
     pub(crate) fn remove_box_holding_admissions(
-        &self,
+        self: &Arc<Self>,
         id: &BoxID,
         force: bool,
         config: BoxConfig,
@@ -2424,7 +3170,7 @@ impl RuntimeImpl {
     }
 
     fn remove_box_holding_admissions_inner<F>(
-        &self,
+        self: &Arc<Self>,
         id: &BoxID,
         force: bool,
         config: BoxConfig,
@@ -2581,40 +3327,18 @@ impl RuntimeImpl {
         self.finish_removed_box_state(id, config.name.as_deref(), force);
 
         // 1. Remove all base disk refs for this box (returns affected base IDs for GC)
-        let affected_base_ids = self
+        match self
             .base_disk_mgr
             .store()
             .remove_all_refs_for_box(id.as_ref())
-            .unwrap_or_default();
-
-        // 2. Delete container disk file
-        let disks_dir = config.box_home.join("disks");
-        let container = disks_dir.join(crate::disk::constants::filenames::CONTAINER_DISK);
-        let _ = std::fs::remove_file(&container);
-
-        // 3. Remove all snapshots for this box (files + DB records).
-        self.snapshot_mgr
-            .remove_all_for_box(id.as_ref(), &config.box_home);
-
-        // 4. GC each affected base (may cascade to parents)
-        for base_id in affected_base_ids {
-            self.gc_removed_box_base(id, &base_id);
-        }
-
-        // Delete box directory + its socket binding symlink
-        config.sockets().remove();
-        let box_home = config.box_home;
-        if box_home.exists()
-            && let Err(e) = std::fs::remove_dir_all(&box_home)
         {
-            tracing::warn!(
-                box_id = %id,
-                path = %box_home.display(),
-                error = %e,
-                "Failed to cleanup box directory"
-            );
+            Ok(affected) => self.cleanup_removed_box_storage(id, &config.box_home, &affected),
+            Err(error) => {
+                tracing::warn!(box_id = %id, %error, "Keeping box directory after reference cleanup failed")
+            }
         }
 
+        config.sockets().remove();
         self.free_box_locks(lock_id);
 
         tracing::info!(box_id = %id, "Removed box");
@@ -2705,6 +3429,7 @@ impl RuntimeImpl {
             None,
             None,
             None,
+            None,
         )
         .await
     }
@@ -2721,6 +3446,47 @@ impl RuntimeImpl {
         restore_container_id: Option<ContainerID>,
         restore_outbound_policy: Option<crate::runtime::options::OutboundNetworkConfig>,
         restore_guest_rootfs: Option<bool>,
+        staging_guard: Option<tempfile::TempDir>,
+    ) -> BoxliteResult<LiteBox> {
+        // Clone staging has a durable backing intent before provisioning starts.
+        // Keep the operation alive if its caller drops the future, so staging
+        // can still become a persisted Box instead of being abandoned midway.
+        let runtime = Arc::clone(self);
+        let pending = PendingProvisionGuard::new(Arc::clone(&self.pending_provisions));
+        tokio::spawn(async move {
+            let _pending = pending;
+            runtime
+                .provision_box_with_restore_inner(
+                    staging_dir,
+                    name,
+                    options,
+                    restore_key,
+                    resolved_image,
+                    clone_dependency,
+                    restore_container_id,
+                    restore_outbound_policy,
+                    restore_guest_rootfs,
+                    staging_guard,
+                )
+                .await
+        })
+        .await
+        .map_err(|error| BoxliteError::Internal(format!("Box provisioning task failed: {error}")))?
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn provision_box_with_restore_inner(
+        self: &Arc<Self>,
+        staging_dir: std::path::PathBuf,
+        name: Option<String>,
+        options: BoxOptions,
+        restore_key: Option<String>,
+        resolved_image: Option<crate::images::ResolvedImage>,
+        mut clone_dependency: Option<CloneDependency>,
+        restore_container_id: Option<ContainerID>,
+        restore_outbound_policy: Option<crate::runtime::options::OutboundNetworkConfig>,
+        restore_guest_rootfs: Option<bool>,
+        staging_guard: Option<tempfile::TempDir>,
     ) -> BoxliteResult<LiteBox> {
         use crate::litebox::config::ContainerRuntimeConfig;
 
@@ -2732,14 +3498,159 @@ impl RuntimeImpl {
         // Move staging dir to canonical path (cross-fs safe: staging may be on
         // a different filesystem than the boxes dir).
         let box_home = self.layout.boxes_dir().join(box_id.as_str());
-        move_dir_cross_fs(&staging_dir, &box_home).map_err(|e| {
-            BoxliteError::Storage(format!(
+        let backing_intent = clone_dependency
+            .as_ref()
+            .map(|dependency| dependency.backing_intent);
+        let clone_staging_guard = clone_dependency
+            .as_mut()
+            .and_then(|dependency| dependency.staging_guard.take());
+        if self.shutdown_token.is_cancelled() {
+            if let (Some(intent), Some(staging)) = (backing_intent, clone_staging_guard) {
+                cleanup_clone_staging_after_error(
+                    staging,
+                    self.base_disk_mgr.dependencies(),
+                    intent,
+                    "runtime shut down before clone provisioning",
+                );
+            }
+            return Err(BoxliteError::Stopped(
+                "Cannot provision box: runtime has been shut down".into(),
+            ));
+        }
+        if let Some(intent) = backing_intent {
+            let child_path = box_home
+                .join("disks")
+                .join(crate::disk::constants::filenames::CONTAINER_DISK);
+            let dependencies = self.base_disk_mgr.dependencies();
+            if let Err(error) = dependencies.retarget(intent, &child_path) {
+                if let Some(staging) = clone_staging_guard {
+                    cleanup_clone_staging_after_error(
+                        staging,
+                        dependencies,
+                        intent,
+                        "clone backing intent retarget failed",
+                    );
+                }
+                return Err(error);
+            }
+        }
+        // Keep cleanup ownership until the Box row is durable. If this future
+        // is cancelled at any await, the monitor waits for the move worker and
+        // removes any unpublished paths plus its backing intent.
+        let (move_done_tx, move_done_rx) = tokio::sync::oneshot::channel();
+        let (published_tx, published_rx) = tokio::sync::oneshot::channel();
+        let cleanup_monitor = spawn_provision_cleanup_monitor(
+            Arc::clone(&self._runtime_lock),
+            PendingProvisionGuard::new(Arc::clone(&self.pending_provisions)),
+            box_home.clone(),
+            staging_dir.clone(),
+            self.base_disk_mgr.dependencies().clone(),
+            backing_intent,
+            move_done_rx,
+            published_rx,
+        );
+        drop(cleanup_monitor);
+
+        #[cfg(test)]
+        let move_gate = self
+            .provision_move_test_gate
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
+        #[cfg(test)]
+        if let Some(gate) = move_gate {
+            gate.started.notify_one();
+            gate.resume.notified().await;
+        }
+
+        // Directory moves may fall back to a recursive copy and sync every
+        // file before publication. Keep that blocking filesystem work off the
+        // async executor and keep staging TempDirs alive while it runs.
+        let staging_dir_for_move = staging_dir.clone();
+        let box_home_for_move = box_home.clone();
+        let dependencies = self.base_disk_mgr.dependencies().clone();
+        let move_runtime_lock = Arc::clone(&self._runtime_lock);
+        let pending_move = PendingProvisionGuard::new(Arc::clone(&self.pending_provisions));
+        let move_result = tokio::task::spawn_blocking(move || {
+            let _pending_move = pending_move;
+            let _runtime_lock = move_runtime_lock;
+            let mut staging_guards = (staging_guard, clone_staging_guard);
+            let result = move_dir_cross_fs(&staging_dir_for_move, &box_home_for_move);
+            if result.is_err()
+                && let Some(intent) = backing_intent
+            {
+                let child_path = box_home_for_move
+                    .join("disks")
+                    .join(crate::disk::constants::filenames::CONTAINER_DISK);
+                match child_path.try_exists() {
+                    Ok(true) => tracing::warn!(
+                        path = %child_path.display(),
+                        "Keeping clone backing intent after partial directory move"
+                    ),
+                    Err(check_error) => tracing::warn!(
+                        path = %child_path.display(),
+                        %check_error,
+                        "Keeping clone backing intent after uncertain failed move"
+                    ),
+                    Ok(false) => {
+                        drop(std::mem::replace(
+                            &mut staging_guards,
+                            (None, None),
+                        ));
+                        let staged_child = staging_dir_for_move
+                            .join("disks")
+                            .join(crate::disk::constants::filenames::CONTAINER_DISK);
+                        match staged_child.try_exists() {
+                            Ok(true) => {
+                                if let Err(retarget_error) =
+                                    dependencies.retarget(intent, &staged_child)
+                                {
+                                    tracing::warn!(
+                                        path = %staged_child.display(),
+                                        %retarget_error,
+                                        "Could not retarget clone intent after failed directory move"
+                                    );
+                                }
+                            }
+                            Ok(false) => {
+                                if let Err(cancel_error) = dependencies.cancel(intent) {
+                                    tracing::warn!(
+                                        path = %child_path.display(),
+                                        %cancel_error,
+                                        "Could not cancel clone intent after failed directory move"
+                                    );
+                                }
+                            }
+                            Err(check_error) => tracing::warn!(
+                                path = %staged_child.display(),
+                                %check_error,
+                                "Keeping clone backing intent after uncertain staging check"
+                            ),
+                        }
+                    }
+                }
+            }
+            drop(staging_guards);
+            let _ = move_done_tx.send(());
+            result
+        })
+        .await
+        .map_err(|error| {
+            BoxliteError::Internal(format!("Box directory move task failed: {error}"))
+        })?;
+        if let Err(error) = move_result {
+            return Err(BoxliteError::Storage(format!(
                 "Failed to move {} to {}: {}",
                 staging_dir.display(),
                 box_home.display(),
-                e
-            ))
-        })?;
+                error
+            )));
+        }
+        if self.shutdown_token.is_cancelled() {
+            return Err(BoxliteError::Stopped(
+                "Cannot finish box provisioning: runtime has been shut down".into(),
+            ));
+        }
 
         let engine_kind = options.advanced.vmm.unwrap_or_default();
         let mut config = BoxConfig {
@@ -2778,10 +3689,28 @@ impl RuntimeImpl {
                 crate::volumes::VolumeReferenceMode::CanonicalId,
                 clone_dependency,
                 restore_key,
+                Some(PendingProvisionGuard::new(Arc::clone(
+                    &self.pending_provisions,
+                ))),
+                Some(published_tx),
             )
             .await
         {
-            let _ = std::fs::remove_dir_all(&config.box_home);
+            let removed = match std::fs::remove_dir_all(&config.box_home) {
+                Ok(()) => true,
+                Err(cleanup_error) if cleanup_error.kind() == std::io::ErrorKind::NotFound => true,
+                Err(cleanup_error) => {
+                    tracing::warn!(
+                        path = %config.box_home.display(),
+                        %cleanup_error,
+                        "Keeping clone backing intent after failed box cleanup"
+                    );
+                    false
+                }
+            };
+            if removed && let Some(intent) = backing_intent {
+                let _ = self.base_disk_mgr.dependencies().cancel(intent);
+            }
             config.sockets().remove();
             return Err(e);
         }
@@ -2800,6 +3729,8 @@ impl RuntimeImpl {
         mode: crate::volumes::VolumeReferenceMode,
         clone_dependency: Option<CloneDependency>,
         restore_key: Option<String>,
+        pending_provision: Option<PendingProvisionGuard>,
+        provision_published: Option<tokio::sync::oneshot::Sender<()>>,
     ) -> BoxliteResult<()> {
         let id = self.lock_manager.allocate()?;
         if let Err(e) = self.disk_lock_manager.allocate_and_retrieve(id) {
@@ -2813,15 +3744,21 @@ impl RuntimeImpl {
         let runtime = Arc::clone(self);
         let mut persisted_config = config.clone();
         let state_for_persist = state.clone();
-        let (base_disk_id, source_admission) = clone_dependency
+        let (base_disk_id, source_admission, backing_intent) = clone_dependency
             .map(|dependency| {
                 (
                     Some(dependency.base_disk_id),
                     Some(dependency.source_admission),
+                    Some(dependency.backing_intent),
                 )
             })
-            .unwrap_or((None, None));
+            .unwrap_or((None, None, None));
+        let dependencies = self.base_disk_mgr.dependencies().clone();
         let persist_task = tokio::task::spawn_blocking(move || {
+            // Drop the Runtime Arc before decrementing the tracker, so
+            // shutdown cannot observe zero while the worker still holds the
+            // runtime home lock alive.
+            let _pending_provision = pending_provision;
             let _runtime = runtime;
             let _source_admission = source_admission;
             use crate::db::BoxOrigin;
@@ -2835,6 +3772,28 @@ impl RuntimeImpl {
                 mode,
                 origin,
             );
+            if result.is_ok() {
+                // Signal durable publication before intent finalization so a
+                // cancellation cannot remove an already-persisted Box. The
+                // pending intent is independently retried by startup recovery.
+                if let Some(published) = provision_published {
+                    let _ = published.send(());
+                }
+                if let Some(intent) = backing_intent
+                    && let Err(error) = dependencies.commit(intent)
+                {
+                    tracing::error!(
+                        %error,
+                        "Clone box was persisted but its backing intent could not be committed; retaining it for recovery"
+                    );
+                    if let Err(reconcile_error) = dependencies.reconcile_intent(intent) {
+                        tracing::warn!(
+                            %reconcile_error,
+                            "Could not reconcile persisted clone backing intent; startup recovery will retry"
+                        );
+                    }
+                }
+            }
             (persisted_config, result)
         });
         let (persisted_config, persist_result) = match persist_task.await {
@@ -2866,6 +3825,197 @@ impl RuntimeImpl {
         }
     }
 
+    /// Recover pending snapshots after the backing index can guard and follow moves.
+    fn recover_pending_snapshots(&self, persisted: &[(BoxConfig, BoxState)]) -> BoxliteResult<()> {
+        use crate::util::PidFileReader;
+
+        let persisted_by_id: HashMap<&str, (&BoxConfig, &BoxState)> = persisted
+            .iter()
+            .map(|(config, state)| (config.id.as_str(), (config, state)))
+            .collect();
+        let boxes_dir = self.layout.boxes_dir();
+        if boxes_dir.exists()
+            && let Ok(entries) = std::fs::read_dir(&boxes_dir)
+        {
+            for entry in entries.flatten() {
+                if !entry.file_type().map(|ft| ft.is_dir()).unwrap_or(false) {
+                    continue;
+                }
+                let path = entry.path();
+                let name = entry.file_name();
+                let name_str = name.to_string_lossy();
+                let Some((box_config, box_state)) = persisted_by_id.get(name_str.as_ref()).copied()
+                else {
+                    continue;
+                };
+                if box_state.pending_memory_restore || box_state.status == BoxStatus::Paused {
+                    tracing::warn!(
+                        path = %path.display(),
+                        "Skipping pending snapshot recovery for box with pending/paused checkpoint state"
+                    );
+                    continue;
+                }
+                let expected_pid = box_state.pid;
+                let shim_state =
+                    PidFileReader::at(path.join("shim.pid")).inspect_for_pid(expected_pid);
+                if !matches!(shim_state, crate::util::PausedShimState::Exited) {
+                    tracing::warn!(
+                        path = %path.display(),
+                        pid = ?expected_pid,
+                        ?shim_state,
+                        "Skipping pending snapshot recovery for box with live or unverified shim"
+                    );
+                    continue;
+                }
+                match BoxFilesystemLayout::checkpoint_dir_for(&path).try_exists() {
+                    Ok(false) => {
+                        let marker = path.join(".snapshot_pending");
+                        if marker.exists() {
+                            let mut snapshot_published = false;
+                            let mut pending_snapshot_dir = None;
+                            if let Ok(content) = std::fs::read_to_string(&marker)
+                                && let Ok(value) =
+                                    serde_json::from_str::<serde_json::Value>(&content)
+                                && let Some(snapshot_dir) =
+                                    value.get("snapshot_dir").and_then(|path| path.as_str())
+                            {
+                                pending_snapshot_dir = Some(PathBuf::from(snapshot_dir));
+                                match self.snapshot_mgr.recover_pending_metadata(
+                                    box_config.id.as_str(),
+                                    &box_config.box_home,
+                                    pending_snapshot_dir.as_deref().expect("set above"),
+                                ) {
+                                    Ok(published) => snapshot_published = published,
+                                    Err(error) => {
+                                        tracing::error!(path = %marker.display(), %error, "Could not recover pending snapshot metadata; keeping marker");
+                                        continue;
+                                    }
+                                }
+                            }
+                            if let Some(snapshot_dir) = pending_snapshot_dir.as_ref() {
+                                let snapshot_disk = snapshot_dir
+                                    .join(crate::disk::constants::filenames::CONTAINER_DISK);
+                                let container_disk = box_config
+                                    .box_home
+                                    .join("disks")
+                                    .join(crate::disk::constants::filenames::CONTAINER_DISK);
+                                if !snapshot_disk.exists() && container_disk.exists() {
+                                    let has_dependents = match self
+                                        .base_disk_mgr
+                                        .dependencies()
+                                        .has_dependents(&snapshot_disk)
+                                    {
+                                        Ok(has_dependents) => has_dependents,
+                                        Err(error) => {
+                                            tracing::error!(
+                                                path = %marker.display(),
+                                                %error,
+                                                "Cannot verify snapshot dependents; keeping marker until backing index is available"
+                                            );
+                                            continue;
+                                        }
+                                    };
+                                    if !has_dependents {
+                                        if let Err(error) = self
+                                            .base_disk_mgr
+                                            .dependencies()
+                                            .reconcile_child_from_disk(&container_disk)
+                                        {
+                                            tracing::error!(
+                                                path = %marker.display(),
+                                                %error,
+                                                "Cannot reconcile container backing dependency; keeping snapshot marker"
+                                            );
+                                            continue;
+                                        }
+                                        match std::fs::remove_file(&marker) {
+                                            Ok(()) => {
+                                                if let Err(error) =
+                                                    std::fs::File::open(&box_config.box_home)
+                                                        .and_then(|directory| directory.sync_all())
+                                                {
+                                                    tracing::error!(
+                                                        path = %marker.display(),
+                                                        %error,
+                                                        "Removed stale snapshot marker but could not sync its directory"
+                                                    );
+                                                    continue;
+                                                }
+                                            }
+                                            Err(error)
+                                                if error.kind() == std::io::ErrorKind::NotFound => {
+                                            }
+                                            Err(error) => {
+                                                tracing::error!(
+                                                    path = %marker.display(),
+                                                    %error,
+                                                    "Cannot remove stale snapshot marker; keeping it for a later recovery pass"
+                                                );
+                                                continue;
+                                            }
+                                        }
+                                        tracing::info!(
+                                            path = %marker.display(),
+                                            "Removed stale snapshot marker for a deleted snapshot"
+                                        );
+                                    }
+                                }
+                            }
+                            if let Err(error) = crate::litebox::local_snapshot::recover_pending_snapshot_with_dependencies(
+                                &path,
+                                self.base_disk_mgr.dependencies(),
+                                snapshot_published,
+                            ) {
+                                tracing::error!(path = %path.display(), %error, "Pending snapshot recovery failed; preserving the marker and disk state");
+                                if error.disk_paths_may_have_changed
+                                    && let Err(invalidate_error) =
+                                        self.base_disk_mgr.dependencies().invalidate()
+                                {
+                                    return Err(BoxliteError::Storage(format!(
+                                        "Pending snapshot recovery failed ({error}); could not invalidate backing index: {invalidate_error}"
+                                    )));
+                                }
+                            } else if let Some(snapshot_dir) = pending_snapshot_dir
+                                && !snapshot_dir.exists()
+                                && let Some(name) =
+                                    snapshot_dir.file_name().and_then(|name| name.to_str())
+                                && self
+                                    .snapshot_mgr
+                                    .get(box_config.id.as_str(), name)?
+                                    .is_some()
+                            {
+                                // Recovery moved the old source disk back into
+                                // disks/. Remove metadata rebuilt while an
+                                // external clone still protected the snapshot.
+                                self.snapshot_mgr.remove(box_config.id.as_str(), name)?;
+                            }
+                        }
+                        if let Err(error) = self.snapshot_mgr.recover_orphan_snapshot_dirs(
+                            box_config.id.as_str(),
+                            &box_config.box_home,
+                        ) {
+                            tracing::error!(path = %path.display(), %error, "Could not recover orphan snapshot directories");
+                        }
+                    }
+                    Ok(true) => {
+                        tracing::warn!(
+                            path = %path.display(),
+                            "Skipping pending snapshot recovery while checkpoint directory exists"
+                        );
+                    }
+                    Err(e) => {
+                        tracing::error!(
+                            path = %path.display(),
+                            error = %e,
+                            "Skipping pending snapshot recovery due to unreadable checkpoint directory"
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Recover boxes from persistent storage on runtime startup.
     fn recover_boxes(
         self: &Arc<Self>,
@@ -2880,14 +4030,38 @@ impl RuntimeImpl {
         self.disk_lock_manager.clear_all_locks()?;
         self.lock_manager.clear_all_locks()?;
 
+        let removed_staging = self
+            .base_disk_mgr
+            .cleanup_interrupted_fork_staging(&self.layout.boxes_dir());
+        if removed_staging > 0 {
+            tracing::info!(
+                removed = removed_staging,
+                "Removed interrupted disk staging files"
+            );
+        }
+
         // Phase 0: Scan filesystem for orphaned directories (no DB record)
         // These can occur when:
         // - Box creation succeeded but DB persist failed
         // - Process crashed after directory creation but before DB insert
         // - Old boxes from before persistence was implemented
-        self.cleanup_orphaned_directories()?;
-
         let persisted = self.box_manager.all_boxes(true)?;
+
+        // Initialize the index before recovery so snapshot moves can check
+        // external dependents and update both affected child paths atomically.
+        if let Err(error) = self
+            .base_disk_mgr
+            .initialize_backing_dependencies(&self.layout.boxes_dir())
+        {
+            tracing::error!(%error, "QCOW2 backing dependency index is unavailable; disk cleanup will fail closed");
+            if let Err(invalidate_error) = self.base_disk_mgr.dependencies().invalidate() {
+                return Err(BoxliteError::Storage(format!(
+                    "QCOW2 backing index initialization failed ({error}); could not persist unavailable state: {invalidate_error}"
+                )));
+            }
+        }
+        self.recover_pending_snapshots(&persisted)?;
+        self.cleanup_orphaned_directories()?;
 
         // Phase 1: Clean up boxes that shouldn't persist
         // - remove-on-stop boxes (auto_delete): ephemeral, shouldn't survive restarts
@@ -2937,29 +4111,32 @@ impl RuntimeImpl {
 
         // Remove invalid boxes from database and cleanup their directories
         for box_id in &boxes_to_remove {
-            // Find the config to get box_home path
-            if let Some((config, _)) = persisted.iter().find(|(c, _)| &c.id == box_id) {
-                // Clean up box directory + binding symlink if they exist
-                config.sockets().remove();
-                if config.box_home.exists()
-                    && let Err(e) = std::fs::remove_dir_all(&config.box_home)
-                {
-                    tracing::warn!(
-                        box_id = %box_id,
-                        path = %config.box_home.display(),
-                        error = %e,
-                        "Failed to cleanup box directory during recovery"
-                    );
-                }
-            }
-
-            // Remove from database
             if let Err(e) = self.box_manager.remove_box(box_id) {
                 tracing::warn!(
                     box_id = %box_id,
                     error = %e,
                     "Failed to remove box from database during recovery cleanup"
                 );
+                continue;
+            }
+            if let Some((config, _)) = persisted.iter().find(|(c, _)| &c.id == box_id) {
+                config.sockets().remove();
+                match self
+                    .base_disk_mgr
+                    .store()
+                    .remove_all_refs_for_box(box_id.as_str())
+                {
+                    Ok(affected) => {
+                        self.cleanup_box_storage_exclusive(
+                            box_id.as_str(),
+                            &config.box_home,
+                            &affected,
+                        );
+                    }
+                    Err(error) => {
+                        tracing::warn!(%box_id, %error, "Keeping box directory after reference cleanup failed")
+                    }
+                }
             }
         }
 
@@ -2970,67 +4147,19 @@ impl RuntimeImpl {
             );
         }
 
-        // Phase 1.5: Recover any pending snapshots that were interrupted by a crash.
-        // Skip boxes that have a live shim, a pending/paused restore state, or a
-        // checkpoint directory (including unreadable ones) to avoid corrupting live disks.
-        {
-            let persisted_by_id: HashMap<&str, &BoxState> = persisted
-                .iter()
-                .map(|(config, state)| (config.id.as_str(), state))
-                .collect();
-            let boxes_dir = self.layout.boxes_dir();
-            if boxes_dir.exists()
-                && let Ok(entries) = std::fs::read_dir(&boxes_dir)
-            {
-                for entry in entries.flatten() {
-                    if !entry.file_type().map(|ft| ft.is_dir()).unwrap_or(false) {
-                        continue;
-                    }
-                    let path = entry.path();
-                    let name = entry.file_name();
-                    let name_str = name.to_string_lossy();
-                    let box_state = persisted_by_id.get(name_str.as_ref()).copied();
-                    if box_state.is_some_and(|state| {
-                        state.pending_memory_restore || state.status == BoxStatus::Paused
-                    }) {
-                        tracing::warn!(
-                            path = %path.display(),
-                            "Skipping pending snapshot recovery for box with pending/paused checkpoint state"
-                        );
-                        continue;
-                    }
-                    let expected_pid = box_state.and_then(|state| state.pid);
-                    let shim_state =
-                        PidFileReader::at(path.join("shim.pid")).inspect_for_pid(expected_pid);
-                    if !matches!(shim_state, crate::util::PausedShimState::Exited) {
-                        tracing::warn!(
-                            path = %path.display(),
-                            pid = ?expected_pid,
-                            ?shim_state,
-                            "Skipping pending snapshot recovery for box with live or unverified shim"
-                        );
-                        continue;
-                    }
-                    match BoxFilesystemLayout::checkpoint_dir_for(&path).try_exists() {
-                        Ok(false) => {
-                            crate::litebox::local_snapshot::recover_pending_snapshot(&path);
-                        }
-                        Ok(true) => {
-                            tracing::warn!(
-                                path = %path.display(),
-                                "Skipping pending snapshot recovery while checkpoint directory exists"
-                            );
-                        }
-                        Err(e) => {
-                            tracing::error!(
-                                path = %path.display(),
-                                error = %e,
-                                "Skipping pending snapshot recovery due to unreadable checkpoint directory"
-                            );
-                        }
-                    }
+        // A crash or a busy disk admission can interrupt deletion after the
+        // last ref was removed. Retry indexed clone bases before recovering
+        // snapshots, then revisit directories held by those bases.
+        match self.base_disk_mgr.store().unreferenced_clone_bases() {
+            Ok(bases) if !bases.is_empty() => {
+                for base in bases {
+                    self.base_disk_mgr
+                        .try_gc_base(base.id(), &self.layout.boxes_dir());
                 }
+                self.cleanup_orphaned_directories()?;
             }
+            Ok(_) => {}
+            Err(error) => tracing::warn!(%error, "Failed to find unreferenced clone bases"),
         }
 
         // Phase 2: Recover remaining valid boxes
@@ -3523,9 +4652,9 @@ impl RuntimeImpl {
         // Load all box IDs from database
         let db_box_ids: HashSet<String> = self
             .box_manager
-            .all_boxes(false)?
+            .all_box_configs()?
             .into_iter()
-            .map(|(cfg, _)| cfg.id.to_string())
+            .map(|cfg| cfg.id.to_string())
             .collect();
 
         // Find orphaned directories (exist on filesystem but not in DB)
@@ -3542,15 +4671,59 @@ impl RuntimeImpl {
 
         for orphan_id in orphaned {
             let orphan_dir = boxes_dir.join(orphan_id);
-            if crate::util::PidFileReader::at(orphan_dir.join("shim.pid"))
-                .live_shim()
-                .is_some()
-            {
+            if !matches!(
+                crate::util::PidFileReader::at(orphan_dir.join("shim.pid")).inspect_for_pid(None),
+                crate::util::PausedShimState::Exited
+            ) {
                 tracing::error!(
                     box_id = %orphan_id,
                     path = %orphan_dir.display(),
                     "Skipping orphaned directory removal because a live shim is recorded"
                 );
+                continue;
+            }
+            let referenced = match self
+                .base_disk_mgr
+                .external_backing_paths(&boxes_dir, &orphan_dir)
+            {
+                Ok(paths) => paths,
+                Err(error) => {
+                    tracing::warn!(box_id = %orphan_id, %error, "Keeping orphan directory after incomplete disk inspection");
+                    continue;
+                }
+            };
+            // A crash may have removed the box record before its references
+            // and active disk. Do not unlink a disk used by another chain.
+            let container = orphan_dir
+                .join("disks")
+                .join(crate::disk::constants::filenames::CONTAINER_DISK);
+            if let Ok(path) = container.canonicalize()
+                && !referenced.contains(&path)
+                && let Err(error) = std::fs::remove_file(&container)
+            {
+                tracing::warn!(box_id = %orphan_id, %error, "Keeping orphan after disk removal failed");
+                continue;
+            }
+            let store = self.base_disk_mgr.store();
+            let mut affected = match store.remove_all_refs_for_box(orphan_id) {
+                Ok(ids) => ids,
+                Err(error) => {
+                    tracing::warn!(box_id = %orphan_id, %error, "Keeping orphan after reference cleanup failed");
+                    continue;
+                }
+            };
+            match store.list_by_box(
+                orphan_id,
+                Some(crate::disk::base_disk::BaseDiskKind::CloneBase),
+            ) {
+                Ok(bases) => affected.extend(bases.into_iter().map(|base| base.id().clone())),
+                Err(error) => {
+                    tracing::warn!(box_id = %orphan_id, %error, "Keeping orphan after base lookup failed");
+                    continue;
+                }
+            }
+            self.cleanup_box_storage_exclusive(orphan_id, &orphan_dir, &affected);
+            if orphan_dir.exists() {
                 continue;
             }
             tracing::warn!(
@@ -3564,14 +4737,6 @@ impl RuntimeImpl {
                 orphan_dir.join(crate::runtime::layout::dirs::SOCKETS_DIR),
             )
             .remove();
-            if let Err(e) = std::fs::remove_dir_all(&orphan_dir) {
-                tracing::error!(
-                    box_id = %orphan_id,
-                    path = %orphan_dir.display(),
-                    error = %e,
-                    "Failed to remove orphaned box directory"
-                );
-            }
         }
 
         Ok(())
@@ -6117,6 +7282,8 @@ mod tests {
                 crate::volumes::VolumeReferenceMode::CanonicalId,
                 None,
                 None,
+                None,
+                None,
             )
             .await
             .unwrap();
@@ -6187,6 +7354,8 @@ mod tests {
                 crate::volumes::VolumeReferenceMode::CanonicalId,
                 None,
                 None,
+                None,
+                None,
             )
             .await
             .unwrap();
@@ -6220,6 +7389,8 @@ mod tests {
                 &mut config_a,
                 &mut state_a,
                 crate::volumes::VolumeReferenceMode::CanonicalId,
+                None,
+                None,
                 None,
                 None,
             )

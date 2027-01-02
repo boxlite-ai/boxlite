@@ -899,6 +899,51 @@ async fn test_online_clone_then_snapshot_preserves_original_data() {
 }
 
 #[tokio::test]
+async fn test_snapshot_box_removal_clone_survives_force_remove() {
+    let home = boxlite_test_utils::home::PerTestBoxHome::new();
+    let options = || BoxliteOptions {
+        home_dir: home.path.clone(),
+        image_registries: common::test_registries(),
+        ..Default::default()
+    };
+    let runtime = BoxliteRuntime::new(options()).unwrap();
+    let source = create_running_box(&runtime, "removal-source").await;
+    write_and_verify(&source, "/root/marker.txt", "snapshot-marker").await;
+    let source = stop_and_refresh(&runtime, source, "removal-source").await;
+    source
+        .snapshots()
+        .create(Default::default(), "s1")
+        .await
+        .unwrap();
+    let clone = source
+        .clone_box(Default::default(), Some("removal-clone".into()))
+        .await
+        .unwrap();
+    drop(clone);
+    runtime.remove("removal-source", true).await.unwrap();
+    drop(source);
+    runtime
+        .shutdown(Some(common::TEST_SHUTDOWN_TIMEOUT))
+        .await
+        .unwrap();
+    drop(runtime);
+
+    let runtime = BoxliteRuntime::new(options()).unwrap();
+    let clone = runtime.get("removal-clone").await.unwrap().unwrap();
+    clone.start().await.unwrap();
+    assert_eq!(
+        read_file(&clone, "/root/marker.txt").await,
+        "snapshot-marker"
+    );
+    clone.stop().await.unwrap();
+    runtime.remove("removal-clone", false).await.unwrap();
+    runtime
+        .shutdown(Some(common::TEST_SHUTDOWN_TIMEOUT))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
 async fn test_online_clone_data_survives_removing_intermediate_clone() {
     let home = boxlite_test_utils::home::PerTestBoxHome::new();
     let runtime = BoxliteRuntime::new(BoxliteOptions {

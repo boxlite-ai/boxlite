@@ -38,6 +38,7 @@ async fn fixture(runtime: &SharedRuntimeImpl, restore: bool) -> BoxImpl {
             restore.then(ContainerID::new),
             None,
             restore.then_some(true),
+            None,
         )
         .await
         .unwrap();
