@@ -39,7 +39,7 @@ const mocks = vi.hoisted(() => ({
     },
   },
   config: { billingApiUrl: '', webhooksEnabled: true as boolean | undefined },
-  organizations: { refreshOrganizations: async () => undefined },
+  organizations: { refreshOrganizations: vi.fn(async () => undefined) },
   selection: {
     selectedOrganization: { id: 'org-1', name: 'Acme' },
     organizationMembers: [{ userId: 'user-1', email: 'owner@example.com', role: 'owner', isDefaultForUser: true }],
@@ -309,6 +309,32 @@ describe('Organization settings', () => {
     expect([...actions].map((button) => button.textContent)).toEqual(['Test', '', 'Save'])
   })
 
+  it.each([
+    [10_000, undefined],
+    [13_000, 13],
+  ] as const)('blocks a second webhook test for %i ms after a 429', async (delay, retryAfterSeconds) => {
+    webhook.getWebhookCallback.mockResolvedValue({ data: initial })
+    webhook.testWebhookCallback
+      .mockRejectedValueOnce(new BoxliteError('Limited', { statusCode: 429, retryAfterSeconds }))
+      .mockResolvedValueOnce({ data: { testId: 'retry', status: 'success', httpStatus: 204 } })
+    await openCallbacks()
+    await sendTest()
+    expect(testSpinner()).toBeNull()
+    expect(callbackButton('Show').disabled).toBe(false)
+    expect(callbackButton('Remove callback').disabled).toBe(false)
+    await advanceDelivery(delay - 1)
+    await clickCallback('Test')
+    expect(webhook.testWebhookCallback).toHaveBeenCalledOnce()
+    expect(callbackButton('Test').disabled).toBe(true)
+    expect(webhook.getWebhookCallbackTest).not.toHaveBeenCalled()
+    await advanceDelivery(1)
+    expect(callbackButton('Test').disabled).toBe(false)
+    expect(webhook.testWebhookCallback).toHaveBeenCalledOnce()
+    await clickCallback('Test')
+    expect(webhook.testWebhookCallback).toHaveBeenCalledTimes(2)
+    expect(document.body.textContent).toContain('Test delivered · HTTP 204')
+  })
+
   it('keeps the spinner beside Test from submission through pending checks and prevents duplicate sends', async () => {
     const sending = Promise.withResolvers<unknown>()
     webhook.getWebhookCallback.mockResolvedValue({ data: initial })
@@ -553,6 +579,8 @@ describe('Organization settings', () => {
 
   it('opens General with metadata and loads members only after choosing Members', async () => {
     await renderPage()
+    expect(document.querySelector('h1')?.textContent).toBe('Organization settings')
+    expect(document.title).toBe('Organization settings · BoxLite')
     expect(document.querySelector<HTMLInputElement>('#organization-name')?.value).toBe('Acme')
     expect([...document.querySelectorAll('input')].some((input) => input.value === 'org-1')).toBe(true)
     expect(mocks.api.organizationsApi.listOrganizationInvitations).not.toHaveBeenCalled()
@@ -599,6 +627,18 @@ describe('Organization settings', () => {
     expect(screen.getByText('Personal Project')).toBeTruthy()
     expect(screen.getByRole('textbox', { name: 'Organization name' })).toHaveProperty('value', 'Personal Project')
     expect(screen.getByRole('button', { name: 'Save' })).toHaveProperty('disabled', true)
+  })
+
+  it('retries only the read when a confirmed rename cannot refresh', async () => {
+    mocks.organizations.refreshOrganizations.mockRejectedValueOnce(new Error('unavailable'))
+    await renderPage()
+    const name = screen.getByRole('textbox', { name: 'Organization name' })
+    act(() => fireEvent.change(name, { target: { value: 'New organization' } }))
+    await act(async () => screen.getByRole('button', { name: 'Save' }).click())
+    expect(screen.getByRole('button', { name: 'Save' })).toHaveProperty('disabled', true)
+    await act(async () => screen.getByRole('button', { name: 'Retry' }).click())
+    expect(mocks.organizations.refreshOrganizations).toHaveBeenCalledTimes(2)
+    expect(mocks.api.axiosInstance.patch).toHaveBeenCalledOnce()
   })
 
   it('shows a pending rename and disables editing until the request finishes', async () => {

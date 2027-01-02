@@ -2,16 +2,17 @@
 // SPDX-License-Identifier: AGPL-3.0
 
 import { NotFoundException, ValidationPipe } from '@nestjs/common'
+import type { Redis } from 'ioredis'
 import { randomUUID } from 'node:crypto'
 import { Readable } from 'node:stream'
 import { text } from 'node:stream/consumers'
 import { runInNewContext } from 'node:vm'
 import tar from 'tar-stream'
 import { DataSource } from 'typeorm'
-import type { AgentAccountsService } from '../agent-accounts/agent-accounts.service'
+import { AccountNotConnected, type AgentAccountsService } from '../agent-accounts/agent-accounts.service'
 import type { AgentKeysService } from '../agent-accounts/agent-keys.service'
 import { AddAgentKeys1798502400000 } from '../migrations/pre-deploy/1798502400000-add-agent-keys-migration'
-import type { AgentModelService } from '../agent-model/agent-model.service'
+import { AgentModelService } from '../agent-model/agent-model.service'
 import { AgentIndex } from '../boxlite-rest/agent-console'
 import type { BoxService } from '../box/services/box.service'
 import type { OrganizationAuthContext } from '../common/interfaces/auth-context.interface'
@@ -71,7 +72,12 @@ describeIfDatabase('agent starts (real PostgreSQL)', () => {
   const issueKey = jest.fn()
   let types: string[]
   let pairs: string[]
+  /** There for a ChatGPT account from a one-time code. */
+  let chatgptAccount: string | undefined
   const named = { prepare: jest.fn(), issue: jest.fn() }
+  const models = jest.fn(async (_: unknown, account: string) =>
+    account === 'bedrock' ? ['us.anthropic.claude-sonnet-5', 'openai.gpt-6'] : ['gpt-6', 'azure-gpt'],
+  )
   const instance = (url: string | undefined = 'https://api.example.com/api/agent-model/v1') =>
     new AgentStartsService(
       db,
@@ -80,12 +86,12 @@ describeIfDatabase('agent starts (real PostgreSQL)', () => {
         getOrThrow: () => url,
       } as unknown as TypedConfigService,
       {
-        models: async (_: unknown, account: string) =>
-          account === 'bedrock' ? ['us.anthropic.claude-sonnet-5', 'openai.gpt-6'] : ['gpt-6', 'azure-gpt'],
+        models,
         credential: async (_: unknown, account: string) => ({
           api: 'https://api.openai.com/v1',
           token: 'the-real-credential',
           fields: account === 'foundry' ? { resource: 'ana-ai', claude: 'gpt-6' } : undefined,
+          chatgptAccount,
         }),
       } as unknown as AgentAccountsService,
       { issueKey } as unknown as AgentModelService,
@@ -154,6 +160,7 @@ describeIfDatabase('agent starts (real PostgreSQL)', () => {
     on = () => undefined
     types = ['claude']
     pairs = []
+    chatgptAccount = undefined
     named.prepare.mockReset().mockResolvedValue({ api: 'unused', token: 'provider-secret' })
     named.issue.mockReset().mockResolvedValue('bkn_box-key')
     await db.query('TRUNCATE box, agent_start, console_agent, agent_account, organization_user CASCADE')
@@ -163,6 +170,14 @@ describeIfDatabase('agent starts (real PostgreSQL)', () => {
       if (!deleted) throw new NotFoundException()
     })
     service = instance()
+  })
+
+  it('starts only Codex on a ChatGPT account from a one-time code', async () => {
+    const openCode: StartInput = { ...task, agent: 'opencode', account: 'chatgpt', model: 'openai/gpt-6' }
+    expect((await ended((await service.start(ana, openCode)).id)).phase).toBe('done')
+    chatgptAccount = 'acct-ana'
+    await expect(service.start(ana, openCode)).rejects.toMatchObject({ status: 409 })
+    expect((await ended((await service.start(ana, { ...task, account: 'chatgpt' })).id)).phase).toBe('done')
   })
 
   it('makes a Box, sets up the agent and gives it the task', async () => {
@@ -372,18 +387,137 @@ describeIfDatabase('agent starts (real PostgreSQL)', () => {
   })
 
   it.each([
+    ['codex', 'codex-cli'],
     ['gemini', 'google'],
     ['muse', 'muse-plan'],
   ] as const)('prepares %s for an in-Box sign-in with the requested repository', async (agent, type) => {
     await expect(service.open(ana, agent)).rejects.toMatchObject({ status: 503 })
+    expect(calls).toHaveLength(0)
     types = [type]
-    const { id } = await service.open(ana, agent, task)
+    const options = { task: task.task, repository: task.repository }
+    const { id } = await service.open(ana, agent, options)
     expect(await ended(id)).toMatchObject({ task: task.task, agent_id: 'terminal', phase: 'done' })
     expect(scriptOf(calls[calls.length - 1])).toContain('git clone')
     expect(calls[3].body.toString()).toContain(task.task)
     expect(issueKey).not.toHaveBeenCalled()
     await db.query('INSERT INTO organization_user VALUES ($1,$2)', [org, 'ben'])
-    await expect(service.open(ana, agent, task)).rejects.toMatchObject({ status: 409 })
+    await expect(service.open(ana, agent, options)).rejects.toMatchObject({ status: 409 })
+    expect(made).toBe(1)
+  })
+
+  describe('a terminal with a personal dashboard connection', () => {
+    const selection = { account: 'chatgpt', model: 'gpt-6' } as const
+    beforeEach(async () => {
+      types = ['codex-cli', 'claude']
+      await db.query(
+        `INSERT INTO agent_account (org_id, user_id, provider, credential, status)
+         VALUES ($1, 'ana', 'chatgpt', 'sealed', 'connected')`,
+        [org],
+      )
+      const relay = new AgentModelService(
+        db,
+        {} as Redis,
+        {} as AgentAccountsService,
+        {} as BoxService,
+        {} as AgentKeysService,
+      )
+      issueKey.mockImplementation(relay.issueKey.bind(relay))
+    })
+
+    it('opens Codex on an account from a one-time code', async () => {
+      chatgptAccount = 'acct-ana'
+      const { id } = await service.open(ana, 'codex', selection)
+      expect(await ended(id)).toMatchObject({ phase: 'done', agent_id: 'terminal' })
+      expect(issueKey).toHaveBeenCalledWith(ana, 'box-1', 'chatgpt')
+    })
+
+    it('uses one private Box grant and lists the terminal once, including after disconnect', async () => {
+      const { id } = await service.open(ana, 'codex', { ...selection, repository: task.repository })
+      expect(await ended(id)).toMatchObject({ phase: 'done', agent_id: 'terminal' })
+      expect(issueKey).toHaveBeenCalledWith(ana, 'box-1', 'chatgpt')
+      expect(calls.some((c) => c.path.includes('/agents'))).toBe(false)
+      expect(await db.query('SELECT box_id FROM agent_terminal')).toEqual([{ box_id: 'box-1' }])
+      const files: Record<string, string> = {}
+      const extract = tar.extract()
+      Readable.from(calls.find((c) => c.method === 'PUT')?.body).pipe(extract)
+      for await (const entry of extract) files[entry.header.name] = await text(entry)
+      expect(files['.boxlite-agent/model-key']).toMatch(/^blm_/)
+      expect(files['.boxlite-agent/task']).toBeUndefined()
+      expect(JSON.stringify(files)).not.toContain('the-real-credential')
+      const list = async (user: string) => (await new AgentIndex(db).list(org, user)).items
+      expect(await list('ana')).toMatchObject([
+        { box_id: 'box-1', account: 'chatgpt', agent_id: 'terminal', key_revoked: false, repository: task.repository },
+      ])
+      expect(await list('ben')).toMatchObject([{ account: null }])
+      await db.query('DELETE FROM agent_account')
+      expect(await list('ana')).toMatchObject([{ account: 'chatgpt', key_revoked: true }])
+    })
+
+    it('refuses an incompatible, stale or disabled choice before creating a Box', async () => {
+      await expect(service.open(ana, 'claude', selection)).rejects.toMatchObject({ status: 400 })
+      await expect(service.open(ana, 'codex', { ...selection, model: 'gone' })).rejects.toMatchObject({ status: 409 })
+      await expect(instance('').open(ana, 'codex', selection)).rejects.toMatchObject({ status: 503 })
+      models.mockRejectedValueOnce(new AccountNotConnected())
+      await expect(service.open(ana, 'codex', selection)).rejects.toThrow(AccountNotConnected)
+      types = []
+      await expect(service.open(ana, 'codex', selection)).rejects.toMatchObject({ status: 503 })
+      expect(calls).toEqual([])
+    })
+
+    it('checks membership again before issuing a grant', async () => {
+      const { paused, go } = pauseAt((c) => c.path === '/boxes')
+      const { id } = await service.open(ana, 'codex', selection)
+      await paused
+      await db.query('INSERT INTO organization_user VALUES ($1,$2)', [org, 'ben'])
+      go()
+      expect((await ended(id)).error).toContain('only member')
+      expect(issueKey).not.toHaveBeenCalled()
+      expect(await boxes()).toBe(0)
+    })
+
+    it('discards the Box when the person disconnects before key issuance', async () => {
+      const { paused, go } = pauseAt((c) => c.path.endsWith('/exec'))
+      const { id } = await service.open(ana, 'codex', selection)
+      await paused
+      await db.query('DELETE FROM agent_account')
+      go()
+      expect((await ended(id)).error).toContain('Connect it again')
+      expect(issueKey).toHaveBeenCalledTimes(1)
+      expect(await db.query('SELECT 1 FROM agent_model_key')).toEqual([])
+      expect(calls.some((c) => c.method === 'PUT')).toBe(false)
+      expect(await boxes()).toBe(0)
+    })
+  })
+
+  it('opens the mounted Codex CLI in a personal terminal without a relay key or managed chat', async () => {
+    types = ['codex-cli']
+    const { id } = await service.open(ana, 'codex')
+    expect(await ended(id)).toMatchObject({ phase: 'done', agent: 'codex', agent_id: 'terminal' })
+    expect(calls[0].body).toMatchObject({ auto_stop: 8 * 60 * 60, auto_resume: false })
+    expect(calls[1].body.args).toEqual(expect.arrayContaining(['test -x "$1"', '/opt/boxlite/agents/codex/bin/codex']))
+    expect(scriptOf(calls[2])).toContain('tmux')
+    expect(calls.some(({ path }) => path.includes('/agents'))).toBe(false)
+    expect(issueKey).not.toHaveBeenCalled()
+    expect(named.issue).not.toHaveBeenCalled()
+    expect((await new AgentIndex(db).list(org, 'ana')).items).toMatchObject([
+      { box_id: 'box-1', agent_id: 'terminal', provider: 'codex', account: null },
+    ])
+  })
+
+  it('cleans up a personal Box if the Runner did not mount Codex', async () => {
+    types = ['codex-cli']
+    on = async (call) =>
+      scriptOf(call).includes('/opt/boxlite/agents/codex/bin/codex')
+        ? { status: 200, json: { exit_code: 1 } }
+        : undefined
+    const { id } = await service.open(ana, 'codex')
+    expect(await ended(id)).toMatchObject({
+      phase: 'install',
+      error: 'This Box did not get the agent program. Try again later.',
+    })
+    expect(calls).toHaveLength(2)
+    await service.cleanUp()
+    expect(await boxes()).toBe(0)
   })
 
   it('does not start Codex on an account it cannot use', async () => {
@@ -629,8 +763,8 @@ describe('which program a person can open', () => {
   const check = (agent: unknown) =>
     new ValidationPipe({ transform: true }).transform({ agent }, { type: 'body', metatype: OpenTerminalInput })
   it('takes only personal terminal programs', async () => {
-    for (const agent of ['claude', 'gemini', 'muse']) await expect(check(agent)).resolves.toEqual({ agent })
-    for (const agent of ['codex', 'pi', 'grok-build', 'constructor', undefined])
+    for (const agent of ['claude', 'codex', 'gemini', 'muse']) await expect(check(agent)).resolves.toEqual({ agent })
+    for (const agent of ['codex-cli', 'pi', 'grok-build', 'constructor', undefined])
       await expect(check(agent)).rejects.toMatchObject({ status: 400 })
   })
 })
@@ -657,6 +791,7 @@ describe('what a start accepts', () => {
     { fallback_ids: Array.from({ length: 5 }, () => randomUUID()) },
     { agent: 'constructor' },
     { account: 'copilot' },
+    { account: 'codex-cli' },
     { model: 1 },
     { repository: 'a' },
     { repository: 'a/..' },

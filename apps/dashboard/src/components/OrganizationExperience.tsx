@@ -256,6 +256,7 @@ export function OrganizationSwitcher() {
   const { organizations } = useOrganizations()
   const { pathname, search } = useLocation()
   const destination = organizationSwitchPath(pathname, search)
+  const [showId, setShowId] = useState(false)
   const [open, setOpen] = useState(false)
   const [busy, setBusy] = useState(false)
   const titleId = useId()
@@ -263,11 +264,18 @@ export function OrganizationSwitcher() {
   return (
     <div className="workspace-organization">
       {organizations.length < 2 ? (
-        <Tooltip>
-          <TooltipTrigger asChild>
-            <span tabIndex={0} className="truncate rounded-control text-meta font-medium">
-              {selectedOrganization.name}
-            </span>
+        <Tooltip open={showId} onOpenChange={setShowId}>
+          <TooltipTrigger
+            type="button"
+            aria-label={`Organization ID for ${selectedOrganization.name}`}
+            className="h-6 max-w-full truncate rounded-control text-meta font-medium focus-visible:outline focus-visible:outline-2 focus-visible:outline-ring"
+            onClick={(event) => {
+              // Radix dismisses on click, but touch users cannot hover to reveal the ID.
+              event.preventDefault()
+              setShowId(true)
+            }}
+          >
+            {selectedOrganization.name}
           </TooltipTrigger>
           <TooltipContent
             align="start"

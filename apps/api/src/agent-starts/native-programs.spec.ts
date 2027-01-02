@@ -2,9 +2,10 @@
 // SPDX-License-Identifier: AGPL-3.0
 
 import { spawnSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
+import { PROGRAMS } from './agent-settings'
 import { prepareNative } from './native-programs'
 import { INSTALL_PROGRAM, INSTALL_TMUX, programArgs, TERMINAL_PROGRAMS } from './terminal-programs'
 
@@ -15,6 +16,7 @@ const relay = {
   model: 'example-model',
 }
 const base = '.boxlite-agent'
+const linked = { ...relay, agent: 'codex', provider: 'chatgpt', format: 'responses' } as const
 
 describe('a native agent in a terminal', () => {
   let home: string
@@ -35,6 +37,14 @@ fi
 printf '%s\\0' "$@"
 if [ "\${1:-}" = exec ]; then
   printf '%s\\0' "$(cat "$3")"
+fi
+if [ "\${1:-}" = --no-daemon ]; then
+  test "$CODEX_HOME" = "$HOME/.codex" && test -d "$CODEX_HOME" || exit 43
+  if [ ! -f "$HOME/quit" ]; then
+    mkdir -p "$CODEX_HOME/sessions/2026/12/31"
+    : > "$CODEX_HOME/sessions/2026/12/31/rollout-test.jsonl"
+  fi
+  exit 0
 fi
 if [ ! -f "$HOME/quit" ]; then
   for name in .claude/projects/-workspace/conversation .local/share/muse/sessions/2026/12/28/id/session; do
@@ -57,11 +67,15 @@ fi
     expect(spawnSync('sh', ['-n', join(folder, 'open')]).status).toBe(0)
   }
 
-  const run = () => {
-    const { status, stderr, stdout } = spawnSync('/bin/sh', ['-eu', join(folder, 'run'), folder, program], {
+  const launch = (bootHome: string) =>
+    spawnSync('/bin/sh', ['-eu', join(folder, 'run'), folder, program], {
+      cwd: home,
       encoding: 'utf8',
-      env: { HOME: home, PATH: process.env.PATH },
+      env: { HOME: bootHome, PATH: process.env.PATH },
     })
+
+  const run = (bootHome = home) => {
+    const { status, stderr, stdout } = launch(bootHome)
     expect({ status, stderr }).toEqual({ status: 0, stderr: '' })
     return stdout.split('\0').slice(0, -1)
   }
@@ -185,8 +199,95 @@ fi
     },
   )
 
+  it.each(['login', '--help', 'Explain "this"\n$(touch injected) and `exit 3`'])(
+    'keeps the Codex prompt %j through cancelled setup, then resumes without replay',
+    async (task) => {
+      save(await prepareNative({ agent: 'codex', cwd: '/workspace', task }, jest.fn()))
+      const quit = join(home, 'quit')
+      writeFileSync(quit, '')
+      const args = ['--no-daemon', '--', task.includes(' ') ? task : ` ${task}`]
+      expect(run()).toEqual(args)
+      rmSync(quit)
+      expect(run()).toEqual(args)
+      expect(existsSync(join(home, 'injected'))).toBe(false)
+      expect(run(join(home, 'wake'))).toEqual(['--no-daemon'])
+      expect(run()).toEqual(['--no-daemon', 'resume', '--last'])
+      rmSync(join(home, '.codex/sessions'), { recursive: true })
+      expect(run()).toEqual(['--no-daemon'])
+    },
+  )
+
+  it('retires the initial Codex prompt even when the user archived the only session', async () => {
+    save(await prepareNative({ agent: 'codex', cwd: '/workspace', task: 'Explain it' }, jest.fn()))
+    expect(run()).toEqual(['--no-daemon', '--', 'Explain it'])
+    renameSync(join(home, '.codex/sessions/2026/12/31'), join(home, '.codex/archived_sessions'))
+    expect(run()).toEqual(['--no-daemon', 'resume', '--last'])
+  })
+
+  it('opens the mounted Codex CLI without a task and resumes a conversation started there', async () => {
+    const install = jest.fn()
+    const files = await prepareNative({ agent: 'codex', cwd: '/workspace' }, install)
+    expect(install.mock.calls).toEqual([[INSTALL_TMUX, []]])
+    expect(files[`${base}/open`]).toContain(PROGRAMS.codex)
+    expect(files[`${base}/open`]).toContain('export HOME=/dev/shm/agent')
+    expect(files[`${base}/model-key`]).toBeUndefined()
+    save(files)
+    expect(run()).toEqual(['--no-daemon'])
+    expect(run()).toEqual(['--no-daemon', 'resume', '--last'])
+  })
+
+  it('restores the linked Codex model after sleep without replaying a task or persisting CLI history', async () => {
+    const install = jest.fn()
+    const files = await prepareNative({ ...linked, task: 'Explain it' }, install)
+    expect(install.mock.calls).toEqual([[INSTALL_TMUX, []]])
+    const { [`${base}/model-key`]: key, ...rest } = files
+    expect(key).toBe(relay.key)
+    expect(JSON.stringify(rest)).not.toContain(relay.key)
+    expect(files[`${base}/open`]).toContain('export HOME=/dev/shm/agent')
+    save(files)
+    const boot = join(home, 'boot')
+    expect(run(boot)).toEqual(['--no-daemon', '--', 'Explain it'])
+    const config = readFileSync(join(boot, '.codex/config.toml'), 'utf8')
+    expect(config).toContain(`model = "${relay.model}"`)
+    expect(config).toContain(`base_url = "${relay.url}"`)
+    expect(config).toContain('wire_api = "responses"')
+    expect(config).toContain(
+      '[model_providers.boxlite.auth]\ncommand = "cat"\nargs = ["/home/boxlite/.boxlite-agent/model-key"]',
+    )
+    expect(run(boot)).toEqual(['--no-daemon', 'resume', '--last'])
+    const wake = join(home, 'wake')
+    expect(run(wake)).toEqual(['--no-daemon'])
+    expect(readFileSync(join(wake, '.codex/config.toml'), 'utf8')).toBe(config)
+    expect(existsSync(join(home, '.codex'))).toBe(false)
+  })
+
+  it.each([
+    ['model-key', undefined],
+    ['codex.toml', undefined],
+    ['codex.toml', 'model = "example-model"'],
+  ] as const)(
+    'stops before launching Codex or consuming the task if %s is missing or incomplete',
+    async (name, value) => {
+      save(await prepareNative({ ...linked, task: 'Explain it' }, jest.fn()))
+      const path = join(folder, name)
+      if (value === undefined) rmSync(path)
+      else writeFileSync(path, value)
+      const { status, stdout } = launch(join(home, 'boot'))
+      expect(status).not.toBe(0)
+      expect(stdout).toBe('')
+      expect(readFileSync(join(folder, 'task'), 'utf8')).toBe('Explain it')
+    },
+  )
+
   it.each([
     { agent: 'pi', cwd: '/workspace' },
+    { agent: 'codex', ...relay, format: 'responses' },
+    { agent: 'codex', cwd: '/workspace', provider: 'chatgpt' },
+    { ...linked, provider: 'openai' },
+    { ...linked, format: 'chat' },
+    { ...linked, key: '' },
+    { ...linked, model: 'gpt\ninvalid' },
+    { ...linked, url: 'https://example.com' },
     { agent: 'pi', ...relay, format: 'chat', model: '--help' },
     { agent: 'claude', ...relay, format: 'chat' },
     { agent: 'gemini', ...relay, format: 'messages' },

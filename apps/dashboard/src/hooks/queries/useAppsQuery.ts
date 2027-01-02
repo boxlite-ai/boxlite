@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
+import { useRetryAfter } from '@/hooks/useRetryAfter'
 import { useAppsScope } from '@/lib/apps/client'
 import {
   RELEASE_IN_PROGRESS,
@@ -30,13 +31,15 @@ const LIVE_MS = 1500
 
 export function useAppsQuery() {
   const { client: appsClient, organizationId, canRead } = useAppsScope()
-  return useQuery<AppSummary[]>({
+  const { waiting, run } = useRetryAfter('apps-list', organizationId)
+  const query = useQuery<AppSummary[]>({
     queryKey: queryKeys.apps.list(organizationId),
-    enabled: !!organizationId && canRead,
-    queryFn: async () => (await appsClient.get<AppSummary[]>('/apps')).data,
+    enabled: !!organizationId && canRead && !waiting,
+    queryFn: () => run(async () => (await appsClient.get<AppSummary[]>('/apps')).data),
     // A deployment started by an agent shows up without a reload, and is followed while it runs.
     refetchInterval: (query) => (query.state.data?.some((app) => app.progress) ? 2000 : 10_000),
   })
+  return { ...query, waiting }
 }
 
 /** The environment the app page shows, from ?env= (main when absent). */
@@ -50,6 +53,8 @@ export function useAppQuery(appId: string) {
   const env = useAppEnv()
   return useQuery<AppDetail>({
     queryKey: queryKeys.apps.detail(organizationId, appId, env),
+    // Mutations target the URL environment, so never render another environment's controls here.
+    placeholderData: undefined,
     queryFn: async () =>
       (await appsClient.get<AppDetail>(`/apps/${encodeURIComponent(appId)}/view`, { params: { env } })).data,
     enabled: !!appId && !!organizationId && canRead,

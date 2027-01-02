@@ -514,7 +514,7 @@ A model account that one person connected for their own agents in one organizati
 
 Two small tables serve the ChatGPT sign-in:
 
-- `agent_account_attempt` holds a sign-in under way: `state_hash` (key), `org_id`, `user_id`, the encrypted `attempt` and `expires_at`.
+- `agent_account_attempt` holds a sign-in under way: `state_hash` (key), `org_id`, `user_id`, the encrypted `attempt` and `expires_at`. A one-time code has one row per person and organization, which also keeps why the last one failed.
 - `agent_account_host` holds one row, the `id` by which OpenAI knows this installation.
 
 ### `audit_log`
@@ -743,8 +743,9 @@ Both are null for agents made another way.
 
 ### `agent_terminal`
 
-Marks a Box whose agent holds one person's [own sign-in](../../../../apps/api/README.md#agents-with-their-own-sign-in).
+Marks a [private terminal](../../../../apps/api/README.md#agents-with-their-own-sign-in) before the program runs or receives a relay key.
 Such a Box runs only while its organization has one member.
+For a terminal linked to ChatGPT, the Dashboard reads account and revocation details through `console_agent` and lists the terminal once.
 
 | Column | Type | Notes |
 | ------ | ---- | ----- |

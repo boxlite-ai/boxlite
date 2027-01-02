@@ -870,6 +870,21 @@ Two limits worth knowing before reading a green dev run as proof:
   Cases that grade a *negative* on stdout — "the secret is not in this dump" —
   carry a sentinel so an empty stream fails instead of passing.
 
+### Repeated stops and tunnel responses
+
+After a Box reaches `stopped`, repeating the stop returns the same Box without starting another job.
+A stop still in progress can return 409.
+
+| Completed stop | Expected response |
+| --- | --- |
+| [Hosted endpoint](../api/src/boxlite-rest/boxlite-box.controller.ts) | The cloud test checks 201, the same Box ID and `stopped` |
+| Local [`boxlite serve`](../../src/cli/src/commands/serve/handlers/boxes.rs) | 200 as specified by [OpenAPI](../../openapi/box.openapi.yaml) |
+
+The Python and Node tunnel probes check the entire response body, including the marker and 2 MiB of payload on `/large` and `/slow`.
+
+For example, `GET /slow: declared=2097176 received=8192` means 8,192 body bytes arrived before the read failed.
+Headers are excluded from that count. Until the header terminator arrives, the probes report `declared=unknown received=0`.
+
 ### Known-broken on a cloud stage
 
 Tunnel HTTP exchanges read the complete Content-Length response. Only the

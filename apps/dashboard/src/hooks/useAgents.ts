@@ -84,7 +84,10 @@ export function useAgentList(enabled = true) {
         ? undefined
         : entries?.map((entry) => ({
             ...entry,
-            ...agentStatus(entry.box_state, statuses.data?.[entry.agent_id]),
+            // Terminal agents have no chat status endpoint to query.
+            ...(entry.agent_id === 'terminal'
+              ? { status: 'idle' as const, need: undefined }
+              : agentStatus(entry.box_state, statuses.data?.[entry.agent_id])),
           })),
     [entries, statuses.data, statuses.isLoading],
   )

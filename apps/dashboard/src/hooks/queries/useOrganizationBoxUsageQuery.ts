@@ -6,7 +6,7 @@
 import { useApi } from '@/hooks/useApi'
 import { queryKeys } from '@/hooks/queries/queryKeys'
 import { OrganizationUsageDto } from '@boxlite-ai/api-client'
-import { keepPreviousData, useQuery } from '@tanstack/react-query'
+import { useQuery } from '@tanstack/react-query'
 
 export interface OrganizationBoxUsageQueryParams {
   organizationId: string
@@ -40,8 +40,7 @@ export function useOrganizationBoxUsageQuery({
       return response.data
     },
     enabled: Boolean(enabled && organizationId),
-    // Keeps the card on the previous page/range while the next one loads.
-    placeholderData: keepPreviousData,
+    placeholderData: undefined,
     staleTime: 60_000,
   })
 }

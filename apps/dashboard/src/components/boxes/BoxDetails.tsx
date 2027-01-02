@@ -14,6 +14,7 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
 } from '@/components/ui/alert-dialog'
+import { BackLink } from '@/components/BackLink'
 import { Button } from '@/components/ui/button'
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from '@/components/ui/dropdown-menu'
 import { RoutePath } from '@/enums/RoutePath'
@@ -36,23 +37,12 @@ import {
 import { isRecoverable, isStartable, isStoppable, isTransitioning } from '@/lib/utils/box'
 import { OrganizationRolePermissionsEnum, OrganizationUserRoleEnum } from '@boxlite-ai/api-client'
 import { isAxiosError } from 'axios'
-import {
-  ArrowLeft,
-  Check,
-  Container,
-  Copy,
-  MoreVertical,
-  Play,
-  RefreshCw,
-  RotateCcw,
-  Square,
-  Trash2,
-} from '@/components/ui/icon'
+import { Check, Container, Copy, MoreVertical, Play, RefreshCw, RotateCcw, Square, Trash2 } from '@/components/ui/icon'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useAuth } from 'react-oidc-context'
 import { Link, useLocation, useNavigate, useNavigationType, useParams, useSearchParams } from 'react-router-dom'
 import { usePageTitle } from '@/hooks/usePageTitle'
-import { copyToClipboard } from '@/lib/copy-text'
+import { useCopyToClipboard } from '@/hooks/useCopyToClipboard'
 import { toast } from 'sonner'
 import { BoxOverview } from './BoxOverview'
 import { BoxTerminalSession } from './BoxTerminalSession'
@@ -102,7 +92,7 @@ function BoxDetailsPage({ page }: { page: BoxView }) {
   const [startFailed, setStartFailed] = useState(false)
   const [startInProgress, setStartInProgress] = useState(false)
   const [onboardingProgress, setOnboardingProgress] = useState<OnboardingProgress>(() => readOnboardingProgress(userId))
-  const [copiedName, setCopiedName] = useState(false)
+  const [copiedName, copy] = useCopyToClipboard({ timeout: 1300 })
   const [refreshSignal, setRefreshSignal] = useState(0)
   const [sshStatusContainer, setSshStatusContainer] = useState<HTMLDivElement | null>(null)
   const refreshRef = useRef<HTMLSpanElement>(null)
@@ -228,16 +218,6 @@ function BoxDetailsPage({ page }: { page: BoxView }) {
     }
   }
 
-  const copyName = async () => {
-    if (!box) return
-    if (!(await copyToClipboard(getBoxDisplayName(box)))) {
-      toast.error('Could not copy to clipboard')
-      return
-    }
-    setCopiedName(true)
-    setTimeout(() => setCopiedName(false), 1300)
-  }
-
   return (
     <div
       className={cn(
@@ -252,26 +232,19 @@ function BoxDetailsPage({ page }: { page: BoxView }) {
             : 'min-h-[var(--app-content-height,calc(100dvh_-_60px))]',
       )}
     >
-      <Link
-        to={RoutePath.BOXES}
-        className="inline-flex min-h-6 w-fit flex-none items-center gap-2 text-meta text-muted-foreground hover:text-foreground"
-      >
-        <ArrowLeft className="size-3.5" aria-hidden="true" />
-        Boxes
-      </Link>
+      <BackLink to={RoutePath.BOXES}>Boxes</BackLink>
 
       {isNotFound ? (
         <div className="flex flex-1 flex-col items-center justify-center gap-3 text-center text-muted-foreground">
           <Container className="size-8" strokeWidth={1.3} />
           <div className="text-foreground">Box not found</div>
           <div className="text-meta">Are you sure you&apos;re in the right organization?</div>
-          <button
-            type="button"
-            onClick={() => navigate(RoutePath.BOXES)}
+          <Link
+            to={RoutePath.BOXES}
             className="mt-2 border border-border px-4 py-2 text-body transition-colors hover:bg-card"
           >
             Back to Boxes
-          </button>
+          </Link>
         </div>
       ) : isLoading || !box ? (
         <div className="flex flex-1 items-center justify-center gap-2 text-muted-foreground">
@@ -304,12 +277,16 @@ function BoxDetailsPage({ page }: { page: BoxView }) {
                 </h1>
                 <button
                   type="button"
-                  onClick={copyName}
+                  onClick={() => void copy(getBoxDisplayName(box))}
                   title="Copy name"
                   aria-label="Copy name"
                   className="inline-flex size-6 shrink-0 items-center justify-center text-muted-foreground hover:text-foreground"
                 >
-                  {copiedName ? <Check className="size-[15px] text-success" /> : <Copy className="size-[15px]" />}
+                  {copiedName === getBoxDisplayName(box) ? (
+                    <Check className="size-[15px] text-success" />
+                  ) : (
+                    <Copy className="size-[15px]" />
+                  )}
                 </button>
               </div>
               <span className="shrink-0">
@@ -425,10 +402,10 @@ function BoxDetailsPage({ page }: { page: BoxView }) {
       <AlertDialog open={deleteDialogOpen} onOpenChange={setDeleteDialogOpen}>
         <AlertDialogContent>
           <AlertDialogHeader>
-            <AlertDialogTitle>Delete Box</AlertDialogTitle>
-            <AlertDialogDescription>
-              Are you sure you want to delete this box? This action cannot be undone.
-            </AlertDialogDescription>
+            <AlertDialogTitle className="[overflow-wrap:anywhere]">
+              Delete Box {box && getBoxDisplayName(box)}?
+            </AlertDialogTitle>
+            <AlertDialogDescription>This action cannot be undone.</AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
             <AlertDialogCancel disabled={deleteMutation.isPending}>Cancel</AlertDialogCancel>

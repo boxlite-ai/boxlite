@@ -6,6 +6,7 @@
 
 import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
+import { within } from '@testing-library/dom'
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { BoxliteError } from '@/api/errors'
 import type { IBuffer, ILink, ILinkProvider } from '@xterm/xterm'
@@ -23,6 +24,9 @@ const mocks = vi.hoisted(() => ({
   clear: vi.fn(),
   dispose: vi.fn(),
   bottom: vi.fn(),
+  scrollLines: vi.fn(),
+  scrollToLine: vi.fn(),
+  modes: { mouseTrackingMode: 'none' },
   options: { fontSize: 13, disableStdin: false, fontFamily: '' },
   input: undefined as ((data: string) => void) | undefined,
   resized: undefined as (() => void) | undefined,
@@ -53,14 +57,27 @@ vi.mock('@xterm/xterm', () => ({
     }
     cols = 80
     rows = 24
+    modes = mocks.modes
+    scrollLines = mocks.scrollLines
+    scrollToLine = mocks.scrollToLine
+    textarea = document.createElement('textarea')
     loadAddon() {}
     open(container: HTMLElement) {
       const screen = document.createElement('div')
       screen.dataset.testid = 'terminal-screen'
+      screen.className = 'xterm-screen'
+      screen.appendChild(this.textarea)
       container.appendChild(screen)
     }
     focus() {
       mocks.focus()
+      this.textarea.focus()
+    }
+    blur() {
+      this.textarea.blur()
+    }
+    input(data: string) {
+      mocks.input?.(data)
     }
     write(data: unknown) {
       mocks.write(data)
@@ -135,6 +152,8 @@ describe('BoxTerminal', () => {
 
   beforeEach(() => {
     vi.clearAllMocks()
+    mocks.buffer = undefined
+    mocks.modes.mouseTrackingMode = 'none'
     vi.stubGlobal('WebSocket', Object.assign(FakeSocket, { OPEN: 1 }))
     Object.defineProperty(document, 'fonts', { configurable: true, value: { ready: Promise.resolve() } })
     frames = new Map()
@@ -676,9 +695,180 @@ describe('BoxTerminal', () => {
     expect(mocks.dispose).not.toHaveBeenCalled()
   })
 
+  describe('touch scrollback', () => {
+    let screen: HTMLElement
+    function touch(type: string, y: number, x = 10, fingers = 1) {
+      const touches = Array.from({ length: fingers }, () => ({ clientX: x, clientY: y }))
+      const event = Object.assign(new Event(type, { bubbles: true, cancelable: true }), { touches })
+      screen.dispatchEvent(event)
+      return event.defaultPrevented
+    }
+
+    beforeEach(async () => {
+      mocks.scrollLines.mockReset()
+      mocks.buffer = { type: 'normal', baseY: 40, viewportY: 20 } as IBuffer
+      render()
+      await settle()
+      open()
+      screen = within(container).getByTestId('terminal-screen')
+      Object.defineProperty(screen, 'clientHeight', { configurable: true, value: 18 * 24 })
+    })
+
+    it('accumulates small moves in both directions and releases interrupted drags', () => {
+      const buffer = { type: 'normal', baseY: 40, viewportY: 20 }
+      mocks.buffer = buffer as IBuffer
+      mocks.scrollLines.mockImplementation((rows: number) => {
+        buffer.viewportY += rows
+      })
+      expect(touch('touchstart', 100)).toBe(false)
+      expect(touch('touchmove', 110)).toBe(true)
+      expect(mocks.scrollLines).not.toHaveBeenCalled()
+      touch('touchmove', 120)
+      touch('touchmove', 137)
+      touch('touchmove', 100)
+      expect(mocks.scrollLines.mock.calls).toEqual([[-1], [-1], [2]])
+      expect(mocks.scrollToLine).not.toHaveBeenCalled()
+
+      expect(touch('touchstart', 110, 10, 2)).toBe(false)
+      expect(touch('touchmove', 150)).toBe(false)
+      touch('touchstart', 100)
+      touch('touchcancel', 100, 10, 0)
+      expect(touch('touchmove', 150)).toBe(false)
+      expect(mocks.scrollLines).toHaveBeenCalledTimes(3)
+    })
+
+    it('leaves other gestures to the browser and mouse-aware programs alone', () => {
+      const viewport = Object.assign(new EventTarget(), { scale: 1 })
+      vi.stubGlobal('visualViewport', viewport)
+      touch('touchstart', 100)
+      expect(touch('touchmove', 110, 80)).toBe(false)
+      expect(touch('touchmove', 160)).toBe(false)
+      touch('touchstart', 100)
+      viewport.scale = 1.5
+      expect(touch('touchmove', 160)).toBe(false)
+      viewport.scale = 1
+      mocks.modes.mouseTrackingMode = 'drag'
+      touch('touchstart', 100)
+      expect(touch('touchmove', 160)).toBe(false)
+      mocks.modes.mouseTrackingMode = 'none'
+      for (const [viewportY, y] of [
+        [0, 150],
+        [40, 50],
+      ] as const) {
+        mocks.buffer = { type: 'normal', baseY: 40, viewportY } as IBuffer
+        touch('touchstart', 100)
+        expect(touch('touchmove', y)).toBe(false)
+      }
+      expect(mocks.scrollLines).not.toHaveBeenCalled()
+      // A stale viewport offset after a resize can move xterm to the wrong row.
+      touch('touchstart', 100)
+      expect(touch('touchmove', 150)).toBe(true)
+      expect(mocks.scrollLines).toHaveBeenCalledWith(-2)
+      expect(mocks.scrollToLine).toHaveBeenCalledWith(38)
+      Object.defineProperty(screen, 'clientHeight', { value: 0 })
+      touch('touchstart', 100)
+      expect(touch('touchmove', 150)).toBe(false)
+    })
+  })
+
+  it('releases an early touch focus so the first connected tap can open the keyboard', async () => {
+    vi.stubGlobal('matchMedia', (query: string) => ({ matches: query === '(pointer: coarse)' }))
+    render()
+    await settle()
+    const field = within(container).getByRole('textbox')
+    field.focus()
+    expect(document.activeElement).toBe(field)
+    open()
+    expect(document.activeElement).not.toBe(field)
+    const focused = vi.fn()
+    field.addEventListener('focus', focused)
+    field.focus()
+    expect(focused).toHaveBeenCalledOnce()
+  })
+
+  it('sends each editing-only Backspace and Return once, leaving handled keys and composition to xterm', async () => {
+    render()
+    await settle()
+    const field = within(container).getByRole('textbox')
+    const edit = (type: string, inputType: string, init: InputEventInit = {}) =>
+      field.dispatchEvent(new InputEvent(type, { inputType, ...init }))
+    expect(edit('beforeinput', 'insertLineBreak', { cancelable: true })).toBe(true)
+    const socket = open()
+    flushFrames()
+    socket.send.mockClear()
+
+    expect(edit('beforeinput', 'deleteContentBackward', { cancelable: true })).toBe(false)
+    edit('beforeinput', 'insertLineBreak')
+    edit('input', 'insertLineBreak')
+    edit('input', 'insertParagraph')
+    edit('input', 'deleteContentBackward')
+    edit('input', 'deleteContentBackward', { isComposing: true })
+    edit('input', 'insertText', { data: 'a' })
+    const enter = new KeyboardEvent('keydown', { key: 'Enter', cancelable: true })
+    enter.preventDefault()
+    field.dispatchEvent(enter)
+    edit('input', 'insertLineBreak')
+    field.dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter' }))
+    field.dispatchEvent(new KeyboardEvent('keydown', { keyCode: 229 }))
+    edit('input', 'deleteContentBackward')
+    field.dispatchEvent(new FocusEvent('blur'))
+    edit('input', 'deleteContentBackward')
+    expect(socket.send.mock.calls.map(([bytes]) => [...bytes])).toEqual([[127], [13], [13], [127], [127]])
+  })
+
+  it('keeps the typing session expanded through pinch zoom until the keyboard is dismissed', async () => {
+    const viewport = Object.assign(new EventTarget(), { height: window.innerHeight, offsetTop: 0, scale: 1 })
+    vi.stubGlobal('visualViewport', viewport)
+    vi.stubGlobal('matchMedia', (query: string) => ({ matches: query === '(pointer: coarse)' }))
+    render()
+    await settle()
+    open()
+    const region = within(container).getByRole('region', { name: 'Box terminal' })
+    const field = within(region).getByRole('textbox')
+    const button = (name: string) => within(region).getByRole('button', { name })
+    const resizeViewport = (height: number, scale: number) =>
+      act(() => {
+        Object.assign(viewport, { height, scale })
+        viewport.dispatchEvent(new Event('resize'))
+      })
+
+    expect(document.activeElement).not.toBe(field)
+    const press = new MouseEvent('mousedown', { bubbles: true, cancelable: true })
+    button('Show keyboard').dispatchEvent(press)
+    expect(press.defaultPrevented).toBe(false)
+    act(() => button('Show keyboard').click())
+    expect(document.activeElement).toBe(field)
+    expect(region.hasAttribute('data-maximized')).toBe(false)
+    resizeViewport(340, 1)
+    expect(region.style.height).toBe('340px')
+    resizeViewport(170, 2)
+    expect(region.hasAttribute('data-maximized')).toBe(true)
+    expect(region.style.height).toBe('')
+    resizeViewport(340, 1)
+    expect(region.style.height).toBe('340px')
+    resizeViewport(170, 2)
+    button('Hide keyboard').dispatchEvent(press)
+    expect(press.defaultPrevented).toBe(true)
+    act(() => button('Hide keyboard').click())
+    expect(document.activeElement).not.toBe(field)
+    expect(region.hasAttribute('data-maximized')).toBe(false)
+
+    act(() => button('Show keyboard').click())
+    expect(region.hasAttribute('data-maximized')).toBe(false)
+    resizeViewport(window.innerHeight, 1)
+    act(() => button('Maximize terminal').click())
+    act(() => {
+      button('Restore terminal').dispatchEvent(new MouseEvent('click', { bubbles: true, detail: 1 }))
+    })
+    expect(document.activeElement).not.toBe(field)
+    expect(region.hasAttribute('data-maximized')).toBe(false)
+    expect(FakeSocket.instances).toHaveLength(1)
+  })
+
   it('fits the maximized shell above the mobile keyboard and releases the viewport on restore', async () => {
     const viewport = Object.assign(new EventTarget(), { height: 370, offsetTop: 0, scale: 1 })
     vi.stubGlobal('visualViewport', viewport)
+    vi.stubGlobal('matchMedia', (query: string) => ({ matches: query === '(pointer: coarse)' }))
     render()
     await settle()
     open()
@@ -714,10 +904,8 @@ describe('BoxTerminal', () => {
     await settle()
     open()
     await act(async () => container.querySelector<HTMLButtonElement>('[aria-label="Maximize terminal"]')?.click())
-    const screen = container.querySelector('[data-testid="terminal-screen"]')!
-    const textarea = document.createElement('textarea')
-    screen.appendChild(textarea)
-    textarea.focus()
+    const screen = container.querySelector<HTMLElement>('[data-testid="terminal-screen"]')!
+    const textarea = within(screen).getByRole('textbox')
     const terminalKey = vi.fn()
     textarea.addEventListener('keydown', terminalKey)
     const shortcut = new KeyboardEvent('keydown', {

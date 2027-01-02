@@ -106,12 +106,28 @@ describe('UsageCostCard', () => {
     expect(boxIds()).toEqual(['box-large', 'box-small'])
   })
 
+  it('explains why fractional estimates may leave the wallet unchanged', () => {
+    const resources = { cpuHours: 0.084, memoryGibHours: 0.12, diskGibHours: 0 }
+    mocks.boxUsageQuery.mockReturnValue({
+      data: { ...usage, total: { boxCount: 1, ...resources }, items: [{ boxId: 'box-small', ...resources }] },
+    })
+
+    render()
+
+    expect(document.body.textContent).toContain('$0.0066')
+    expect(document.body.textContent).toContain('Charges round to cents per resource as usage accumulates.')
+    expect(document.body.textContent).toContain('Small estimates may leave your balance unchanged.')
+    expect(document.querySelector('thead')?.textContent).toContain('Estimated cost')
+    expect(document.querySelector('tbody')?.textContent).toContain('$0.0066')
+  })
+
   it('still renders resource usage when list prices are unavailable', () => {
     mocks.usagePricesQuery.mockReturnValue({ data: undefined })
 
     render()
 
     expect(document.body.textContent).toContain('—')
+    expect(document.body.textContent).not.toContain('Charges round')
     expect(document.body.textContent).toContain('12')
     expect(boxIds()).toEqual(['box-large', 'box-small'])
   })

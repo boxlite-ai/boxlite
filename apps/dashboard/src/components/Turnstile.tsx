@@ -137,7 +137,7 @@ export function Turnstile({
           Loading verification…
         </p>
       )}
-      <div ref={container} aria-label="Human verification" />
+      <div ref={container} role="group" aria-label="Human verification" />
       {error && (
         <>
           <p role="alert" className="text-body text-destructive">

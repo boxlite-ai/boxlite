@@ -1,10 +1,12 @@
 /* Copyright 2026 BoxLite AI · SPDX-License-Identifier: AGPL-3.0 */
 
 import { useUpgradePlanMutation } from '@/hooks/mutations/useUpgradePlanMutation'
+import { useDowngradePlanMutation } from '@/hooks/mutations/useDowngradePlanMutation'
 import { useApi } from '@/hooks/useApi'
 import { useSelectedOrganization } from '@/hooks/useSelectedOrganization'
 import { handleApiError } from '@/lib/error-handling'
 import { clearPendingPlanUpgrade, type PendingPlanUpgrade } from '@/lib/pending-plan-upgrade'
+import { submitPlanPayment } from '@/lib/plan-payment'
 import { OrganizationUserRoleEnum } from '@boxlite-ai/api-client'
 import { useEffect } from 'react'
 import { useAuth } from 'react-oidc-context'
@@ -16,6 +18,7 @@ export function PlanUpgradeReturn({ selection, onFinish }: { selection: PendingP
     useSelectedOrganization()
   const { billingApi } = useApi()
   const { mutateAsync: upgrade } = useUpgradePlanMutation()
+  const { mutateAsync: downgrade } = useDowngradePlanMutation()
   const organizationId = selectedOrganization?.id
   const userId = user?.profile.sub
   const isOwner = authenticatedUserOrganizationMember?.role === OrganizationUserRoleEnum.OWNER
@@ -24,7 +27,7 @@ export function PlanUpgradeReturn({ selection, onFinish }: { selection: PendingP
     if (!userId || !organizationId || organizationMembersStatus === 'loading') return
     let active = true
     async function resume() {
-      const { planId } = selection
+      const { planId, source } = selection
       try {
         if (
           organizationId !== selection.organizationId ||
@@ -47,14 +50,34 @@ export function PlanUpgradeReturn({ selection, onFinish }: { selection: PendingP
         const plan = await billingApi.getOrganizationPlan(organizationId)
         if (!active) return
         if (plan?.planId === planId && plan.status !== 'canceled') return
+        if (source) {
+          if (
+            !plan ||
+            plan.status !== 'active' ||
+            plan.planId !== source.planId ||
+            plan.pendingPlanId !== source.pendingPlanId ||
+            plan.cancelAtPeriodEnd !== source.cancelAtPeriodEnd ||
+            plan.cycleTo.getTime() !== source.cycleEnd
+          )
+            return
+          if (source.trialEnd !== undefined) {
+            if (
+              plan.trial?.conversionState !== 'not_attempted' ||
+              plan.trial.endsAt.getTime() !== source.trialEnd ||
+              source.trialEnd <= Date.now()
+            )
+              return
+          } else if (plan.trial && plan.trial.conversionState !== 'succeeded') return
+        } else if (plan && plan.status !== 'canceled') return
         if (selection.expiresAt <= Date.now() || !clearPendingPlanUpgrade(selection)) return
 
-        const url = await upgrade({ organizationId, planId })
+        const submit = source?.action === 'downgrade' ? downgrade : upgrade
+        const url = await submitPlanPayment(selection, false, () => submit({ organizationId, planId }))
         if (!active) return
         if (url) window.location.href = url
-        else toast.success('Plan upgraded successfully')
+        else toast.success('Plan changed successfully')
       } catch (error) {
-        if (active) handleApiError(error, 'Could not complete the plan upgrade')
+        if (active) handleApiError(error, 'Could not confirm the plan change')
       } finally {
         if (active) {
           clearPendingPlanUpgrade(selection)
@@ -66,11 +89,11 @@ export function PlanUpgradeReturn({ selection, onFinish }: { selection: PendingP
     return () => {
       active = false
     }
-  }, [billingApi, isOwner, onFinish, organizationId, organizationMembersStatus, selection, upgrade, userId])
+  }, [billingApi, isOwner, onFinish, organizationId, organizationMembersStatus, selection, upgrade, downgrade, userId])
 
   return (
     <div className="page-container py-6" role="status">
-      Checking your plan upgrade…
+      Checking your plan change…
     </div>
   )
 }

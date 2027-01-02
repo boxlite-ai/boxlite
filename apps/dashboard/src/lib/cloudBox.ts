@@ -157,9 +157,6 @@ export function validateLifecyclePolicy(policy: LifecyclePolicy): string | null 
   if (!Number.isInteger(policy.autoDelete) || policy.autoDelete < 0) {
     return 'Auto-delete must be 0 (disabled) or a positive integer number of seconds.'
   }
-  if (policy.autoDelete > 0 && policy.autoDelete <= policy.autoStopIntervalSeconds) {
-    return 'Auto-delete must be greater than auto-stop.'
-  }
   return null
 }
 

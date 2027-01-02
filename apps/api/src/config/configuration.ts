@@ -1068,6 +1068,8 @@ const configuration = {
     openaiApiUrl: process.env.OPENAI_API_URL || undefined,
     openaiClientId: process.env.OPENAI_SIGN_IN_CLIENT_ID || undefined,
     openaiRedirectUri: process.env.OPENAI_SIGN_IN_REDIRECT_URI || undefined,
+    // Connects ChatGPT with a one-time code, as Codex does, instead of OpenAI's browser flow.
+    openaiDeviceSignIn: process.env.OPENAI_DEVICE_SIGN_IN === 'true',
   },
   ci: {
     schedulerGeneration: process.env.CI_SCHEDULER_GENERATION,

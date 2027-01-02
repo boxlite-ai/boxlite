@@ -261,6 +261,20 @@ export class AnalyticsConsentService {
     }
   }
 
+  /**
+   * Sends at most one accepted delivery per `key` and window across API instances. `deliver` reports
+   * whether PostHog accepted it; a refusal lets a later event try again. Nothing is sent without Redis.
+   */
+  async deliverOnce(key: string, windowSeconds: number, deliver: () => Promise<boolean>): Promise<void> {
+    if ((await this.redis.set(key, '1', 'EX', windowSeconds, 'NX')) !== 'OK') return
+    let accepted = false
+    try {
+      accepted = await deliver()
+    } finally {
+      if (!accepted) await this.redis.del(key).catch(() => {})
+    }
+  }
+
   private async readDatabase(kind: Subject, id: string, key?: string): Promise<string | null> {
     const sql =
       kind === 'creator'
@@ -268,12 +282,15 @@ export class AnalyticsConsentService {
         : `SELECT CASE WHEN NOT allowed THEN 'off' WHEN NOT signup THEN 'usage' ELSE 'default' END AS value
            FROM "user" u LEFT JOIN product_analytics_consent c ON c.user_id = u.id WHERE u.id = $1`
     // The slot is free again before any cache write or HTTP work.
-    const { value, expiresAt } = await this.withSqlSlot(async () => {
+    const { row, expiresAt } = await this.withSqlSlot(async () => {
       const expiresAt = Date.now() + ttlMs
       const [row]: { value: string | null }[] = await this.db.query(sql, [id])
-      return { value: row?.value ?? '', expiresAt }
+      return { row, expiresAt }
     })
-    // Cache misses and denials, too. Slow reads must not extend a stale decision's lifetime.
+    // A missing row may belong to a transaction that has yet to commit, so the next event reads it again.
+    if (!row) return ''
+    const value = row.value ?? ''
+    // Cache denials, too. Slow reads must not extend a stale decision's lifetime.
     if (Date.now() >= expiresAt) return null
     if (key) await this.redis.set(key, value, 'PXAT', expiresAt, 'NX')
     return value

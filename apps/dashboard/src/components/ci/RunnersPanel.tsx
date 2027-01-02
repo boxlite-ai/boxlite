@@ -18,6 +18,7 @@ import { RoutePath } from '@/enums/RoutePath'
 import { useApi } from '@/hooks/useApi'
 import { useSelectedOrganization } from '@/hooks/useSelectedOrganization'
 import { useNotificationSocket } from '@/hooks/useNotificationSocket'
+import { useRetryAfter } from '@/hooks/useRetryAfter'
 import { timeAgo } from '@/lib/format'
 import { isTransitioning } from '@/lib/utils/box'
 import { CiRunnerEmptyState } from './CiRunnerEmptyState'
@@ -32,9 +33,11 @@ export function RunnersPanel() {
   const [page, setPage] = useState(1)
   const [filter, setFilter] = useState('')
   const name = filter.trim()
+  const { waiting, run } = useRetryAfter('ci-runners', organization)
   const runners = useQuery({
     queryKey: ['ci-runners', organization, name, page],
-    queryFn: ({ signal }) => api.getCiRunners(organization, page, 25, name || undefined, signal),
+    queryFn: ({ signal }) => run(() => api.getCiRunners(organization, page, 25, name || undefined, signal)),
+    enabled: !waiting,
     placeholderData: keepPreviousData,
     retry: false,
     staleTime: 10000,
@@ -94,16 +97,17 @@ export function RunnersPanel() {
             setPage(1)
           }}
           maxLength={128}
-          disabled={runners.isPending}
+          disabled={runners.isPending && !waiting}
           count={runners.isPending || runners.isPlaceholderData ? '…' : (runners.data?.total ?? '—')}
         />
         {runners.data?.capacity && <CapacitySummary capacity={runners.data.capacity} />}
       </div>
       <div className="resource-content scroll-edge mt-[14px]" aria-busy={runners.isFetching}>
-        {runners.isError && hasInventory && (
+        {(runners.isError || waiting) && hasInventory && (
           <ResourceErrorNotice
             title="Unable to refresh runners. Showing previously loaded data. Retrying automatically…"
             retrying={runners.isFetching}
+            waiting={waiting}
             onRetry={() => void runners.refetch()}
           />
         )}
@@ -190,10 +194,11 @@ export function RunnersPanel() {
           </table>
         )}
         {!hasInventory &&
-          (runners.isError ? (
+          (runners.isError || waiting ? (
             <ResourceErrorState
               title="Runners could not be loaded"
               retrying={runners.isFetching}
+              waiting={waiting}
               onRetry={() => void runners.refetch()}
             />
           ) : (

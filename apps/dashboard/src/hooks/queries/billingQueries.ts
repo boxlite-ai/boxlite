@@ -8,7 +8,7 @@ import type { OrganizationWallet } from '@/billing-api/types/OrganizationWallet'
 import type { SeriesGranularity } from '@/billing-api'
 import { useSelectedOrganization } from '@/hooks/useSelectedOrganization'
 import { OrganizationUserRoleEnum } from '@boxlite-ai/api-client'
-import { useQuery, type UseQueryOptions } from '@tanstack/react-query'
+import { useIsMutating, useQuery, type UseQueryOptions } from '@tanstack/react-query'
 import { useAuth } from 'react-oidc-context'
 import { useApi } from '../useApi'
 import { useConfig } from '../useConfig'
@@ -77,9 +77,27 @@ export function useOwnerBillingPortalUrlQuery() {
   return useOrganizationBillingPortalUrlQuery(scope)
 }
 
+// Mutation observers unmount on navigation. The shared cache retains the write
+// until its response and any awaited account refreshes finish.
+export function useBillingWritePending(
+  operation: Parameters<typeof queryKeys.billing.write>[0],
+  organizationId: string,
+) {
+  const count = useIsMutating({
+    mutationKey: queryKeys.billing.write(operation),
+    predicate: ({ state: { variables } }) =>
+      typeof variables === 'object' &&
+      variables !== null &&
+      'organizationId' in variables &&
+      variables.organizationId === organizationId,
+  })
+  return count > 0
+}
+
 export function useOwnerPaymentMethodsQuery() {
   const scope = useSelectedOrgBillingScope()
-  return useOrganizationPaymentMethodsQuery(scope)
+  const isChanging = useBillingWritePending('cards', scope.organizationId)
+  return { ...useOrganizationPaymentMethodsQuery(scope), isChanging }
 }
 
 export function useFetchOwnerCheckoutUrlQuery() {

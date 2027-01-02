@@ -1,5 +1,40 @@
 # Troubleshooting
 
+## Connecting to the Cloud API through a proxy
+
+If curl works but the SDK fails, check the proxy and CA settings in the
+process that creates the REST runtime. For example, on a network with HTTPS
+inspection, use the proxy and PEM certificate bundle supplied by your administrator.
+
+```sh
+export HTTPS_PROXY=http://proxy.example.com:8080
+export NO_PROXY=localhost,127.0.0.1
+export SSL_CERT_FILE=/path/to/company-ca.pem
+curl --cacert "$SSL_CERT_FILE" -sS -o /dev/null -w '%{http_code}\n' https://api.boxlite.ai/v1/boxes
+```
+
+An unauthenticated request should reach HTTP 401. Create a new runtime after
+changing the settings and retry the same SDK request, such as Python's
+`await runtime.list_info()`.
+
+| SDK error | What to check |
+| --- | --- |
+| TLS certificate has an unknown issuer | Check that the CA signing the proxy's certificate is trusted by the SDK process. |
+| TLS certificate hostname mismatch | Check the API URL and the certificate the proxy presents for that host. |
+| HTTP 407 | Check proxy authentication with the network administrator. |
+| HTTP 401 | Check the Cloud API credentials supplied to the runtime. |
+
+REST requests trust bundled public roots and the local system store. Setting
+`SSL_CERT_FILE` or `SSL_CERT_DIR` replaces the system store with the specified
+file or directory for local roots. If both are set, both are read.
+
+The loader skips invalid entries. A runtime needs at least one valid local
+root because its network tunnel connector uses only local roots.
+
+Only trust CAs provided by an authorized administrator. An inspection proxy
+trusted this way can read API credentials and request bodies. Protect the
+certificate files from unauthorized changes and keep hostname verification enabled.
+
 ## "Image pull failed" error
 
 **Causes:**

@@ -1,5 +1,5 @@
 /* Copyright 2026 BoxLite AI · SPDX-License-Identifier: AGPL-3.0 */
-import { useRef, useState } from 'react'
+import { useId, useLayoutEffect, useRef, useState } from 'react'
 import { useAuth } from 'react-oidc-context'
 import { useNavigate } from 'react-router-dom'
 import { toast } from 'sonner'
@@ -8,43 +8,76 @@ import { OrganizationUserRoleEnum } from '@boxlite-ai/api-client'
 import { AsciiButton } from '@/components/ascii'
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogTitle } from '@/components/ui/dialog'
 import { Bot, Check, Code2, Container, CreditCardIcon, Globe, SparklesIcon, Terminal } from '@/components/ui/icon'
+import { RadioGroup, RadioGroupCard } from '@/components/ui/radio-group'
 import { RoutePath } from '@/enums/RoutePath'
-import { useOwnerTrialEligibilityQuery, useOwnerWalletQuery } from '@/hooks/queries/billingQueries'
+import {
+  useBillingWritePending,
+  useOwnerTrialEligibilityQuery,
+  useOwnerWalletQuery,
+} from '@/hooks/queries/billingQueries'
 import { usePlansQuery } from '@/hooks/queries/usePlansQuery'
 import { useConfig } from '@/hooks/useConfig'
 import { useConnectCard } from '@/hooks/useConnectCard'
 import { useSelectedOrganization } from '@/hooks/useSelectedOrganization'
+import { useLatestRequest } from '@/hooks/useLatestRequest'
 import { useWelcomeOnboarding } from '@/hooks/useWelcomeOnboarding'
 import { useUpgradePlanMutation } from '@/hooks/mutations/useUpgradePlanMutation'
-import { clearPendingPlanUpgrade, rememberPlanUpgrade } from '@/lib/pending-plan-upgrade'
+import { clearPendingPlanUpgrade } from '@/lib/pending-plan-upgrade'
+import { readPaymentWarning, submitPlanPayment } from '@/lib/plan-payment'
 import { formatAmount } from '@/lib/utils'
 import { FIRST_RUN_USE_CASES, hasCompletedWelcome, type FirstRunUseCase } from '@/lib/first-run'
 import { PLAN_PRESENTATION, planTierIndex } from '@/components/billing/planBenefits'
 import { findTrialPlans } from '@/lib/trial-offer'
+import type { OrganizationWallet } from '@/billing-api'
+import { WelcomeCoupon } from './WelcomeCoupon'
 
-/**
- * Owner prompt shown on Console entry. The first visit in a browser adds the welcome and an
- * optional use case; every page load while the organization has no card asks for one.
- */
+function needsPaymentMethod(wallet?: OrganizationWallet) {
+  return (
+    wallet?.creditCardConnected === false &&
+    Number.isFinite(wallet.ongoingBalanceCents) &&
+    wallet.ongoingBalanceCents <= 0
+  )
+}
+
+/** Welcome asks about use cases once. Only an unfunded, cardless owner gets a recurring offer. */
 export function WelcomeDialog() {
   const { user } = useAuth()
   const navigate = useNavigate()
-  const { selectedOrganization, authenticatedUserOrganizationMember } = useSelectedOrganization()
+  const { selectedOrganization, authenticatedUserOrganizationMember, organizationMembersStatus } =
+    useSelectedOrganization()
   const config = useConfig()
   const { connectCard } = useConnectCard()
   const { saveUseCase, complete } = useWelcomeOnboarding()
   const [closed, setClosed] = useState(false)
+  const [couponOpen, setCouponOpen] = useState(false)
   const [useCase, setUseCase] = useState<FirstRunUseCase | null>(null)
   const upgrade = useUpgradePlanMutation()
   const [submission, setSubmission] = useState<'idle' | 'submitting' | 'redirecting'>('idle')
   const useCaseSaved = useRef(false)
+  const trialTermsId = useId()
 
   const userId = user?.profile.sub
   const organizationId = selectedOrganization?.id
-  const isOwner = authenticatedUserOrganizationMember?.role === OrganizationUserRoleEnum.OWNER
+  const isOwner =
+    organizationMembersStatus === 'ready' &&
+    authenticatedUserOrganizationMember?.userId === userId &&
+    authenticatedUserOrganizationMember?.role === OrganizationUserRoleEnum.OWNER
+  const startCheckout = useLatestRequest()
+  useLayoutEffect(() => {
+    startCheckout()
+    setSubmission('idle')
+  }, [startCheckout, userId, organizationId, isOwner])
   const wallet = useOwnerWalletQuery()
+  const redeeming = useBillingWritePending('coupon', organizationId ?? '')
+  const billingOwner = isOwner && !!userId && !!organizationId && !!config.billingApiUrl
+  const canRedeem = billingOwner && user?.profile.email_verified === true
+  const enteringCode = canRedeem && couponOpen
   const needsCard =
-    isOwner && !!userId && !!organizationId && !!config.billingApiUrl && wallet.data?.creditCardConnected === false
+    billingOwner &&
+    wallet.isSuccess &&
+    !wallet.isPlaceholderData &&
+    (!wallet.isFetching || submission === 'submitting') &&
+    needsPaymentMethod(wallet.data)
   const plans = usePlansQuery({ enabled: needsCard })
   const eligibility = useOwnerTrialEligibilityQuery()
   const trials =
@@ -58,13 +91,16 @@ export function WelcomeDialog() {
   // The cheapest eligible plan is chosen until the owner picks another.
   const trial = trials.find((option) => option.plan.id === chosenPlanId) ?? trials[0]
   const firstVisit = isOwner && !!userId && !!organizationId && !hasCompletedWelcome(userId, organizationId)
-  const open = !closed && (firstVisit || needsCard)
+  const open =
+    !closed &&
+    (firstVisit || needsCard || enteringCode) &&
+    (submitting || !(userId && organizationId && readPaymentWarning({ userId, organizationId })))
 
   const close = () => {
-    // Closing lasts until the next page load; the card prompt returns while no card is bound.
+    startCheckout()
     setClosed(true)
     if (!firstVisit) return
-    if (!useCase || useCaseSaved.current) {
+    if (!useCase || useCaseSaved.current || saveUseCase.isError) {
       complete()
       return
     }
@@ -78,45 +114,60 @@ export function WelcomeDialog() {
         },
       })
   }
-  /** Saves a chosen use case, then closes; a failed save keeps the dialog open with its error. */
-  const finish = async (next?: () => void) => {
-    if (firstVisit && useCase) {
+  const withSavedAnswer = async (proceed: (isCurrent: () => boolean) => void) => {
+    const isCurrent = startCheckout()
+    if (firstVisit && useCase && !useCaseSaved.current) {
       try {
         await saveUseCase.mutateAsync(useCase)
-        useCaseSaved.current = true
       } catch {
         return
       }
+      if (!isCurrent()) {
+        // The answer belongs to the original owner, even when checkout was dismissed.
+        complete()
+        return
+      }
+      useCaseSaved.current = true
     }
-    close()
-    next?.()
+    proceed(isCurrent)
   }
+
+  const finish = (next?: () => void) =>
+    withSavedAnswer(() => {
+      close()
+      next?.()
+    })
 
   /**
    * Same request as the plan confirmation: Commerce answers with Stripe's card setup, and Billing
    * finishes the subscription when Stripe returns there. The terms line above the button is the
    * disclosure Stripe's card-setup page does not show.
    */
-  const startTrial = async (planId: string) => {
-    if (!organizationId || !userId) return
-    if (firstVisit && useCase && !useCaseSaved.current) {
-      try {
-        await saveUseCase.mutateAsync(useCase)
-        useCaseSaved.current = true
-      } catch {
-        return
-      }
-    }
+  const startTrial = async (planId: string, isCurrent: () => boolean) => {
+    if (!organizationId || !userId || !isOwner) return
     setSubmission('submitting')
     // Billing resumes any earlier plan choice still stored; this trial supersedes it.
     clearPendingPlanUpgrade()
     try {
-      const checkoutUrl = await upgrade.mutateAsync({ organizationId, planId })
+      const current = await wallet.refetch({ throwOnError: true })
+      if (!isCurrent()) return
+      if (!needsPaymentMethod(current.data)) {
+        setClosed(true)
+        setSubmission('idle')
+        if (current.data?.creditCardConnected) navigate(RoutePath.BILLING)
+        else if (firstVisit) complete()
+        return
+      }
+      const checkoutUrl = await submitPlanPayment(
+        { userId, organizationId, planId },
+        true,
+        () => upgrade.mutateAsync({ organizationId, planId }),
+        isCurrent,
+      )
+      if (!isCurrent()) return
       setSubmission('redirecting')
       if (firstVisit) complete()
       if (checkoutUrl) {
-        if (!rememberPlanUpgrade({ userId, organizationId, planId }))
-          toast.info('After verifying your card, return to Plans to finish subscribing.')
         window.location.href = checkoutUrl
         return
       }
@@ -124,8 +175,10 @@ export function WelcomeDialog() {
       toast.success('Trial started')
       navigate(RoutePath.BILLING)
     } catch (error) {
+      if (!isCurrent()) return
       setSubmission('idle')
-      handleApiError(error, 'Could not start the trial')
+      if (readPaymentWarning({ userId, organizationId })) navigate(RoutePath.BILLING)
+      else handleApiError(error, 'Could not start the trial')
     }
   }
   const primary = !needsCard
@@ -133,7 +186,7 @@ export function WelcomeDialog() {
     : trial
       ? {
           label: 'Start free trial',
-          run: () => void startTrial(trial.plan.id),
+          run: () => void withSavedAnswer((isCurrent) => void startTrial(trial.plan.id, isCurrent)),
         }
       : { label: 'Add payment method', run: () => void finish(() => void connectCard()) }
   const sameDuration = trials.every((option) => option.duration === trials[0]?.duration)
@@ -152,7 +205,6 @@ export function WelcomeDialog() {
       : 'Add a payment method to subscribe to a plan and top up your wallet.'
 
   const tiles = FIRST_RUN_USE_CASES.filter((option) => option.id !== 'exploring')
-  const pick = (id: FirstRunUseCase) => setUseCase(useCase === id ? null : id)
 
   return (
     <Dialog open={open} onOpenChange={(next) => !next && close()}>
@@ -167,26 +219,42 @@ export function WelcomeDialog() {
       >
         <div className="min-h-0 overflow-y-auto">
           <header className="px-6 pb-5 pt-6">
-            <DialogTitle>{title}</DialogTitle>
-            <DialogDescription className="mt-2 leading-relaxed">{description}</DialogDescription>
+            <DialogTitle>{enteringCode ? 'Redeem code' : title}</DialogTitle>
+            <DialogDescription className="mt-2 leading-relaxed [overflow-wrap:anywhere]">
+              {enteringCode
+                ? `Apply wallet credit to ${selectedOrganization?.name || 'this organization'} without changing your plan.`
+                : description}
+            </DialogDescription>
           </header>
-          {firstVisit && (
+          {enteringCode && open && organizationId && (
+            <WelcomeCoupon
+              organizationId={organizationId}
+              pending={redeeming}
+              onRedeemed={close}
+              onBack={() => setCouponOpen(false)}
+            />
+          )}
+          {firstVisit && !enteringCode && (
             <fieldset disabled={saveUseCase.isPending} className="border-t border-border px-6 py-5">
               <legend className="float-left mb-3 w-full text-body font-medium text-foreground">
                 What are you building? <span className="font-normal text-muted-foreground">Optional</span>
               </legend>
-              <div role="radiogroup" aria-label="Use case" className="clear-left">
+              <RadioGroup
+                aria-label="Use case"
+                className="clear-left"
+                value={useCase ?? ''}
+                onValueChange={(value) =>
+                  setUseCase(FIRST_RUN_USE_CASES.find((option) => option.id === value)?.id ?? null)
+                }
+              >
                 <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                   {tiles.map((option) => {
                     const selected = useCase === option.id
                     const Icon = USE_CASE_ICONS[option.id]
                     return (
-                      <button
+                      <RadioGroupCard
                         key={option.id}
-                        type="button"
-                        role="radio"
-                        aria-checked={selected}
-                        onClick={() => pick(option.id)}
+                        value={option.id}
                         className={`flex min-h-11 items-center gap-3 border px-3 py-2 text-left text-body transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring ${selected ? 'border-brand bg-brand/[0.08] text-foreground' : 'border-border text-foreground/80 hover:border-border-hover hover:text-foreground'}`}
                       >
                         <Icon
@@ -198,43 +266,48 @@ export function WelcomeDialog() {
                           aria-hidden
                           className={`size-3.5 shrink-0 text-brand ${selected ? 'opacity-100' : 'opacity-0'}`}
                         />
-                      </button>
+                      </RadioGroupCard>
                     )
                   })}
                 </div>
-                <button
-                  type="button"
-                  role="radio"
-                  aria-checked={useCase === 'exploring'}
-                  onClick={() => pick('exploring')}
-                  className={`mt-3 inline-flex min-h-8 items-center gap-2 text-body underline-offset-4 hover:text-foreground focus-visible:underline ${useCase === 'exploring' ? 'text-foreground' : 'text-muted-foreground'}`}
+                <RadioGroupCard
+                  value="exploring"
+                  className={`inline-flex min-h-8 w-fit items-center gap-2 text-body underline-offset-4 hover:text-foreground focus-visible:underline ${useCase === 'exploring' ? 'text-foreground' : 'text-muted-foreground'}`}
                 >
                   Just exploring
                   <Check
                     aria-hidden
                     className={`size-3.5 text-brand ${useCase === 'exploring' ? 'opacity-100' : 'opacity-0'}`}
                   />
-                </button>
-              </div>
+                </RadioGroupCard>
+              </RadioGroup>
+              {useCase && (
+                <AsciiButton type="button" variant="quiet" size="sm" onClick={() => setUseCase(null)}>
+                  Clear answer
+                </AsciiButton>
+              )}
             </fieldset>
           )}
-          {needsCard && (
+          {needsCard && !enteringCode && (
             <ol aria-label="Payment steps" className="flex flex-col gap-5 border-t border-border px-6 py-5">
               <Step number={1} title="Add a payment method" current last={false}>
                 Stripe places a temporary $0.50 hold to verify your card and releases it automatically.
               </Step>
               {trial ? (
                 <Step number={2} title={trials.length > 1 ? 'Pick a plan and start your trial' : 'Start your trial'}>
-                  <div role="radiogroup" aria-label="Trial plan" className="mt-2 flex flex-col gap-2">
+                  <RadioGroup
+                    aria-label="Trial plan"
+                    className="mt-2"
+                    value={trial.plan.id}
+                    onValueChange={setChosenPlanId}
+                    disabled={submitting || saveUseCase.isPending}
+                  >
                     {trials.map((option) => {
                       const selected = option.plan.id === trial.plan.id
                       return (
-                        <button
+                        <RadioGroupCard
                           key={option.plan.id}
-                          type="button"
-                          role="radio"
-                          aria-checked={selected}
-                          onClick={() => setChosenPlanId(option.plan.id)}
+                          value={option.plan.id}
                           className={`flex min-h-11 items-center gap-3 border px-3 py-2 text-left transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring ${selected ? 'border-brand bg-brand/[0.08]' : 'border-border hover:border-border-hover'}`}
                         >
                           <span
@@ -249,14 +322,10 @@ export function WelcomeDialog() {
                               <span className="text-muted-foreground"> · {option.duration.toLowerCase()} free</span>
                             )}
                           </span>
-                        </button>
+                        </RadioGroupCard>
                       )
                     })}
-                  </div>
-                  <span className="mt-2 block">
-                    Free for {trial.duration.toLowerCase()}, then {formatAmount(trial.plan.priceMonthlyCents)}/mo.
-                    Renews monthly until you cancel in Billing.
-                  </span>
+                  </RadioGroup>
                 </Step>
               ) : (
                 <Step number={2} title="You’re all set">
@@ -265,15 +334,15 @@ export function WelcomeDialog() {
               )}
             </ol>
           )}
-          {saveUseCase.isError && (
-            <p role="alert" className="border-t border-border px-6 py-3 text-meta text-destructive">
-              Could not save your answer. Try again, or close to skip.
-            </p>
-          )}
         </div>
-        <DialogFooter className="items-stretch gap-4 border-t border-border bg-card/60 px-6 py-4 sm:items-center sm:justify-between">
-          {firstVisit ? (
-            <div className="sm:max-w-[300px]">
+        <DialogFooter className="shrink-0 flex-col gap-3 border-t border-border bg-card/60 px-6 py-4 sm:flex-col">
+          <div className="space-y-2 empty:hidden">
+            {saveUseCase.isError && !enteringCode && (
+              <p role="alert" className="text-meta text-foreground">
+                Could not save your answer. Try again or skip.
+              </p>
+            )}
+            {firstVisit && (
               <p className="text-meta leading-relaxed text-muted-foreground">
                 By continuing, you agree to the{' '}
                 <a
@@ -295,20 +364,43 @@ export function WelcomeDialog() {
                 </a>
                 .
               </p>
-            </div>
-          ) : (
-            <span aria-hidden="true" />
-          )}
-          <AsciiButton
-            type="button"
-            variant="primary"
-            className="inline-flex h-10 shrink-0 items-center justify-center gap-2 px-5"
-            disabled={saveUseCase.isPending || submitting}
-            onClick={primary.run}
-          >
-            {needsCard && <CreditCardIcon aria-hidden className="size-4" />}
-            {submitting ? 'Redirecting to Stripe…' : saveUseCase.isPending ? 'Saving…' : primary.label}
-          </AsciiButton>
+            )}
+            {trial && !enteringCode && (
+              <p id={trialTermsId} aria-live="polite" className="text-body leading-snug">
+                <strong>{planLabel(trial.plan.name)}</strong>
+                {' · '}
+                <span>
+                  Free for {trial.duration.toLowerCase()}, then {formatAmount(trial.plan.priceMonthlyCents)}/mo. Renews
+                  monthly until you cancel in Billing.
+                </span>
+              </p>
+            )}
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <AsciiButton variant="quiet" className="mr-auto" onClick={close}>
+              Skip
+            </AsciiButton>
+            {canRedeem && !enteringCode && (
+              <AsciiButton
+                disabled={saveUseCase.isPending || submitting || redeeming}
+                onClick={() => setCouponOpen(true)}
+              >
+                Redeem code
+              </AsciiButton>
+            )}
+            {!enteringCode && (
+              <AsciiButton
+                variant="primary"
+                className="h-10 px-5 max-sm:w-full"
+                disabled={saveUseCase.isPending || submitting || (needsCard && redeeming)}
+                aria-describedby={trial ? trialTermsId : undefined}
+                onClick={primary.run}
+              >
+                {needsCard && <CreditCardIcon aria-hidden className="size-4" />}
+                {submitting ? 'Redirecting to Stripe…' : saveUseCase.isPending ? 'Saving…' : primary.label}
+              </AsciiButton>
+            )}
+          </div>
         </DialogFooter>
       </DialogContent>
     </Dialog>

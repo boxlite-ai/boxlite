@@ -12,7 +12,7 @@ import { ProductAnalyticsConsent1795420800000 } from '../../migrations/pre-deplo
 import { AddSignupClaim1795996800000 } from '../../migrations/pre-deploy/1795996800000-add-signup-claim-migration'
 import { AddRecordingPreference1797800000000 } from '../../migrations/pre-deploy/1797800000000-add-recording-preference-migration'
 import { RestrictLegacyGrants1797868800000 } from '../../migrations/pre-deploy/1797868800000-restrict-legacy-grants-migration'
-import { AccountFactsService, accountFactsKey } from './account-facts.service'
+import { AccountFactsService, accountFactsKey, organizationFactsKey } from './account-facts.service'
 import { AnalyticsConsentService } from './analytics-consent.service'
 import { AnalyticsService } from './analytics.service'
 
@@ -63,7 +63,8 @@ databaseSuite('Account facts on delivered analytics events', () => {
     db = await new DataSource({ ...options, extra: { max: 3, options: '-c search_path=' + schema } }).initialize()
     await db.query(`CREATE TABLE "user" (id varchar PRIMARY KEY, email varchar DEFAULT '', name varchar DEFAULT '',
       "emailVerified" boolean DEFAULT false, "createdAt" timestamptz DEFAULT now())`)
-    await db.query('CREATE TABLE organization (id uuid PRIMARY KEY, "createdBy" varchar)')
+    await db.query(`CREATE TABLE organization (id uuid PRIMARY KEY, "createdBy" varchar, name varchar DEFAULT 'Acme',
+      "createdAt" timestamptz DEFAULT '2026-01-01T00:00:00Z')`)
     await db.query(`CREATE TABLE organization_user ("organizationId" uuid, "userId" varchar,
       role varchar DEFAULT 'member', "isDefaultForUser" boolean DEFAULT false)`)
     const runner = db.createQueryRunner()
@@ -107,6 +108,7 @@ databaseSuite('Account facts on delivered analytics events', () => {
     consent = new AnalyticsConsentService(db, redis, new TypedConfigService(new ConfigService(configuration)))
     const config: Record<string, string> = {
       'posthog.apiKey': 'phc_test',
+      'posthog.environment': 'test',
       'posthog.host': 'http://127.0.0.1:' + (server.address() as AddressInfo).port,
     }
     analytics = new AnalyticsService(
@@ -188,6 +190,52 @@ databaseSuite('Account facts on delivered analytics events', () => {
     await consent.setPreference(user, 'usage', false)
     expect(await send()).toBe(0)
     expect(await redis.exists(accountFactsKey(ana))).toBe(0)
+  })
+
+  const active = () => send(1, { event: 'org.active' })
+  const organizationFacts = () =>
+    received.filter(({ event }) => event === '$groupidentify').map(({ properties }) => properties.$group_set)
+
+  it('names an active organization once a day and picks up a rename in the next window', async () => {
+    const facts = {
+      name: 'Acme',
+      created_at: '2026-01-01T00:00:00.000Z',
+      is_default_for_creator: false,
+      environment: 'test',
+    }
+    await Promise.all([active(), active(), active()])
+    expect(organizationFacts()).toEqual([facts])
+    expect(received.find(({ event }) => event === '$groupidentify')).toMatchObject({
+      distinct_id: '$organization_' + org,
+      properties: { $group_type: 'organization', $group_key: org },
+    })
+    expect(await redis.ttl(organizationFactsKey(org))).toBeGreaterThan(86_000)
+
+    await db.query(`UPDATE organization SET name = 'Acme Labs' WHERE id = $1`, [org])
+    await db.query(`INSERT INTO organization_user VALUES ($1, 'creator', 'owner', true)`, [org])
+    await active()
+    expect(organizationFacts()).toHaveLength(1)
+    await redis.del(organizationFactsKey(org))
+    await active()
+    expect(organizationFacts()).toEqual([facts, { ...facts, name: 'Acme Labs', is_default_for_creator: true }])
+  })
+
+  it('names the organization again after PostHog refuses it', async () => {
+    reply = () => ({ status: 503, body: {} })
+    await active()
+    expect(organizationFacts()).toHaveLength(1)
+    reply = accepted
+    await active()
+    await active()
+    expect(organizationFacts()).toHaveLength(2)
+  })
+
+  it('names no organization on other events or while its creator has usage analytics off', async () => {
+    await send()
+    await consent.setPreference('creator', 'usage', false)
+    await active()
+    expect(organizationFacts()).toHaveLength(0)
+    expect(await redis.exists(organizationFactsKey(org))).toBe(0)
   })
 
   it('adds no facts to events that are not about a person', async () => {

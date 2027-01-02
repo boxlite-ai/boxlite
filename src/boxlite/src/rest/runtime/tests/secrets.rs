@@ -282,6 +282,17 @@ async fn rejects_invalid_inputs_before_transport_and_accepts_the_byte_limit() {
 }
 
 #[tokio::test]
+async fn proxy_authentication_does_not_echo_secret_input() {
+    let (port, server) = capture_server(vec![(407, "dummy-input")]).await;
+    let error = store(port).create(&input()).await.unwrap_err();
+    server.await.unwrap();
+    assert!(
+        matches!(&error, BoxliteError::Network(m) if m.contains("407") && !m.contains("dummy-input")),
+        "{error:?}"
+    );
+}
+
+#[tokio::test]
 async fn errors_do_not_return_echoed_input_or_unverified_identities() {
     let (port, server) = capture_server(vec![
         (409, "dummy-input"),

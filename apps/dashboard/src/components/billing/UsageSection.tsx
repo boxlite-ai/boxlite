@@ -118,7 +118,7 @@ export function UsageSection({ isOwner }: { isOwner: boolean }) {
                     <EmptyMedia variant="icon" className="bg-destructive-background text-destructive">
                       <AlertCircle />
                     </EmptyMedia>
-                    <EmptyTitle className="text-destructive">Failed to load resource usage</EmptyTitle>
+                    <EmptyTitle className="text-destructive-foreground">Failed to load resource usage</EmptyTitle>
                     <EmptyDescription>
                       Something went wrong while fetching usage data. Please try again.
                     </EmptyDescription>
@@ -165,7 +165,7 @@ export function UsageSection({ isOwner }: { isOwner: boolean }) {
                     <EmptyMedia variant="icon" className="bg-destructive-background text-destructive">
                       <AlertCircle />
                     </EmptyMedia>
-                    <EmptyTitle className="text-destructive">Failed to load box usage</EmptyTitle>
+                    <EmptyTitle className="text-destructive-foreground">Failed to load box usage</EmptyTitle>
                     <EmptyDescription>
                       Something went wrong while fetching per-box data. Please try again.
                     </EmptyDescription>

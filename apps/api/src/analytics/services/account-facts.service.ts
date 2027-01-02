@@ -15,6 +15,8 @@ export type AccountFacts = {
   owns_organization: boolean
 }
 
+export type OrganizationFacts = { name: string; created_at: Date; is_default_for_creator: boolean }
+
 type AccountRow = {
   email: string
   name: string
@@ -26,8 +28,9 @@ type AccountRow = {
 
 const windowSeconds = 24 * 60 * 60
 export const accountFactsKey = (userId: string) => `analytics:account-facts:${userId}`
+export const organizationFactsKey = (organizationId: string) => `analytics:organization-facts:${organizationId}`
 
-/** Keeps PostHog people named without a browser: one delivered event per user and day carries their facts. */
+/** Keeps PostHog people and organizations named without a browser, each about once a day. */
 @Injectable()
 export class AccountFactsService {
   constructor(
@@ -45,6 +48,22 @@ export class AccountFactsService {
     } finally {
       if (facts && !accepted) await this.release(userId)
     }
+  }
+
+  /** Hands the organization's current facts to `deliver`, which reports whether PostHog accepted them. */
+  identifyOrganization(organizationId: string, deliver: (facts: OrganizationFacts) => Promise<boolean>): Promise<void> {
+    return this.consent.deliverOnce(organizationFactsKey(organizationId), windowSeconds, async () => {
+      const [facts]: OrganizationFacts[] = await this.consent.withSqlSlot(() =>
+        this.db.query(
+          `SELECT o.name, o."createdAt" AS created_at, coalesce(m."isDefaultForUser", false) AS is_default_for_creator
+           FROM organization o
+           LEFT JOIN organization_user m ON m."organizationId" = o.id AND m."userId" = o."createdBy"
+           WHERE o.id = $1`,
+          [organizationId],
+        ),
+      )
+      return !!facts && deliver(facts)
+    })
   }
 
   /** The facts when this event is the first in the window. A failed read never blocks the event. */

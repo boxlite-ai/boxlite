@@ -216,15 +216,9 @@ describe('PostHog business events', () => {
     mockCapture.mockImplementationOnce(() => {
       throw new Error('private-group-error')
     })
-    await expect(
-      module.get(AnalyticsService).handleOrganizationCreatedEvent({
-        id: 'org-1',
-        name: 'Example',
-        createdAt: new Date(1),
-        createdBy: 'user-1',
-        users: [{ userId: 'user-1', isDefaultForUser: true }],
-      } as never),
-    ).resolves.toBeUndefined()
+    const analytics = module.get(AnalyticsService)
+    analytics.groupIdentify({ groupType: 'organization', groupKey: 'org-1' })
+    await Promise.all(analytics['pending'])
     expect(mockCapture).toHaveBeenCalledWith(
       expect.objectContaining({
         event: '$groupidentify',

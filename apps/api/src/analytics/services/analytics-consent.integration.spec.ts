@@ -1,7 +1,7 @@
 /* Copyright 2026 BoxLite AI. SPDX-License-Identifier: AGPL-3.0 */
 import { createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
-import { recordBusinessEvent } from '../../common/utils/business-event.util'
+import { recordBusinessEvent, recordOutcomes, subscribeBusinessEvents } from '../../common/utils/business-event.util'
 import { noAccountFacts } from '../../../test/no-account-facts'
 import { AnalyticsService } from './analytics.service'
 import { ConsoleAnalyticsController } from '../console-analytics.controller'
@@ -842,6 +842,130 @@ databaseSuite('Product analytics consent in PostgreSQL', () => {
       }
     },
   )
+  it.each(['account', 'organization'] as const)(
+    'sends a registration whose %s was looked up before its transaction committed',
+    async (lookedUp) => {
+      const userId = 'new-' + randomUUID()
+      const organizationId = randomUUID()
+      const received: { event: string; distinct_id: string; properties: Record<string, unknown> }[] = []
+      const server = createServer(async (req, res) => {
+        received.push(...(await readPostHogRequest(req)).batch)
+        res.writeHead(200).end('{"results":{}}')
+      })
+      await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+      const config: Record<string, string> = {
+        'posthog.apiKey': 'phc_test',
+        'posthog.host': 'http://127.0.0.1:' + (server.address() as AddressInfo).port,
+      }
+      const analytics = new AnalyticsService(
+        { get: (key: string) => config[key] } as TypedConfigService,
+        consent,
+        noAccountFacts,
+      )
+      const insertUser = 'INSERT INTO "user" (id) VALUES ($1)'
+      // An account committed earlier leaves the organization as the only subject still missing.
+      if (lookedUp === 'organization') await db.query(insertUser, [userId])
+      try {
+        await recordOutcomes(
+          { name: 'user.registration', correlationId: userId },
+          () =>
+            db.transaction(async (manager) => {
+              if (lookedUp === 'account') await manager.query(insertUser, [userId])
+              await manager.query('INSERT INTO organization VALUES ($1, $2)', [organizationId, userId])
+              if (lookedUp === 'organization') {
+                analytics.groupIdentify({ groupType: 'organization', groupKey: organizationId })
+              }
+              // Finish the lookups while only this connection sees the new rows.
+              await Promise.all(analytics['pending'])
+            }),
+          () => 'registration_failed',
+          () => organizationId,
+        )
+        await Promise.all(analytics['pending'])
+        expect(received.filter(({ properties }) => properties['event.outcome'] === 'success')).toEqual([
+          expect.objectContaining({
+            event: 'user.registration',
+            distinct_id: userId,
+            properties: expect.objectContaining({ $groups: { organization: organizationId } }),
+          }),
+        ])
+      } finally {
+        await analytics.onApplicationShutdown()
+        await new Promise<void>((resolve) => server.close(() => resolve()))
+        await db.query('DELETE FROM organization WHERE id = $1', [organizationId])
+        await db.query('DELETE FROM "user" WHERE id = $1', [userId])
+      }
+    },
+  )
+
+  it('sends one tunnel event per organization and hour across API instances, and every SSH event', async () => {
+    const received: { uuid: string; properties: Record<string, unknown> }[] = []
+    let status = 200
+    const server = createServer(async (req, res) => {
+      received.push(...(await readPostHogRequest(req)).batch)
+      res.writeHead(status).end('{"results":{}}')
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const config: Record<string, string> = {
+      'posthog.apiKey': 'phc_test',
+      'posthog.host': 'http://127.0.0.1:' + (server.address() as AddressInfo).port,
+    }
+    // Both instances observe every recorded event, so each event also races itself.
+    const instances = [consent, new AnalyticsConsentService(db, redis, defaultConfig)].map(
+      (choices) =>
+        new AnalyticsService({ get: (key: string) => config[key] } as TypedConfigService, choices, noAccountFacts),
+    )
+    const yesterday = new Date(Date.now() - 86_400_000).toISOString().slice(0, 10)
+    const use = async (time: string, count = 1, name: 'tunnel' | 'ssh' = 'tunnel') => {
+      received.length = 0
+      for (let i = 0; i < count; i++) {
+        recordBusinessEvent({
+          name: 'cloud.feature.use',
+          outcome: 'success',
+          organizationId: org,
+          correlationId: 'box-' + i,
+          occurredAt: new Date(`${yesterday}T${time}Z`),
+          feature:
+            name === 'ssh'
+              ? { name, evidence: 'authenticated_session', source: 'runner' }
+              : { name, evidence: 'successful_request', source: 'proxy' },
+        })
+      }
+      await Promise.all(instances.flatMap((analytics) => [...analytics['pending']]))
+      return received.length
+    }
+    const logged = jest.fn()
+    const unsubscribe = subscribeBusinessEvents(logged)
+    try {
+      expect(await use('10:00:00', 50)).toBe(1)
+      expect(logged).toHaveBeenCalledTimes(50)
+      expect(await use('10:59:59')).toBe(0)
+      expect(await use('11:00:00')).toBe(1)
+      expect(await redis.ttl(`analytics:tunnel-use:${org}:${yesterday}T10`)).toBeGreaterThan(7 * 86_400)
+
+      status = 503
+      await use('12:00:00')
+      status = 200
+      expect(await use('12:30:00')).toBe(1)
+      expect(await use('12:45:00')).toBe(0)
+
+      expect(await use('10:00:00', 2, 'ssh')).toBe(2 * instances.length)
+
+      const claim = jest.spyOn(redis, 'set').mockRejectedValue(new Error('redis failed'))
+      expect(await use('13:00:00')).toBe(0)
+      claim.mockRestore()
+
+      await consent.decide('creator', false)
+      await delay(5)
+      expect(await use('14:00:00')).toBe(0)
+      expect(await redis.exists(`analytics:tunnel-use:${org}:${yesterday}T14`)).toBe(0)
+    } finally {
+      unsubscribe()
+      await Promise.all(instances.map((analytics) => analytics.onApplicationShutdown()))
+      await new Promise<void>((resolve) => server.close(() => resolve()))
+    }
+  })
+
   it('sends CI webhook usage until the creator turns analytics off', async () => {
     const jobs: string[] = []
     const server = createServer(async (req, res) => {

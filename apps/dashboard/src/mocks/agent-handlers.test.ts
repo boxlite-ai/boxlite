@@ -106,7 +106,7 @@ it('offers models once an account is connected', async () => {
 })
 
 it('opens an agent that has its own screen', async () => {
-  const { id } = await api.open('claude', 'key-1')
+  const { id } = await api.open({ agent: 'claude' }, 'key-1')
   let start = await api.starting(id)
   for (let read = 0; read < 5 && start.phase !== 'done'; read++) start = await api.starting(id)
   expect(start).toMatchObject({ phase: 'done', agent: 'claude', agent_id: 'terminal' })

@@ -104,6 +104,8 @@ export type AgentAccount = {
   status: 'connected' | 'expired' | 'none' | 'in_box' | 'unavailable'
   /** Why a connected account cannot be used here. Without it, `unavailable` means not offered yet. */
   message?: string
+  /** Why the last one-time code did not connect this account. */
+  sign_in_error?: string
   connected_at?: string
   expires_at?: string
   /** What each agent can run with this account. Agents name the same model differently. */
@@ -119,7 +121,7 @@ export type AgentStart = {
   agent_id?: string
 }
 /** What the provider's sign-in page sends back through the browser. */
-export type SignInAnswer = { code: string; state: string; client_id: string }
+export type SignInAnswer = { code: string; state: string; client_id?: string }
 export type StartInput = {
   task: string
   agent: string
@@ -129,8 +131,12 @@ export type StartInput = {
   credential_id?: string
   fallback_ids?: string[]
 }
+export type TerminalInput = { task?: string; repository?: string } & (
+  | { agent: string; account?: never; model?: never }
+  | { agent: 'codex'; account: 'chatgpt'; model: string }
+)
 
-export type AgentStatus = 'needs_input' | 'working' | 'idle' | 'failed'
+export type AgentStatus = 'needs_input' | 'working' | 'idle' | 'failed' | 'unavailable'
 /** What an agent does now, and the newest turn when that is needed to tell. */
 export type AgentNow = { state: AgentState; latest?: AgentTurn }
 /** Whether `state` alone says what to show. An agent at rest also needs its newest turn. */
@@ -144,7 +150,8 @@ const TAKES_A_MESSAGE_MS = 1000
 
 export function agentStatus(boxState: string, now?: AgentNow): { status: AgentStatus; need?: string } {
   // A sleeping Box keeps its conversation, so the agent waits rather than fails.
-  if (boxState !== 'started' || !now) return { status: 'idle' }
+  if (boxState !== 'started') return { status: 'idle' }
+  if (!now) return { status: 'unavailable' }
   const { state, latest } = now
   const [request] = state.requests
   if (request)
@@ -261,9 +268,8 @@ export function agentsApi(http: AxiosInstance, org: string) {
     /** The server answers a repeated `key` with the start it already made. */
     start: (input: StartInput, key: string) =>
       post<{ id: string }>(base + '/agent-starts', input, { 'Idempotency-Key': key }),
-    /** Opens an agent that has its own screen and sign-in. */
-    open: (agent: string, key: string, task?: string, repository?: string) =>
-      post<{ id: string }>(base + '/agent-starts/terminal', { agent, task, repository }, { 'Idempotency-Key': key }),
+    open: (input: TerminalInput, key: string) =>
+      post<{ id: string }>(base + '/agent-starts/terminal', input, { 'Idempotency-Key': key }),
     starting: (id: string, signal?: AbortSignal) => get<AgentStart>(`${base}/agent-starts/${segment(id)}`, signal),
 
     wake: (boxId: string) => post(box(boxId) + '/start'),

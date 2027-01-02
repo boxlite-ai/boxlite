@@ -28,7 +28,6 @@
 .navigation-icon[data-icon='github'] > svg > path:first-child,
 .navigation-icon[data-icon='management'] > svg > path,
 .navigation-icon[data-icon='domain'] > svg > circle,
-.navigation-icon[data-icon='registry'] > svg > rect,
 .navigation-icon[data-icon='billing'] > svg > rect,
 .navigation-icon[data-icon='checkpoint'] > svg > circle {
   fill: transparent;
@@ -39,19 +38,16 @@
 .navigation-icon[data-selected='true'][data-icon='github'] > svg > path:first-child,
 .navigation-icon[data-selected='true'][data-icon='management'] > svg > path,
 .navigation-icon[data-selected='true'][data-icon='domain'] > svg > circle,
-.navigation-icon[data-selected='true'][data-icon='registry'] > svg > rect,
 .navigation-icon[data-selected='true'][data-icon='billing'] > svg > rect,
 .navigation-icon[data-selected='true'][data-icon='checkpoint'] > svg > circle {
   fill: currentColor;
 }
 .navigation-icon[data-icon='domain'] > svg > path,
-.navigation-icon[data-icon='registry'] > svg > line,
 .navigation-icon[data-icon='billing'] > svg > line,
 .navigation-icon[data-icon='checkpoint'] > svg > path:last-child {
   transition: stroke 160ms ease-out;
 }
 .navigation-icon[data-selected='true'][data-icon='domain'] > svg > path,
-.navigation-icon[data-selected='true'][data-icon='registry'] > svg > line,
 .navigation-icon[data-selected='true'][data-icon='billing'] > svg > line,
 .navigation-icon[data-selected='true'][data-icon='checkpoint'] > svg > path:last-child {
   stroke: var(--navigation-icon-inverse);

@@ -14,14 +14,16 @@ import {
 } from '@/components/ui/dropdown-menu'
 import { Check, ChevronDown, GitBranch, Plus, Trash2 } from '@/components/ui/icon'
 import { Input } from '@/components/ui/input'
+import { RadioGroup, RadioGroupCard } from '@/components/ui/radio-group'
 import { useAppMutation } from '@/hooks/mutations/useAppMutations'
 import { useAppEnvironments } from '@/hooks/queries/useAppsQuery'
+import { useLatestRequest } from '@/hooks/useLatestRequest'
 import { useAppsScope } from '@/lib/apps/client'
 import { appStatusOf, nameProblem } from '@/lib/apps/format'
 import type { EnvironmentSummary } from '@/lib/apps/types'
 import { handleApiError } from '@/lib/error-handling'
 import { cn } from '@/lib/utils'
-import { useState } from 'react'
+import { useRef, useState } from 'react'
 import { toast } from 'sonner'
 import { FlatButton, DIALOG_FRAME } from './spec'
 
@@ -45,7 +47,7 @@ export function EnvironmentSwitcher({
   /** Deletes the current environment (asks first); main is deleted only with the App. */
   onDelete: () => void
 }) {
-  const { data: envs = [] } = useAppEnvironments(appId)
+  const { data: envs = [], isError, isLoading, refetch } = useAppEnvironments(appId)
   const { canWrite } = useAppsScope()
   const [creating, setCreating] = useState(false)
   return (
@@ -69,6 +71,17 @@ export function EnvironmentSwitcher({
           className="w-[23rem] max-w-[calc(100vw-2rem)] font-sans text-body"
         >
           <div className="px-2 py-1.5 text-meta text-muted-foreground">Environments</div>
+          {isError && (
+            <DropdownMenuItem
+              onSelect={(event) => {
+                event.preventDefault()
+                void refetch()
+              }}
+            >
+              Couldn’t load environments. Retry
+            </DropdownMenuItem>
+          )}
+          {isLoading && <DropdownMenuItem disabled>Loading environments…</DropdownMenuItem>}
           {envs.map((env) => {
             const status = appStatusOf(env.status)
             return (
@@ -96,7 +109,11 @@ export function EnvironmentSwitcher({
             )
           })}
           <DropdownMenuSeparator />
-          <DropdownMenuItem disabled={!canWrite} className="cursor-pointer gap-3" onClick={() => setCreating(true)}>
+          <DropdownMenuItem
+            disabled={!canWrite || !envs.length || isError}
+            className="cursor-pointer gap-3"
+            onClick={() => setCreating(true)}
+          >
             <span className="w-4">
               <Plus className="size-4" />
             </span>
@@ -152,21 +169,27 @@ function NewEnvironmentDialog({
   onCreated: (name: string) => void
 }) {
   const mutation = useAppMutation()
+  const beginCreation = useLatestRequest()
+  const submitting = useRef(false)
   const [name, setName] = useState('')
   const [from, setFrom] = useState<string>(current)
   const [withData, setWithData] = useState(false)
   const taken = envs.some((e) => e.name === name)
   const error = !name ? null : taken ? `${name} already exists.` : nameProblem(name)
-  const blocked = !name || !!error || mutation.isPending
+  const blocked = !name || !!error || mutation.isPending || !envs.some((env) => env.name === from)
 
   const create = async () => {
-    if (blocked) return
+    if (blocked || submitting.current) return
+    submitting.current = true
+    const isCurrent = beginCreation()
     try {
       await mutation.mutateAsync({ kind: 'createEnvironment', appId, name, from, withData })
       toast.success(`${name} created`)
-      onCreated(name)
+      if (isCurrent()) onCreated(name)
     } catch (err) {
       handleApiError(err, 'Failed to create the environment')
+    } finally {
+      submitting.current = false
     }
   }
 
@@ -187,6 +210,7 @@ function NewEnvironmentDialog({
           <Input
             autoFocus
             value={name}
+            onChangeCapture={beginCreation}
             onChange={(e) => setName(e.target.value.toLowerCase())}
             onKeyDown={(e) => e.key === 'Enter' && void create()}
             placeholder="staging"
@@ -197,19 +221,23 @@ function NewEnvironmentDialog({
             {error ?? 'Its own URL, assigned when created · its own Box'}
           </span>
         </label>
-        <div className="flex flex-col gap-2" role="radiogroup">
+        <RadioGroup
+          aria-label="Branch source"
+          value={`${from}:${withData}`}
+          onValueChange={(choice) => {
+            const source = sources.find((option) => `${option.id}:${option.withData}` === choice)
+            if (!source) return
+            beginCreation()
+            setFrom(source.id)
+            setWithData(source.withData)
+          }}
+        >
           {sources.map((source) => (
-            <button
+            <RadioGroupCard
               key={`${source.id}:${source.withData}`}
-              type="button"
-              role="radio"
-              aria-checked={from === source.id && withData === source.withData}
-              onClick={() => {
-                setFrom(source.id)
-                setWithData(source.withData)
-              }}
+              value={`${source.id}:${source.withData}`}
               className={cn(
-                'flex flex-col items-start gap-0.5 border px-3 py-2 text-left transition-colors',
+                'flex flex-col items-start gap-0.5 border px-3 py-2 text-left transition-colors focus-visible:ring-2 focus-visible:ring-ring [overflow-wrap:anywhere]',
                 from === source.id && withData === source.withData
                   ? 'border-foreground/50 bg-card'
                   : 'border-border hover:border-brand',
@@ -217,9 +245,9 @@ function NewEnvironmentDialog({
             >
               <span className="text-foreground">{source.label}</span>
               <span className="text-meta text-muted-foreground">{source.hint}</span>
-            </button>
+            </RadioGroupCard>
           ))}
-        </div>
+        </RadioGroup>
         <span className="text-meta text-muted-foreground">
           Files are never copied, and variables are your agent&apos;s to set. The new environment starts with nothing
           deployed; hand it to your agent from its Overview.

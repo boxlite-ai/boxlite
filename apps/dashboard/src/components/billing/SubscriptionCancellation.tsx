@@ -1,8 +1,9 @@
 /* Copyright 2026 BoxLite AI · SPDX-License-Identifier: AGPL-3.0 */
 import { createContext, useContext, useEffect, useRef, useState, type ReactNode } from 'react'
-import { useQueryClient } from '@tanstack/react-query'
+import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { useApi } from '@/hooks/useApi'
 import { queryKeys } from '@/hooks/queries/queryKeys'
+import { useBillingWritePending } from '@/hooks/queries/billingQueries'
 import { OrganizationUserRoleEnum } from '@boxlite-ai/api-client'
 import { format } from 'date-fns'
 import type { OrganizationPlan } from '@/billing-api'
@@ -57,6 +58,7 @@ function CancellationController({ organizationId, children }: { organizationId: 
   const api = useApi()
   const { billingApi } = api
   const queryClient = useQueryClient()
+  const planWritePending = useBillingWritePending('plan', organizationId)
   const [plan, setPlan] = useState<OrganizationPlan | null>(null)
   const [open, setOpen] = useState(false)
   const [selectedReasons, setReasons] = useState<string[]>([])
@@ -119,8 +121,19 @@ function CancellationController({ organizationId, children }: { organizationId: 
       if (mounted.current) setUnsaved(feedback)
     }
   }
+  const cancel = useMutation({
+    mutationKey: queryKeys.billing.write('plan'),
+    mutationFn: async ({ organizationId: id }: { organizationId: string }) => {
+      try {
+        await billingApi.downgradePlan(id, null, 15_000)
+      } catch {
+        // A lost response can still mean success. Read state without replaying the POST.
+      }
+      return mounted.current ? refresh() : undefined
+    },
+  })
   async function submit() {
-    if (busy.current || !plan) return
+    if (busy.current || planWritePending || !plan) return
     busy.current = true
     setPending(true)
     setError('')
@@ -128,7 +141,7 @@ function CancellationController({ organizationId, children }: { organizationId: 
       const current = await refresh()
       if (!mounted.current) return
       if (!current) throw new Error('Plan status unavailable')
-      if (!sameTerms(current)) {
+      if (!sameTerms(current) || (!canceled(current) && current.pendingPlanId !== plan.pendingPlanId)) {
         setPlan(current)
         setAttempted(false)
         setError('Your plan changed. Review the updated details before confirming again.')
@@ -145,13 +158,7 @@ function CancellationController({ organizationId, children }: { organizationId: 
         return
       }
       setAttempted(true)
-      try {
-        await billingApi.downgradePlan(organizationId, null, 15_000)
-      } catch {
-        // A lost response can still mean success. Read state; never replay this POST automatically.
-      }
-      if (!mounted.current) return
-      const updated = await refresh()
+      const updated = await cancel.mutateAsync({ organizationId })
       if (!mounted.current) return
       if (updated && sameTerms(updated) && canceled(updated)) await complete()
       else setError('Cancellation could not be confirmed. Your answers are kept. Check status before trying again.')
@@ -257,7 +264,7 @@ function CancellationController({ organizationId, children }: { organizationId: 
                   ? 'Trial conversion is already in progress. A payment may already be processing. Canceling stops renewal; a completed conversion payment is handled by billing.'
                   : trial
                     ? `Your trial will not convert to a paid subscription. Trial access continues until ${ends}.`
-                    : `Your ${plan.planName} quota and concurrency remain available until ${ends}. Your subscription will not renew.`}
+                    : `Your ${plan.planName} quota and Box limit remain available until ${ends}. Your subscription will not renew.`}
               </p>
               {plan.pendingPlanId && (
                 <p className="text-body text-muted-foreground">This replaces your scheduled plan change.</p>
@@ -348,7 +355,7 @@ function CancellationController({ organizationId, children }: { organizationId: 
               <Button variant="outline" disabled={pending} onClick={() => setOpen(false)}>
                 {attempted ? 'Close' : 'Keep subscription'}
               </Button>
-              <Button variant="destructive" disabled={pending} onClick={submit}>
+              <Button variant="destructive" disabled={pending || planWritePending} onClick={submit}>
                 {pending && <Spinner className="size-4" />}
                 {attempted ? 'Check status' : 'Confirm cancellation'}
               </Button>
@@ -370,6 +377,7 @@ export function SubscriptionCancellationAction({
   compact?: boolean
 }) {
   const start = useContext(CancellationContext)
+  const planWritePending = useBillingWritePending('plan', organizationId)
   const keep = useKeepPlanMutation()
   const [error, setError] = useState(false)
   if (!start || plan.status === 'canceled') return null
@@ -383,7 +391,7 @@ export function SubscriptionCancellationAction({
           <Button
             variant="outline"
             size="sm"
-            disabled={keep.isPending}
+            disabled={keep.isPending || planWritePending}
             onClick={async () => {
               setError(false)
               try {
@@ -409,6 +417,7 @@ export function SubscriptionCancellationAction({
       variant="quiet"
       size={compact ? 'default' : 'sm'}
       className={compact ? 'h-auto min-h-7 px-0' : undefined}
+      disabled={planWritePending}
       onClick={() => start(plan)}
     >
       Cancel subscription

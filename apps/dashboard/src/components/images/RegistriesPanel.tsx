@@ -42,6 +42,7 @@ import {
 } from '@/hooks/mutations/useRegistryMutations'
 import { useBoxesByImageQuery } from '@/hooks/queries/useBoxesByImageQuery'
 import { useRegistriesQuery } from '@/hooks/queries/useRegistriesQuery'
+import { useLatestRequest } from '@/hooks/useLatestRequest'
 import { useSelectedOrganization } from '@/hooks/useSelectedOrganization'
 import { BoxliteError } from '@/api/errors'
 import { handleApiError } from '@/lib/error-handling'
@@ -176,10 +177,15 @@ function normalizePrefix(value: string): string {
  * nor test it, so the row shows what was given, not whether it still works.
  */
 export function RegistriesPanel() {
+  const { selectedOrganization } = useSelectedOrganization()
+  return <OrganizationRegistries key={selectedOrganization?.id} />
+}
+
+function OrganizationRegistries() {
   const [filter, setFilter] = useState('')
   const [searchParams, setSearchParams] = useSearchParams()
   const { selectedOrganization, organizationMembers, authenticatedUserHasPermission } = useSelectedOrganization()
-  const { data: inventory, error: listError, isFetching, refetch } = useRegistriesQuery()
+  const { data: inventory, error: listError, isLoading, isFetching, refetch } = useRegistriesQuery()
   const credentials = inventory ?? []
   const { byId } = useBoxesByImageQuery()
   const createRegistry = useCreateRegistryMutation()
@@ -194,26 +200,38 @@ export function RegistriesPanel() {
   const canWrite = authenticatedUserHasPermission(OrganizationRolePermissionsEnum.WRITE_REGISTRIES)
   const canDelete = authenticatedUserHasPermission(OrganizationRolePermissionsEnum.DELETE_REGISTRIES)
 
-  // A deploy without a secret store answers 501: not a failure to show as one.
-  const unsupported = listError instanceof BoxliteError && /not configured|unsupported/i.test(listError.message)
+  const unsupported =
+    listError instanceof BoxliteError &&
+    (listError.code === 'unsupported' ||
+      listError.statusCode === 501 ||
+      /not configured|unsupported/i.test(listError.message))
 
   const [formOpen, setFormOpen] = useState(false)
-  const [editing, setEditing] = useState<RegistryCredential | null>(null)
+  const connectButton = useRef<HTMLButtonElement>(null)
+  const results = useRef<HTMLDivElement>(null)
+  const [credential, setCredential] = useState<(RegistryCredential & { fixedScope: boolean }) | null>(null)
   const [form, setForm] = useState(EMPTY_FORM)
   const [pendingDelete, setPendingDelete] = useState<RegistryCredential | null>(null)
   const [saving, setSaving] = useState(false)
   const saveInFlight = useRef(false)
   const formSession = useRef(0)
+  const markDraft = useLatestRequest()
+  const markPassword = useLatestRequest()
 
   // A box's pull error links here with the host it failed on.
   useEffect(() => {
     const host = searchParams.get('connect')?.trim().toLowerCase()
-    if (host && canWrite && REGISTRY_HOSTNAME.test(host)) {
-      setForm({ ...EMPTY_FORM, registryHost: host })
-      setFormOpen(true)
-      setSearchParams({}, { replace: true })
+    if (!host || !canWrite || !REGISTRY_HOSTNAME.test(host) || isLoading) return
+    setSearchParams({}, { replace: true })
+    if (unsupported) {
+      if (document.activeElement === document.body) results.current?.focus()
+      return
     }
-  }, [searchParams, canWrite, setSearchParams])
+    // The pull-error link unmounts on navigation. Give the dialog a local opener for focus return.
+    if (document.activeElement === document.body) connectButton.current?.focus({ preventScroll: true })
+    setForm({ ...EMPTY_FORM, registryHost: host })
+    setFormOpen(true)
+  }, [searchParams, canWrite, isLoading, unsupported, setSearchParams])
 
   const membersById = useMemo(
     () => new Map(organizationMembers.map((member) => [member.userId, member.name || member.email])),
@@ -226,7 +244,7 @@ export function RegistriesPanel() {
   const closeForm = () => {
     formSession.current++
     setFormOpen(false)
-    setEditing(null)
+    setCredential(null)
     setForm(EMPTY_FORM)
     createRegistry.reset()
     updateRegistry.reset()
@@ -235,6 +253,9 @@ export function RegistriesPanel() {
   const registryHost = form.registryHost.trim().toLowerCase()
   const provider = PROVIDERS.find((p) => p.host === registryHost)
   const prefix = normalizePrefix(form.repositoryPrefix)
+  // A retained Connect draft can update its own saved login, never another scope.
+  const editing =
+    credential?.registryHost === registryHost && credential.repositoryPrefix === prefix ? credential : null
   const scope = `${registryHost}/${prefix}*`
 
   const handleSave = async (event: React.FormEvent) => {
@@ -244,6 +265,18 @@ export function RegistriesPanel() {
     saveInFlight.current = true
     setSaving(true)
     const session = formSession.current
+    const unchanged = markDraft()
+    const passwordUnchanged = markPassword()
+    const finish = (created?: RegistryCredential) => {
+      if (session !== formSession.current) return
+      if (unchanged()) return closeForm()
+      // A partial host or prefix can match the saved scope while the user is still typing.
+      if (created) setCredential({ ...created, fixedScope: false })
+      // Release the submitted credential without clearing a replacement typed during the request.
+      if (passwordUnchanged()) setForm((current) => ({ ...current, password: '' }))
+      if (editing) updateRegistry.reset()
+      else createRegistry.reset()
+    }
     try {
       if (editing) {
         await updateRegistry.mutateAsync({
@@ -254,10 +287,10 @@ export function RegistriesPanel() {
         toast.success('Credential updated', {
           description: 'New pulls use the updated login. Pulls already in progress may finish with the previous login.',
         })
-        if (session === formSession.current) closeForm()
+        finish()
         return
       }
-      await createRegistry.mutateAsync({
+      const created = await createRegistry.mutateAsync({
         credential: {
           registryHost,
           repositoryPrefix: prefix,
@@ -269,7 +302,7 @@ export function RegistriesPanel() {
       toast.success('Connected', {
         description: `Boxes can now pull from ${scope}. The first private pull is the test: nothing here can verify the token.`,
       })
-      if (session === formSession.current) closeForm()
+      finish(created)
     } catch (error) {
       if (error instanceof BoxliteError && /already exists/.test(error.message)) {
         toast.error(`${scope} already has a credential`, {
@@ -293,11 +326,10 @@ export function RegistriesPanel() {
       await deleteRegistry.mutateAsync({ id: credential.id, organizationId: selectedOrganization?.id })
       toast.success(`Removed the credential for ${credential.registryHost}/${credential.repositoryPrefix}`)
     } catch (error) {
-      // A 409 lists, by id, the boxes that still pull through it.
       if (error instanceof BoxliteError && /cannot be removed/.test(error.message)) {
         const names = conflictBoxIds(error.message).map((id) => byId.get(id)?.name ?? id)
         toast.error('Still in use', {
-          description: `Destroy ${names.join(', ')} first; they pull through this credential.`,
+          description: names.length ? `Boxes using this credential: ${names.join(', ')}` : error.message,
         })
         return
       }
@@ -317,14 +349,19 @@ export function RegistriesPanel() {
             disabled={inventory === undefined}
           />
           {canWrite && (
-            <AsciiButton variant="primary" data-console-action="new_registry" onClick={() => setFormOpen(true)}>
+            <AsciiButton
+              ref={connectButton}
+              variant="primary"
+              data-console-action="new_registry"
+              onClick={() => setFormOpen(true)}
+            >
               Connect a registry
             </AsciiButton>
           )}
         </div>
       )}
 
-      <div className="resource-content scroll-edge">
+      <div className="resource-content scroll-edge" ref={results} tabIndex={unsupported ? -1 : undefined}>
         {listError && inventory !== undefined && (
           <ResourceErrorNotice
             title="Could not refresh registries. Showing previously loaded data."
@@ -372,7 +409,7 @@ export function RegistriesPanel() {
                       size="sm"
                       type="button"
                       onClick={() => {
-                        setEditing(credential)
+                        setCredential({ ...credential, fixedScope: true })
                         setForm({ ...credential, password: '' })
                         setFormOpen(true)
                       }}
@@ -430,7 +467,7 @@ export function RegistriesPanel() {
 
       <Dialog open={formOpen} onOpenChange={(open) => !open && closeForm()}>
         <DialogContent>
-          <form onSubmit={handleSave} className="flex min-h-0 flex-1 flex-col">
+          <form onSubmit={handleSave} onChangeCapture={markDraft} className="flex min-h-0 flex-1 flex-col">
             <DialogHeader>
               <DialogTitle>{editing ? 'Update credential' : 'Connect a registry'}</DialogTitle>
               <DialogDescription>
@@ -450,16 +487,19 @@ export function RegistriesPanel() {
                     value={form.registryHost}
                     onChange={(event) => setForm({ ...form, registryHost: event.target.value })}
                     placeholder="registry.example.com"
-                    disabled={!!editing}
+                    disabled={credential?.fixedScope}
                     spellCheck={false}
                     autoCapitalize="none"
                     className="h-10 rounded-r-none font-mono focus-visible:z-10"
                     required
                   />
                   <Select
-                    disabled={!!editing}
+                    disabled={credential?.fixedScope}
                     value={provider?.host ?? ''}
-                    onValueChange={(value) => setForm({ ...form, registryHost: value })}
+                    onValueChange={(value) => {
+                      markDraft()
+                      setForm({ ...form, registryHost: value })
+                    }}
                   >
                     <SelectTrigger
                       aria-label="Registry presets"
@@ -511,6 +551,7 @@ export function RegistriesPanel() {
                   autoComplete="new-password"
                   aria-describedby="registry-secret-help"
                   value={form.password}
+                  onChangeCapture={markPassword}
                   onChange={(event) => setForm({ ...form, password: event.target.value })}
                   required
                 />
@@ -523,7 +564,7 @@ export function RegistriesPanel() {
                 <Input
                   id="registry-prefix"
                   aria-describedby="registry-prefix-help"
-                  disabled={!!editing}
+                  disabled={credential?.fixedScope}
                   value={form.repositoryPrefix}
                   onChange={(event) => setForm({ ...form, repositoryPrefix: event.target.value })}
                   placeholder="acme/"
@@ -562,8 +603,8 @@ export function RegistriesPanel() {
             <AlertDialogDescription asChild>
               <div className="space-y-2 font-sans text-meta">
                 <p>
-                  New boxes will no longer be able to pull private images it covers. It is refused while any box still
-                  pulls through it.
+                  New Boxes will lose access to these private images. Removal is blocked while a Box or checkpoint uses
+                  this credential.
                 </p>
                 <p>
                   The secret is destroyed here; revoke the token at the registry too if it should stop working

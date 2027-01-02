@@ -4,16 +4,19 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
+import { useLatestRequest } from '@/hooks/useLatestRequest'
+import { usePageTitle } from '@/hooks/usePageTitle'
 import { AsciiButton } from '@/components/ascii'
 import { LoadingStatus } from '@/components/LoadingStatus'
 import { RoutePath } from '@/enums/RoutePath'
 import { useApi } from '@/hooks/useApi'
 import { useSelectedOrganization } from '@/hooks/useSelectedOrganization'
 import { toast } from 'sonner'
-import { useState, useEffect, useRef } from 'react'
+import { useCallback, useState, useEffect, useRef } from 'react'
 import { useNavigate, useParams } from 'react-router-dom'
 
 export default function EmailVerify() {
+  usePageTitle('Verify email')
   const { organizationId, email, token } = useParams<{
     organizationId: string
     email: string
@@ -24,52 +27,47 @@ export default function EmailVerify() {
   const { onSelectOrganization } = useSelectedOrganization()
   const { billingApi } = useApi()
 
-  const attempts = useRef(new Map<string, Promise<boolean>>())
-  const completed = useRef<string | null>(null)
-
-  useEffect(() => setErrorMessage(''), [organizationId, email, token])
+  const startRequest = useLatestRequest()
+  const attempted = useRef<string | null>(null)
+  const [verified, setVerified] = useState(false)
+  const openBilling = useCallback(
+    async (id: string, active: () => boolean) => {
+      setErrorMessage('')
+      const selected = await onSelectOrganization(id, active).catch(() => false)
+      if (!active()) return
+      if (!selected) {
+        setErrorMessage('Email verified, but we could not open the organization.')
+        return
+      }
+      toast.success('Email verified')
+      navigate(RoutePath.BILLING, { replace: true })
+    },
+    [navigate, onSelectOrganization],
+  )
 
   useEffect(() => {
-    let cancelled = false
+    const key = JSON.stringify([organizationId, email, token])
+    // Strict Mode and a selection change can rerun this effect with the same one-time link.
+    if (attempted.current === key) return
+    attempted.current = key
+    const active = startRequest()
+    setVerified(false)
     if (!organizationId || !email || !token) {
       setErrorMessage('Invalid verification link')
       return
     }
-    const key = JSON.stringify([organizationId, email, token])
-    // Share the one-time verification across effect replay and selection updates.
-    if (!attempts.current.has(key)) {
-      attempts.current.set(
-        key,
-        billingApi.verifyOrganizationEmail(organizationId, email, token).then(async () => {
-          try {
-            return await onSelectOrganization(organizationId)
-          } catch {
-            return false
-          }
-        }),
-      )
-    }
-    void attempts.current.get(key)!.then(
-      (selected) => {
-        if (cancelled || completed.current === key) return
-        if (!selected) {
-          setErrorMessage(
-            'Email verified, but we could not open the organization. Continue to billing and select your organization.',
-          )
-          return
-        }
-        completed.current = key
-        toast.success('Email verified')
-        navigate(RoutePath.BILLING, { replace: true })
+    setErrorMessage('')
+    void billingApi.verifyOrganizationEmail(organizationId, email, token).then(
+      () => {
+        if (!active()) return
+        setVerified(true)
+        return openBilling(organizationId, active)
       },
       () => {
-        if (!cancelled) setErrorMessage('An error occurred while verifying your email')
+        if (active()) setErrorMessage('An error occurred while verifying your email')
       },
     )
-    return () => {
-      cancelled = true
-    }
-  }, [organizationId, email, token, billingApi, navigate, onSelectOrganization])
+  }, [organizationId, email, token, billingApi, openBilling, startRequest])
 
   if (!errorMessage) return <LoadingStatus title="Verifying your email…" offerHelp />
   return (
@@ -77,7 +75,22 @@ export default function EmailVerify() {
       <p role="alert" className="text-destructive">
         {errorMessage}
       </p>
-      <AsciiButton variant="primary" className="mt-5" type="button" onClick={() => navigate(RoutePath.BILLING)}>
+      {verified && organizationId && (
+        <AsciiButton
+          variant="primary"
+          className="mt-5"
+          type="button"
+          onClick={() => void openBilling(organizationId, startRequest())}
+        >
+          Retry switch
+        </AsciiButton>
+      )}
+      <AsciiButton
+        variant={verified ? 'quiet' : 'primary'}
+        className="mt-5"
+        type="button"
+        onClick={() => navigate(RoutePath.BILLING, { replace: true })}
+      >
         Go to billing
       </AsciiButton>
     </div>

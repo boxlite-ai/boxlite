@@ -9,13 +9,11 @@ import { ChartConfig, ChartContainer, ChartTooltip, ChartTooltipContent } from '
 import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from '@/components/ui/empty'
 import { AlertCircle, RefreshCw } from '@/components/ui/icon'
 import { ResourceLoadingState } from '@/components/ResourceLayout'
-import { useOwnerConcurrencyQuery, useOwnerPlanQuery } from '@/hooks/queries/billingQueries'
-import { usePlansQuery } from '@/hooks/queries/usePlansQuery'
-import { planConcurrencyLimit } from '@/lib/plan-concurrency'
+import { useOwnerConcurrencyQuery } from '@/hooks/queries/billingQueries'
 import { GetOrganizationUsageConcurrencyGranularityEnum } from '@boxlite-ai/api-client'
 import { subDays } from 'date-fns'
 import { useMemo, useState } from 'react'
-import { CartesianGrid, Line, LineChart, ReferenceLine, XAxis, YAxis } from 'recharts'
+import { CartesianGrid, Line, LineChart, XAxis, YAxis } from 'recharts'
 
 const chartConfig = {
   runningBoxes: { label: 'Concurrent boxes', color: 'hsl(var(--brand))' },
@@ -37,9 +35,6 @@ export function ConcurrencyTimeline() {
     return { from: subDays(to, 30), to }
   })
   const query = useOwnerConcurrencyQuery(GetOrganizationUsageConcurrencyGranularityEnum.DAY, window.from, window.to)
-  const { data: organizationPlan } = useOwnerPlanQuery()
-  const { data: plans } = usePlansQuery()
-  const limit = planConcurrencyLimit(organizationPlan, plans)
   const points = useMemo<TimelinePoint[]>(
     () =>
       (query.data?.points ?? []).map((point) => ({
@@ -49,16 +44,10 @@ export function ConcurrencyTimeline() {
     [query.data?.points],
   )
   const axisMaximum = concurrencyAxisMaximum(points)
-  const isLimitInChartRange = limit != null && limit <= axisMaximum
 
   return (
     <section>
-      <SectionTitle
-        title="Concurrency Timeline"
-        right={
-          limit != null ? <span className="font-mono text-meta text-muted-foreground">limit = {limit}</span> : undefined
-        }
-      />
+      <SectionTitle title="Concurrency Timeline" />
       <Panel>
         {query.isError ? (
           <Empty className="py-12">
@@ -66,7 +55,7 @@ export function ConcurrencyTimeline() {
               <EmptyMedia variant="icon" className="bg-destructive-background text-destructive">
                 <AlertCircle />
               </EmptyMedia>
-              <EmptyTitle className="text-destructive">Failed to load concurrency</EmptyTitle>
+              <EmptyTitle className="text-destructive-foreground">Failed to load concurrency</EmptyTitle>
               <EmptyDescription>Usage periods could not be read for this timeline.</EmptyDescription>
             </EmptyHeader>
             <EmptyContent>
@@ -106,9 +95,6 @@ export function ConcurrencyTimeline() {
                   width={36}
                   tick={{ fontSize: 10 }}
                 />
-                {isLimitInChartRange && (
-                  <ReferenceLine y={limit} stroke="hsl(var(--muted-foreground))" strokeDasharray="6 4" />
-                )}
                 <ChartTooltip
                   cursor={{ stroke: 'hsl(var(--border))', strokeDasharray: '3 3' }}
                   content={
@@ -135,10 +121,7 @@ export function ConcurrencyTimeline() {
                 />
               </LineChart>
             </ChartContainer>
-            <p className="mt-2 font-sans text-meta text-muted-foreground">
-              Daily snapshots from compute-bearing usage periods · the plan limit is informational; excess starts are
-              not rejected yet
-            </p>
+            <p className="mt-2 font-sans text-meta text-muted-foreground">Daily snapshots of running Boxes.</p>
           </div>
         )}
       </Panel>

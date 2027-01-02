@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
+import { fireEvent, getByLabelText, getByRole } from '@testing-library/dom'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
@@ -79,6 +80,46 @@ describe('AuditLogsView', () => {
     if (value == null) throw new Error(`Missing ${description}`)
     return value
   }
+
+  async function openDates() {
+    await render()
+    const trigger = getByRole<HTMLButtonElement>(host, 'button', { name: 'Select date range' })
+    await act(async () => vi.waitFor(() => expect(trigger.disabled).toBe(false)))
+    await act(async () => trigger.click())
+    return trigger
+  }
+
+  const clickOption = (name: string) => getByRole(document.body, 'button', { name }).click()
+
+  it('shows the applied time after a time-only edit to All time', async () => {
+    const trigger = await openDates()
+    await act(async () => clickOption('All time'))
+    await act(async () => trigger.click())
+    act(() => {
+      fireEvent.change(getByLabelText(document.body, 'From'), { target: { value: '13:00:00' } })
+    })
+    await act(async () => clickOption('Apply time range'))
+    await act(async () => vi.waitFor(() => expect(state.getOrganizationAuditLogs).toHaveBeenCalledTimes(2)))
+    expect(trigger.textContent).toContain('13:00:00')
+    expect(trigger.textContent).not.toContain('All time')
+    expect(state.getOrganizationAuditLogs.mock.calls[1][3].getHours()).toBe(13)
+    await act(async () => vi.waitFor(() => expect(trigger.disabled).toBe(false)))
+    await act(async () => trigger.click())
+    await act(async () => clickOption('All time'))
+    expect(trigger.textContent).toContain('All time')
+  })
+
+  it('discards an unapplied time when the picker is dismissed', async () => {
+    const trigger = await openDates()
+    const from = getByLabelText(document.body, 'From')
+    act(() => {
+      fireEvent.change(from, { target: { value: '13:00:00' } })
+    })
+    await act(async () => from.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })))
+    await act(async () => trigger.click())
+    expect(document.querySelector<HTMLInputElement>('input[type="time"]')?.value).toBe('00:00:00')
+    expect(state.getOrganizationAuditLogs).toHaveBeenCalledOnce()
+  })
 
   it('narrows the organization logs to the chosen resource type', async () => {
     await render()
@@ -216,6 +257,15 @@ describe('AuditLogsView', () => {
     await choose('Action', 'Deleted')
     await act(async () => vi.waitFor(() => expect(host.textContent).toContain('No matching events')))
     expect(state.getOrganizationAuditLogs).toHaveBeenCalledTimes(2)
+  })
+
+  it('offers recovery when the organization audit fails', async () => {
+    state.getOrganizationAuditLogs.mockRejectedValueOnce(new Error('offline'))
+    await render()
+    await act(async () => vi.waitFor(() => expect(host.textContent).toContain('Could not load audit events')))
+    const retry = Array.from(host.querySelectorAll('button')).find((node) => node.textContent === 'Retry')
+    await act(async () => requireElement(retry, 'Retry button').click())
+    await act(async () => vi.waitFor(() => expect(state.getOrganizationAuditLogs).toHaveBeenCalledTimes(2)))
   })
 
   it('offers recovery when Box audit fails instead of reporting an empty history', async () => {
@@ -446,17 +496,50 @@ describe('AuditLogsView', () => {
     )
   })
 
+  const boxEvent = {
+    id: 'evt-kbd-1',
+    actorId: 'user-1',
+    actorEmail: 'alice@example.com',
+    action: 'create',
+    targetType: 'box',
+    targetId: 'box-7',
+    statusCode: 201,
+    createdAt: '2026-12-02T00:00:00.000Z',
+  }
+
+  it('returns to the previous audit page after the next page and its retry fail', async () => {
+    state.getOrganizationAuditLogs
+      .mockResolvedValueOnce({ data: { items: [boxEvent], total: 26, page: 1, totalPages: 2, nextToken: 'more' } })
+      .mockRejectedValue(new Error('offline'))
+    await render()
+    await act(async () => vi.waitFor(() => expect(host.textContent).toContain('Page 1 of 2')))
+    await act(async () => requireElement(host.querySelector<HTMLButtonElement>('button[title="Next"]'), 'Next').click())
+    await act(async () => vi.waitFor(() => expect(host.textContent).toContain('Could not load audit events')))
+    await act(async () => clickOption('Retry'))
+    await act(async () => vi.waitFor(() => expect(state.getOrganizationAuditLogs).toHaveBeenCalledTimes(3)))
+    expect(state.getOrganizationAuditLogs.mock.calls[2]).toEqual(state.getOrganizationAuditLogs.mock.calls[1])
+    await act(async () => clickOption('Previous'))
+    await act(async () => vi.waitFor(() => expect(host.textContent).toContain('Page 1 of 2')))
+    expect(host.textContent).toContain('box-7')
+    expect(state.getOrganizationAuditLogs).toHaveBeenCalledTimes(3)
+  })
+
+  it('keeps audit events visible until a failed refresh is retried', async () => {
+    state.getOrganizationAuditLogs
+      .mockResolvedValueOnce({ data: { items: [boxEvent], total: 1, page: 1, totalPages: 1 } })
+      .mockRejectedValueOnce(new Error('offline'))
+    await render()
+    await act(async () => vi.waitFor(() => expect(host.textContent).toContain('box-7')))
+    await act(async () => clickOption('Refresh'))
+    await act(async () => vi.waitFor(() => expect(host.textContent).toContain('Could not refresh audit events')))
+    expect(host.textContent).toContain('box-7')
+    await act(async () => clickOption('Retry'))
+    await act(async () => vi.waitFor(() => expect(host.textContent).not.toContain('Could not refresh audit events')))
+    expect(state.getOrganizationAuditLogs).toHaveBeenCalledTimes(3)
+    expect(host.textContent).not.toContain('box-7')
+  })
+
   it('opens event details from a focusable View details button on each row', async () => {
-    const boxEvent = {
-      id: 'evt-kbd-1',
-      actorId: 'user-1',
-      actorEmail: 'alice@example.com',
-      action: 'create',
-      targetType: 'box',
-      targetId: 'box-7',
-      statusCode: 201,
-      createdAt: '2026-12-02T00:00:00.000Z',
-    }
     state.getOrganizationAuditLogs
       .mockReset()
       .mockResolvedValueOnce({ data: { items: [boxEvent], total: 1, page: 1, totalPages: 1 } })

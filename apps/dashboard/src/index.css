@@ -30,6 +30,16 @@ html {
   scrollbar-gutter: stable;
 }
 
+/* Sonner fades stacked controls with opacity, which leaves them in the Tab order. */
+[data-sonner-toast][data-expanded='false'][data-front='false'],
+[data-sonner-toast][data-visible='false'] {
+  visibility: hidden;
+}
+
+[data-sonner-toast][data-removed='true'] {
+  display: none;
+}
+
 @supports (scrollbar-gutter: stable) {
   /* Radix scroll locks must not compensate for the already reserved gutter. */
   html body[data-scroll-locked] {
@@ -334,9 +344,7 @@ body {
     }
   }
 
-  /* A brand segment travelling through a neutral track. Rest is `--border`,
-     not a pale brand tint: an empty segment is empty — the same rule the
-     quota and concurrency bars follow. */
+  /* Empty track segments use the same border color as the quota bar. */
   @keyframes seg-wave {
     0%,
     100% {
@@ -527,8 +535,21 @@ body {
 
 /* Shared desktop resource contracts. Consumers opt in; business layouts remain local. */
 @layer components {
-  .workspace {
+  /* Reserve the sticky bar in the viewport. Nested lists own their own sticky headers.
+     Filter rings enclose the 44px field around a 20px input. */
+  :root:has(.workspace) {
     --app-header-height: 64px;
+    scroll-padding-top: calc(var(--app-header-height) + var(--app-banner-height, 0px) + 14px);
+  }
+  :root:has(.workspace-with-banner) {
+    --app-banner-height: 4rem;
+  }
+  @media (min-width: 768px) {
+    :root:has(.workspace-with-banner) {
+      --app-banner-height: 3rem;
+    }
+  }
+  .workspace {
     --app-workspace-height: calc(100dvh - var(--app-banner-height, 0px));
     --app-content-height: calc(var(--app-workspace-height) - var(--app-header-height));
     @apply flex min-w-0 flex-1 flex-col;
@@ -624,6 +645,9 @@ body {
     @apply pointer-events-none fixed right-[60px] top-6 z-50 text-label leading-4 text-muted-foreground md:right-[100px];
   }
   @media (min-width: 1024px) {
+    :root:has(.workspace[data-sidebar='open']) {
+      --app-header-height: 0px;
+    }
     .workspace {
       --nav-width: clamp(188px, 18.8vw, 218px);
       --sidebar-progress: 1;
@@ -806,10 +830,6 @@ body {
   }
   .resource-list-row {
     @apply min-h-12 border-b border-border/60 px-4 py-2 text-body transition-colors hover:bg-accent/40 focus-within:bg-accent/40;
-  }
-  .workspace [role='tabpanel'],
-  .workspace .app-icon-action {
-    scroll-margin-top: calc(var(--app-header-height) + var(--app-banner-height, 0px) + 4px);
   }
   .app-icon-action {
     @apply inline-flex size-8 shrink-0 items-center justify-center rounded-control text-muted-foreground transition-colors hover:bg-control-hover hover:text-foreground;

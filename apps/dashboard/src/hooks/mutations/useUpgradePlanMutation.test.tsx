@@ -75,6 +75,13 @@ describe('useUpgradePlanMutation', () => {
     vi.clearAllMocks()
   })
 
+  it('refreshes the wallet after a trial downgrade changes available credit', async () => {
+    await act(async () => {
+      await downgradePlan?.mutateAsync({ organizationId: 'org-1', planId: 'starter' })
+    })
+    expect(invalidateQueries).toHaveBeenCalledWith({ queryKey: queryKeys.organization.wallet('org-1') })
+  })
+
   it.each(['upgrade', 'downgrade', 'keep'] as const)(
     'refreshes the changed organization limits after %s without waiting for that read',
     async (action) => {
