@@ -185,8 +185,7 @@ pub struct AgentSteeringReceipt {
     pub status: AgentSteeringStatus,
 }
 
-#[cfg_attr(feature = "rest", derive(serde::Deserialize))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[derive(serde::Deserialize, Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentOutcome {
     Answer,

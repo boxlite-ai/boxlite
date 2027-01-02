@@ -211,7 +211,6 @@ macro_rules! record_enum {
         fn $encode(value: $ty) -> &'static str {
             match value { $($variant => $wire),+ }
         }
-        #[cfg(feature = "rest")]
         fn $decode(value: &str) -> BoxliteResult<$ty> {
             match value { $($wire => Ok($variant),)+ other => Err(invalid($field, other)) }
         }
@@ -222,7 +221,6 @@ record_enum!(agent_status, parse_agent_status, AgentStatus, "status", {
     AgentStatus::Ready => "ready", AgentStatus::Busy => "busy", AgentStatus::Closing => "closing",
     AgentStatus::Closed => "closed", AgentStatus::Unknown => "unknown",
 });
-#[cfg(feature = "rest")]
 fn parse_turn_status(value: &str) -> BoxliteResult<super::AgentTurnStatus> {
     super::AgentTurnStatus::deserialize(
         serde::de::value::StrDeserializer::<serde::de::value::Error>::new(value),
@@ -233,7 +231,6 @@ record_enum!(steering_status, parse_steering_status, AgentSteeringStatus, "steer
     AgentSteeringStatus::Accepted => "accepted", AgentSteeringStatus::Applied => "applied",
     AgentSteeringStatus::Unused => "unused", AgentSteeringStatus::Unknown => "unknown",
 });
-#[cfg(feature = "rest")]
 fn parse_outcome(value: &str) -> BoxliteResult<super::AgentOutcome> {
     super::AgentOutcome::deserialize(
         serde::de::value::StrDeserializer::<serde::de::value::Error>::new(value),
@@ -290,7 +287,6 @@ pub(super) struct Capabilities {
     pub(super) idempotency_retention_seconds: Option<f64>,
 }
 
-#[cfg(feature = "rest")]
 #[derive(Deserialize)]
 pub(super) struct State {
     pub(super) id: String,
@@ -302,7 +298,6 @@ pub(super) struct State {
     pub(super) steering: Vec<Receipt>,
 }
 
-#[cfg(feature = "rest")]
 #[derive(Deserialize)]
 pub(super) struct Request {
     pub(super) id: String,
@@ -310,7 +305,6 @@ pub(super) struct Request {
     pub(super) kind: RequestKind,
 }
 
-#[cfg(feature = "rest")]
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub(super) enum RequestKind {
@@ -318,7 +312,6 @@ pub(super) enum RequestKind {
     Permission { tool: String, arguments: Value },
 }
 
-#[cfg(feature = "rest")]
 #[derive(Deserialize)]
 pub(super) struct Receipt {
     pub(super) id: String,
@@ -326,7 +319,6 @@ pub(super) struct Receipt {
     pub(super) status: String,
 }
 
-#[cfg(feature = "rest")]
 #[derive(Deserialize)]
 pub(super) struct Turn {
     pub(super) id: String,
@@ -338,7 +330,6 @@ pub(super) struct Turn {
     pub(super) steering: Vec<Receipt>,
 }
 
-#[cfg(feature = "rest")]
 #[derive(Deserialize)]
 pub(super) struct ResultRecord {
     pub(super) turn_id: String,
@@ -351,12 +342,10 @@ pub(super) struct ResultRecord {
     pub(super) error: Option<String>,
 }
 
-#[cfg(feature = "rest")]
 pub(super) fn invalid(field: &str, value: &str) -> BoxliteError {
     BoxliteError::Internal(format!("invalid REST agent {field}: {value}"))
 }
 
-#[cfg(feature = "rest")]
 impl TryFrom<ResultRecord> for AgentResult {
     type Error = BoxliteError;
     fn try_from(value: ResultRecord) -> BoxliteResult<Self> {
@@ -374,7 +363,6 @@ impl TryFrom<ResultRecord> for AgentResult {
     }
 }
 
-#[cfg(feature = "rest")]
 impl TryFrom<Turn> for AgentTurnState {
     type Error = BoxliteError;
     fn try_from(value: Turn) -> BoxliteResult<Self> {
@@ -409,7 +397,6 @@ impl TryFrom<Turn> for AgentTurnState {
     }
 }
 
-#[cfg(feature = "rest")]
 impl TryFrom<Receipt> for AgentSteeringReceipt {
     type Error = BoxliteError;
 
@@ -423,7 +410,6 @@ impl TryFrom<Receipt> for AgentSteeringReceipt {
     }
 }
 
-#[cfg(feature = "rest")]
 impl From<Request> for AgentRequest {
     fn from(value: Request) -> Self {
         let kind = match value.kind {
@@ -440,7 +426,6 @@ impl From<Request> for AgentRequest {
     }
 }
 
-#[cfg(feature = "rest")]
 impl TryFrom<State> for AgentState {
     type Error = BoxliteError;
 

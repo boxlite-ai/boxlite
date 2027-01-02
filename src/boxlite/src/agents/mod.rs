@@ -10,6 +10,7 @@
 //! Each implementation is one module whose agent type implements
 //! [`AgentBackend`]; `Agents::create` maps the implementation name to it.
 
+mod claude;
 mod codex;
 mod install;
 mod items;
@@ -191,7 +192,8 @@ impl Agents {
     /// Create an agent with initial configuration.
     ///
     /// Select `"opencode"` for the managed OpenCode service or `"codex"`
-    /// for a Box whose Runner prepared the Codex app-server.
+    /// for a Box whose Runner prepared the Codex app-server. `"claude"`
+    /// uses the Claude Code binary and relay settings installed in the Box.
     pub async fn create(&self, agent: &str, options: AgentCreateOptions) -> BoxliteResult<Agent> {
         let mut agent = self.create_inner(agent, options).await?;
         self.usage.count(&["agent.create"]);
@@ -211,6 +213,10 @@ impl Agents {
             return rest::create(&remote, agent, &options).await;
         }
         match agent {
+            claude::IMPLEMENTATION => {
+                self.require_local_runtime()?;
+                claude::attach(self, None, &options).await
+            }
             codex::IMPLEMENTATION => {
                 self.require_local_runtime()?;
                 codex::attach(self, None, &options).await
@@ -245,6 +251,9 @@ impl Agents {
             return rest::get(&remote, agent_id).await;
         }
         self.require_local_runtime()?;
+        if claude::is_agent_id(agent_id) {
+            return claude::attach(self, Some(agent_id), &AgentCreateOptions::default()).await;
+        }
         if codex::is_agent_id(agent_id) {
             return codex::attach(self, Some(agent_id), &AgentCreateOptions::default()).await;
         }
@@ -273,6 +282,10 @@ impl Agents {
             return rest::list(&remote, agent, &options).await;
         }
         match agent {
+            claude::IMPLEMENTATION => {
+                self.require_local_runtime()?;
+                claude::list(self, &options).await
+            }
             codex::IMPLEMENTATION => {
                 self.require_local_runtime()?;
                 codex::list(self, &options).await
@@ -551,9 +564,10 @@ async fn within_deadline<T>(
 
 fn unknown_implementation(agent: &str) -> BoxliteError {
     BoxliteError::Unsupported(format!(
-        "agent implementation {agent:?} is not supported; supported: {}, {}",
+        "agent implementation {agent:?} is not supported; supported: {}, {}, {}",
         opencode::IMPLEMENTATION,
-        codex::IMPLEMENTATION
+        codex::IMPLEMENTATION,
+        claude::IMPLEMENTATION
     ))
 }
 
