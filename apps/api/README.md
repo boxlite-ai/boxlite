@@ -700,7 +700,7 @@ The agent page can switch the model between turns. [`BoxModels`](src/agent-model
 
 #### Failed and repeated starts
 
-- **Failure:** the response carries `error`, and the job deletes its Box.
+- **Failure:** the response carries `error`, and the job then deletes its Box. The Box can still exist for a moment after `error` appears, so a test must wait for the deletion.
 - **Interruption:** the row is refreshed every 15 seconds. After two minutes of silence, `cleanUp` ends the start.
 - **Retries:** a client that lost the answer repeats its [`Idempotency-Key`](#request-idempotency-and-replay) and gets the same `id`.
 - **Late Boxes:** the Box name is saved before the Box exists, so `cleanUp` also deletes one that appears afterwards. Once its ID is known, only that Box is deleted.

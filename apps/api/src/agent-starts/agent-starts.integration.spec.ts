@@ -109,6 +109,14 @@ describeIfDatabase('agent starts (real PostgreSQL)', () => {
   }
   const goSilent = () => db.query(`UPDATE agent_start SET seen_at = now() - interval '3 minutes'`)
   const boxes = async () => (await db.query(`SELECT id FROM box WHERE "desiredState" <> 'destroyed'`)).length
+  /** A failed start shows its error before it deletes its Box, so this waits for the deletion. */
+  const noBoxLeft = async () => {
+    const deadline = Date.now() + 2000
+    while (await boxes()) {
+      if (Date.now() > deadline) throw new Error('A failed start left its Box behind')
+      await new Promise((next) => setTimeout(next, 5))
+    }
+  }
   /** Stops the job inside a step until `go` is called. */
   const pauseAt = (step: (call: Call) => boolean) => {
     let go = () => undefined as void
@@ -171,6 +179,8 @@ describeIfDatabase('agent starts (real PostgreSQL)', () => {
     })
     service = instance()
   })
+  // Each test names its first Box box-1, so a deletion that outlives its test would delete the next test's Box.
+  afterEach(() => Promise.allSettled(destroy.mock.results.map(({ value }) => value)))
 
   it('starts only Codex on a ChatGPT account from a one-time code', async () => {
     const openCode: StartInput = { ...task, agent: 'opencode', account: 'chatgpt', model: 'openai/gpt-6' }
@@ -473,7 +483,7 @@ describeIfDatabase('agent starts (real PostgreSQL)', () => {
       go()
       expect((await ended(id)).error).toContain('only member')
       expect(issueKey).not.toHaveBeenCalled()
-      expect(await boxes()).toBe(0)
+      await noBoxLeft()
     })
 
     it('discards the Box when the person disconnects before key issuance', async () => {
@@ -486,7 +496,7 @@ describeIfDatabase('agent starts (real PostgreSQL)', () => {
       expect(issueKey).toHaveBeenCalledTimes(1)
       expect(await db.query('SELECT 1 FROM agent_model_key')).toEqual([])
       expect(calls.some((c) => c.method === 'PUT')).toBe(false)
-      expect(await boxes()).toBe(0)
+      await noBoxLeft()
     })
   })
 
@@ -541,9 +551,8 @@ describeIfDatabase('agent starts (real PostgreSQL)', () => {
   ])('says why it failed in %s, and leaves no Box', async (phase, step, message, deleted) => {
     on = async (call) => (step(call) ? { status: 403, json: { error: { message } } } : undefined)
     expect(await ended((await service.start(ana, task)).id)).toMatchObject({ phase, error: message })
-    await new Promise((next) => setTimeout(next, 20))
+    await noBoxLeft()
     expect(destroy).toHaveBeenCalledTimes(deleted)
-    expect(await boxes()).toBe(0)
   })
 
   it.each([
@@ -724,7 +733,7 @@ describeIfDatabase('agent starts (real PostgreSQL)', () => {
     const { error } = await ended((await service.open(ana, 'claude')).id)
     expect(error).toContain('only member')
     expect(calls).toHaveLength(1)
-    expect(await boxes()).toBe(0)
+    await noBoxLeft()
     await expect(service.open(ana, 'claude')).rejects.toMatchObject({ status: 409 })
     expect(calls).toHaveLength(1)
   })
