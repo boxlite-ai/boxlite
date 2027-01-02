@@ -2241,7 +2241,7 @@ Activity does not require the optional logging ClickHouse instance.
 | `box.exec`, `box.file_upload`                       | `BoxliteProxyController`, for `POST …/exec` and `PUT …/files`                                                                                                                                                      | requested, then success or exception by the response status |
 | `tunnel.create`                                     | `BoxliteProxyController`, through `recordOutcomes`                                                                                                                                                                 | requested, success, exception                               |
 | `api_key.create`                                    | `ApiKeyService`, including platform bootstrap                                                                                                                                                                      | requested, success, exception                               |
-| `volume.create`, `volume.delete`                    | `VolumeService`, shared by REST and Dashboard                                                                                                                                                                      | requested, success, exception                               |
+| `volume.create`, `volume.delete`                    | `VolumeService` records the request, `VolumeManager` the [result](#volume-results)                                                                                                                                 | requested, success, exception                               |
 | `box.open`                                          | Authenticated preview proxy through the last-activity endpoint                                                                                                                                                     | success (sampled anonymous presence)                        |
 
 `org.balance_exhausted` and `org.balance_restored` use the organization ID as `correlation.id` and carry no amount.
@@ -2251,7 +2251,6 @@ Activity does not require the optional logging ClickHouse instance.
 - A crash or Redis timeout right after the list is saved can lose an event.
 - The first list ever saved records nothing. An organization already on it gets only the restored event.
 
-Volume success means the command entered the lifecycle queue, not that backing storage is ready or deleted.
 Force-deleting a missing or already-deleting volume is a no-op and emits no event. Mutation failures carry fixed
 categories, never resource names, key material or database error messages. API-key correlation is a fresh UUID
 for the attempt; volume correlation is the volume ID.
@@ -2301,6 +2300,21 @@ An event names its entity by `correlation.id`: the user id for `user.*` and `org
 id for box and tunnel events (volume ID or an API-key attempt UUID for those mutations). It also carries `organization.id`, so an organization's activity
 can be counted from the log alone. `user.login` has none, since a login spans organizations, and a
 registration carries its default organization on success only.
+
+### Volume results
+
+`VolumeService` records the request. `VolumeManager` records how the work ended, after it saves the volume's new state. Both use the volume ID as `correlation.id`.
+
+| Moment | `event.outcome` | Names the person |
+| --- | --- | --- |
+| Someone asks to create or delete a volume | `requested` | Yes |
+| The API refuses | `exception` | Yes |
+| The bucket exists, or the volume is deleted | `success` | No |
+| The object store fails | `exception`, with `conflict` for a bucket that still holds files and `internal` for anything else | No |
+
+A Filestore volume needs no bucket. Its creation records `success` with the request and names the person. Its deletion records `success` once the customer no longer has it; the files stay until our team removes them.
+
+If the API stops during the work, the volume stays `creating` or `deleting` and no result is recorded.
 
 ### Occurrence identity and job timing
 
