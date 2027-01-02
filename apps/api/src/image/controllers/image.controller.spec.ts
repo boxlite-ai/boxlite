@@ -78,7 +78,7 @@ describe('ImageController routing', () => {
     app.useGlobalInterceptors(new AuditInterceptor(new Reflector(), audit as never))
     // As `main.ts` installs it, so a body the DTO refuses is refused here too.
     app.useGlobalPipes(new ValidationPipe({ transform: true }))
-    await app.listen(0)
+    await app.listen(0, '127.0.0.1')
   })
 
   afterEach(async () => {

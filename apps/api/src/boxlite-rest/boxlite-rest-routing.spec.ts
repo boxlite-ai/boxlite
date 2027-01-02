@@ -133,7 +133,7 @@ describe('BoxLite REST routing', () => {
     app.setGlobalPrefix('api')
     // As main.ts validates every body, so a DTO's rules hold on its route here.
     app.useGlobalPipes(new ValidationPipe({ transform: true }))
-    await app.listen(0)
+    await app.listen(0, '127.0.0.1')
   }
 
   async function get(path: string): Promise<Response> {
@@ -225,6 +225,12 @@ describe('BoxLite REST routing', () => {
     expect(Reflect.getMetadata(PATH_METADATA, BoxliteBoxController)).toEqual(['v1/boxes', 'v1/:prefix/boxes'])
     expect(Reflect.getMetadata(PATH_METADATA, BoxliteProxyController)).toEqual(['v1/boxes', 'v1/:prefix/boxes'])
     expect(Reflect.getMetadata(PATH_METADATA, BoxliteVolumeController)).toEqual(['v1/volumes', 'v1/:prefix/volumes'])
+  })
+
+  it('binds its test server to loopback for 127.0.0.1 requests', async () => {
+    await startRoutingTestApp()
+
+    expect((app.getHttpServer().address() as AddressInfo).address).toBe('127.0.0.1')
   })
 
   it('registers canonical and legacy default-prefix routes in the Nest HTTP router', async () => {

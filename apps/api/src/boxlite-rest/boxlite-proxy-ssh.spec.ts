@@ -409,7 +409,7 @@ async function startSshApp(principal?: Record<string, unknown>): Promise<SshApp>
   }
   const app = (await builder.compile()).createNestApplication()
   app.setGlobalPrefix('api')
-  await app.listen(0)
+  await app.listen(0, '127.0.0.1')
   return { app, findOneByIdOrName, updateLastActivityAt, proxyHandler }
 }
 

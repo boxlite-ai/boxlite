@@ -30,7 +30,7 @@ describe('AdminProviderController', () => {
       .compile()
     const app = module.createNestApplication()
     app.setGlobalPrefix('api')
-    await app.listen(0)
+    await app.listen(0, '127.0.0.1')
     try {
       const { port } = app.getHttpServer().address() as AddressInfo
       const base = `http://127.0.0.1:${port}/api/admin/organizations`
@@ -92,7 +92,7 @@ describe('AdminProviderController', () => {
       .compile()
     const app: INestApplication = module.createNestApplication()
     app.setGlobalPrefix('api')
-    await app.listen(0)
+    await app.listen(0, '127.0.0.1')
     try {
       const address = app.getHttpServer().address() as AddressInfo
       const canonical = await fetch(`http://127.0.0.1:${address.port}/api/admin/organizations`)
@@ -126,7 +126,7 @@ describe('AdminProviderController', () => {
     const app = module.createNestApplication()
     app.setGlobalPrefix('api')
     app.useGlobalFilters(new AllExceptionsFilter({ incrementFailedAuth: jest.fn() } as never))
-    await app.listen(0)
+    await app.listen(0, '127.0.0.1')
     try {
       const address = app.getHttpServer().address() as AddressInfo
       const base = `http://127.0.0.1:${address.port}/api/admin/organizations`
@@ -276,7 +276,7 @@ describe('AdminProviderController', () => {
         .compile()
       const app: INestApplication = module.createNestApplication()
       app.setGlobalPrefix('api')
-      await app.listen(0)
+      await app.listen(0, '127.0.0.1')
       try {
         const address = app.getHttpServer().address() as AddressInfo
         const malformed = await fetch(`http://127.0.0.1:${address.port}/api/admin/${route}/not-a-uuid`)

@@ -68,7 +68,7 @@ describe('API key authorization', () => {
       .compile()
     app = moduleRef.createNestApplication()
     app.useGlobalPipes(new ValidationPipe({ transform: true }))
-    await app.listen(0)
+    await app.listen(0, '127.0.0.1')
   })
 
   afterAll(async () => app?.close())

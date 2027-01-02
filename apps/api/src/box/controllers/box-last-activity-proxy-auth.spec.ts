@@ -97,7 +97,7 @@ describe('BoxController access to details and activity', () => {
 
     app = moduleRef.createNestApplication()
     app.setGlobalPrefix('api')
-    await app.listen(0)
+    await app.listen(0, '127.0.0.1')
   }
 
   afterEach(async () => {
