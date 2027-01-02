@@ -244,6 +244,14 @@ databaseSuite('Account facts on delivered analytics events', () => {
     expect(received).toHaveLength(0)
   })
 
+  it('sends nothing for an organization that no longer exists, and does not use up its window', async () => {
+    const deleted = randomUUID()
+    const deliver = jest.fn(async () => true)
+    await new AccountFactsService(db, redis, consent).identifyOrganization(deleted, deliver)
+    expect(deliver).not.toHaveBeenCalled()
+    expect(await redis.exists(organizationFactsKey(deleted))).toBe(0)
+  })
+
   it('names the organization again after PostHog refuses it', async () => {
     reply = () => ({ status: 503, body: {} })
     await active()
