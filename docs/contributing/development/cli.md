@@ -193,7 +193,7 @@ fn test_run_exit_code_success() {
 3. In `src/main.rs`, add a branch in `run_cli` that calls the new command’s `execute`.
 4. Add tests in `boxlite-cli/tests/<command>.rs` and run `make test:integration:cli`.
 
-The eleven agent commands use two subcommand levels (`agent wait`).
+Agent commands use two subcommand levels (`agent wait` or `agent claude-auth`).
 `clap_complete` 4.6.3 emits their Fish options, but its second-level conditions
 match command names anywhere in the input. `generate_fish_completion` replaces
 those agent conditions with exact command-path checks so IDs, messages and option

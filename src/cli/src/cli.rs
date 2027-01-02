@@ -279,6 +279,11 @@ const MOUNT_SCOPES: &[CommandScope] = &[
 ];
 
 const AGENT_SCOPES: &[CommandScope] = &[
+    CommandScope {
+        name: "claude-auth",
+        globals: VOLUME_GLOBALS,
+        children: &[],
+    },
     box_command_scope("create", &[]),
     box_command_scope("ls", &[]),
     box_command_scope("items", &[]),
@@ -613,6 +618,17 @@ pub fn parse() -> Cli {
                     std::process::exit(1);
                 }
                 // Clap quotes unexpected positional and option values.
+                (Some("agent"), _)
+                    if matches
+                        .subcommand_matches("agent")
+                        .and_then(ArgMatches::subcommand_name)
+                        == Some("claude-auth") =>
+                {
+                    eprintln!(
+                        "Use boxlite agent claude-auth --label NAME. Pipe setup tokens on stdin. See --help."
+                    );
+                    std::process::exit(2);
+                }
                 (Some("secret"), ErrorKind::InvalidValue)
                     if matches
                         .subcommand_matches("secret")
@@ -949,7 +965,8 @@ pub enum Commands {
     /// for another operation. All operations support local and remote boxes.
     Ssh(crate::commands::ssh::SshArgs),
 
-    /// Agent instances and turns
+    /// Agent accounts, instances and turns
+    #[command(subcommand)]
     Agent(crate::commands::agent::AgentArgs),
 
     /// Start a long-running REST API server

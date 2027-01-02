@@ -80,7 +80,7 @@ pub fn initialize(cli: &mut Cli) -> Result<()> {
             | Commands::Images(_)
             | Commands::Info(_)
             | Commands::Logs(_)
-            | Commands::Agent(_)
+            | Commands::Agent(crate::commands::agent::AgentArgs::Box(_))
             | Commands::Completion(_)
     ) {
         return Ok(());

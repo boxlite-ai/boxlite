@@ -5,10 +5,10 @@ use serde_json::json;
 
 fn parse(args: &[&str]) -> AgentCommand {
     let cli = try_parse_from(["boxlite", "agent"].iter().chain(args)).unwrap();
-    let Commands::Agent(args) = cli.command else {
+    let Commands::Agent(AgentArgs::Box(command)) = cli.command else {
         panic!("expected agent command");
     };
-    args.command
+    command
 }
 
 #[test]
@@ -31,14 +31,11 @@ fn agents_create_groups_options_and_keeps_runtime_config_separate() {
     ])
     .unwrap();
     assert_eq!(cli.global.config.as_deref(), Some("/missing-runtime.json"));
-    let Commands::Agent(AgentArgs {
-        command:
-            AgentCommand::Create {
-                target,
-                agent,
-                options,
-            },
-    }) = cli.command
+    let Commands::Agent(AgentArgs::Box(AgentCommand::Create {
+        target,
+        agent,
+        options,
+    })) = cli.command
     else {
         panic!("expected create")
     };
@@ -332,9 +329,10 @@ fn agents_help_and_completion_include_every_flat_command() {
             .get_subcommands()
             .filter(|command| command.get_name() != "help")
             .count(),
-        11
+        12
     );
     for name in [
+        "claude-auth",
         "create",
         "ls",
         "items",
@@ -389,7 +387,14 @@ fn agents_help_and_completion_include_every_flat_command() {
         let mut output = Vec::new();
         generate_completion(&shell, "boxlite", &mut output);
         let output = String::from_utf8(output).unwrap();
-        for command in ["agent", "inspect", "events", "steer", "interrupt"] {
+        for command in [
+            "agent",
+            "claude-auth",
+            "inspect",
+            "events",
+            "steer",
+            "interrupt",
+        ] {
             assert!(output.contains(command), "{command} missing from {shell:?}");
         }
         let flag_prefix = if matches!(shell, Shell::Fish) {
