@@ -12,7 +12,13 @@ import { ProductAnalyticsConsent1795420800000 } from '../../migrations/pre-deplo
 import { AddSignupClaim1795996800000 } from '../../migrations/pre-deploy/1795996800000-add-signup-claim-migration'
 import { AddRecordingPreference1797800000000 } from '../../migrations/pre-deploy/1797800000000-add-recording-preference-migration'
 import { RestrictLegacyGrants1797868800000 } from '../../migrations/pre-deploy/1797868800000-restrict-legacy-grants-migration'
-import { AccountFactsService, accountFactsKey, organizationFactsKey } from './account-facts.service'
+import { CommerceInternalClient } from '../../commerce/commerce-internal.client'
+import {
+  AccountFactsService,
+  accountFactsKey,
+  organizationFactsKey,
+  organizationPlanKey,
+} from './account-facts.service'
 import { AnalyticsConsentService } from './analytics-consent.service'
 import { AnalyticsService } from './analytics.service'
 
@@ -36,6 +42,12 @@ databaseSuite('Account facts on delivered analytics events', () => {
   let consent: AnalyticsConsentService
   let server: Server
   let analytics: AnalyticsService
+  let billing: Server
+  let commerce: CommerceInternalClient
+  let commerceConfig: Record<string, string | undefined>
+  /** What the billing server answers; undefined leaves the request hanging. */
+  let plan: { status: number; body: unknown } | undefined
+  let planRequests: string[]
   let reply: (uuid: string) => { status: number; body: unknown }
   let received: { event: string; uuid: string; distinct_id: string; properties: Record<string, unknown> }[]
 
@@ -91,6 +103,11 @@ databaseSuite('Account facts on delivered analytics events', () => {
       response.writeHead(status, { 'Content-Type': 'application/json' }).end(JSON.stringify(body))
     })
     await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    billing = createServer((request, response) => {
+      planRequests.push(request.url ?? '')
+      if (plan) response.writeHead(plan.status, { 'Content-Type': 'application/json' }).end(JSON.stringify(plan.body))
+    })
+    await new Promise<void>((resolve) => billing.listen(0, '127.0.0.1', resolve))
     redis = new Redis({
       host: process.env.REDIS_HOST ?? '127.0.0.1',
       port: Number(process.env.REDIS_PORT ?? 6379),
@@ -102,6 +119,10 @@ databaseSuite('Account facts on delivered analytics events', () => {
   beforeEach(async () => {
     received = []
     reply = accepted
+    planRequests = []
+    plan = { status: 200, body: { plan: { planName: 'Starter', status: 'active' } } }
+    commerceConfig = {}
+    commerce = new CommerceInternalClient({ get: (key: string) => commerceConfig[key] } as TypedConfigService)
     await db.query('TRUNCATE product_analytics_consent')
     const keys = await redis.keys(schema + ':*')
     if (keys.length) await redis.del(keys.map((key) => key.slice(schema.length + 1)))
@@ -114,7 +135,7 @@ databaseSuite('Account facts on delivered analytics events', () => {
     analytics = new AnalyticsService(
       { get: (key: string) => config[key] } as TypedConfigService,
       consent,
-      new AccountFactsService(db, redis, consent),
+      new AccountFactsService(db, redis, consent, commerce),
     )
   })
   afterEach(async () => {
@@ -124,6 +145,7 @@ databaseSuite('Account facts on delivered analytics events', () => {
   afterAll(async () => {
     redis?.disconnect()
     await new Promise<void>((resolve) => server.close(() => resolve()))
+    await new Promise<void>((resolve) => billing.close(() => resolve()))
     await db?.destroy()
     await observer.query(`DROP SCHEMA "${schema}" CASCADE`)
     await observer.destroy()
@@ -247,7 +269,7 @@ databaseSuite('Account facts on delivered analytics events', () => {
   it('sends nothing for an organization that no longer exists, and does not use up its window', async () => {
     const deleted = randomUUID()
     const deliver = jest.fn(async () => true)
-    await new AccountFactsService(db, redis, consent).identifyOrganization(deleted, deliver)
+    await new AccountFactsService(db, redis, consent, commerce).identifyOrganization(deleted, deliver)
     expect(deliver).not.toHaveBeenCalled()
     expect(await redis.exists(organizationFactsKey(deleted))).toBe(0)
   })
@@ -260,6 +282,49 @@ databaseSuite('Account facts on delivered analytics events', () => {
     await active()
     await active()
     expect(organizationFacts()).toHaveLength(2)
+  })
+
+  describe('with billing set up', () => {
+    const plans = () => organizationFacts().filter((group) => group && 'plan' in (group as object))
+    const names = () => organizationFacts().filter((group) => group && 'name' in (group as object))
+
+    beforeEach(() => {
+      const origin = 'http://127.0.0.1:' + (billing.address() as AddressInfo).port
+      commerceConfig = {
+        billingApiUrl: origin + '/api/billing',
+        'usageExport.token': 'token',
+        'usageExport.url': origin,
+      }
+    })
+
+    it('sends the plan of an active organization once a day', async () => {
+      await Promise.all([active(), active()])
+      await active()
+      expect(plans()).toEqual([{ plan: 'Starter', plan_status: 'active', environment: 'test' }])
+      expect(planRequests).toEqual([`/api/billing/organization/${org}/plan`])
+      expect(await redis.ttl(organizationPlanKey(org))).toBeGreaterThan(86_000)
+    })
+
+    it.each([
+      ['fails', { status: 503, body: {} }],
+      ['never answers', undefined],
+    ])('still sends the name when billing %s, and asks again on the next event', async (_, answer) => {
+      plan = answer
+      await active()
+      expect(names()).toHaveLength(1)
+      expect(plans()).toHaveLength(0)
+      plan = { status: 200, body: {} }
+      await active()
+      expect(names()).toHaveLength(1)
+      expect(plans()).toEqual([{ plan: 'none', plan_status: 'none', environment: 'test' }])
+    })
+
+    it.each([ana, 'creator'])('does not ask billing while %s has usage analytics off', async (person) => {
+      await consent.setPreference(person, 'usage', false)
+      await active()
+      expect(planRequests).toEqual([])
+      expect(organizationFacts()).toHaveLength(0)
+    })
   })
 
   it('names no organization on other events or while its creator has usage analytics off', async () => {

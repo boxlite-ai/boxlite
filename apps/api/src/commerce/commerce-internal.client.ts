@@ -12,17 +12,26 @@ import { CommerceUnavailableError } from './commerce.errors'
 // Account creation waits on this call.
 const COMMERCE_INTERNAL_TIMEOUT_MS = 5_000
 
+// Nobody waits on this call. A missing answer is asked for again on the next event.
+const ORGANIZATION_PLAN_TIMEOUT_MS = 2_000
+
 // Commerce's own format (boxlite-commerce src/referral-codes/policy/referral-code.ts).
 // Checking it here keeps a code Commerce would reject from costing a request.
 const REFERRAL_CODE_PATTERN = /^[ABCDEFGHJKLMNPQRSTUVWXYZ23456789]{10}$/
+
+export type OrganizationPlanFacts = {
+  plan: string
+  plan_status: 'none' | 'trialing' | 'active' | 'past_due' | 'canceled'
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
 /**
- * Server-to-server calls to Commerce's internal routes, authenticated with the
- * shared service token. The validated internal base can include a path prefix.
+ * Server-to-server calls to Commerce, authenticated with the shared service
+ * token. Plans come from the billing API base, everything else from the internal
+ * base. Both can include a path prefix.
  */
 @Injectable()
 export class CommerceInternalClient {
@@ -71,6 +80,34 @@ export class CommerceInternalClient {
     return organizationId
   }
 
+  /**
+   * Reads an organization's plan for analytics. An unconverted trial is `trialing`, never `active`.
+   *
+   * @throws CommerceUnavailableError when Commerce gives no usable answer.
+   */
+  async organizationPlan(organizationId: string): Promise<OrganizationPlanFacts> {
+    const { token } = this.connection()
+    const baseUrl = this.configService.get('billingApiUrl')?.replace(/\/+$/, '')
+    let data: unknown
+    try {
+      const response = await axios.get<unknown>(`${baseUrl}/organization/${encodeURIComponent(organizationId)}/plan`, {
+        timeout: ORGANIZATION_PLAN_TIMEOUT_MS,
+        signal: AbortSignal.timeout(ORGANIZATION_PLAN_TIMEOUT_MS),
+        maxRedirects: 0,
+        headers: { authorization: `Bearer ${token}` },
+      })
+      data = response.data
+    } catch (error) {
+      throw this.unavailable('plan lookup', error)
+    }
+    const facts = parsePlan(data)
+    if (!facts) {
+      this.logger.error('Commerce plan lookup returned a malformed plan')
+      throw new CommerceUnavailableError('Commerce returned a malformed plan')
+    }
+    return facts
+  }
+
   private connection(): { baseUrl: string; token: string } {
     const baseUrl = this.configService.get('usageExport.url')
     const token = this.configService.get('usageExport.token')
@@ -87,6 +124,20 @@ export class CommerceInternalClient {
     this.logger.warn(message)
     return new CommerceUnavailableError(message)
   }
+}
+
+function parsePlan(data: unknown): OrganizationPlanFacts | undefined {
+  if (!isRecord(data)) return
+  // Commerce answers with an empty object for an organization without a plan.
+  if (Object.keys(data).length === 0) return { plan: 'none', plan_status: 'none' }
+  const { plan } = data
+  if (!isRecord(plan) || typeof plan.planName !== 'string' || !plan.planName) return
+  const { planName, status, trial } = plan
+  if (status === 'canceled' || status === 'past_due') return { plan: planName, plan_status: status }
+  if (status !== 'active') return
+  if (trial === undefined || trial === null) return { plan: planName, plan_status: 'active' }
+  if (!isRecord(trial) || typeof trial.conversionState !== 'string') return
+  return { plan: planName, plan_status: trial.conversionState === 'succeeded' ? 'active' : 'trialing' }
 }
 
 function failureReason(error: unknown): string {

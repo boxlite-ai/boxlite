@@ -3,6 +3,7 @@ import { InjectRedis } from '@nestjs-modules/ioredis'
 import { Injectable } from '@nestjs/common'
 import Redis from 'ioredis'
 import { DataSource } from 'typeorm'
+import { CommerceInternalClient, type OrganizationPlanFacts } from '../../commerce/commerce-internal.client'
 import { AnalyticsConsentService } from './analytics-consent.service'
 
 export type AccountFacts = {
@@ -31,6 +32,7 @@ type AccountRow = {
 const windowSeconds = 24 * 60 * 60
 export const accountFactsKey = (userId: string) => `analytics:account-facts:${userId}`
 export const organizationFactsKey = (organizationId: string) => `analytics:organization-facts:${organizationId}`
+export const organizationPlanKey = (organizationId: string) => `analytics:organization-plan:${organizationId}`
 
 /** Keeps PostHog people and organizations named without a browser, each about once a day. */
 @Injectable()
@@ -39,6 +41,7 @@ export class AccountFactsService {
     private readonly db: DataSource,
     @InjectRedis() private readonly redis: Redis,
     private readonly consent: AnalyticsConsentService,
+    private readonly commerce: CommerceInternalClient,
   ) {}
 
   /** `deliver` reports whether PostHog accepted the event. A refusal lets a later event carry the facts. */
@@ -69,6 +72,19 @@ export class AccountFactsService {
       // PostHog keeps a property that is left out. Sending null could erase an answer saved after this read.
       const { use_case, ...facts } = row
       return deliver({ ...facts, ...(use_case && { use_case }) })
+    })
+  }
+
+  /** Like `identifyOrganization`, for the plan. Its own window keeps a billing failure from delaying the name. */
+  async identifyPlan(
+    organizationId: string,
+    deliver: (facts: OrganizationPlanFacts) => Promise<boolean>,
+  ): Promise<void> {
+    if (!this.commerce.isConfigured()) return
+    await this.consent.deliverOnce(organizationPlanKey(organizationId), windowSeconds, async () => {
+      // The client has logged the failure. Reporting it undelivered lets a later event ask again.
+      const facts = await this.commerce.organizationPlan(organizationId).catch(() => undefined)
+      return facts ? deliver(facts) : false
     })
   }
 
