@@ -133,9 +133,9 @@ export function formatAmount(amount: number): string {
   }).format((amount ?? 0) / 100)
 }
 
-/** Whole-dollar rendering of a cents amount — plan prices and quotas have no fractional part. */
-export function formatWholeDollars(cents: number): string {
-  return formatMoney((cents ?? 0) / 100, { minimumFractionDigits: 0, maximumFractionDigits: 0 })
+/** Keep the catalog's exact price, omitting only a trailing .00. */
+export function formatPlanAmount(cents: number): string {
+  return formatMoney(cents / 100, { minimumFractionDigits: cents % 100 ? 2 : 0 })
 }
 
 export function formatMoney(

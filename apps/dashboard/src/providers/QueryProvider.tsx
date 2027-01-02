@@ -13,10 +13,9 @@ export const queryClient = new QueryClient({
     queries: {
       staleTime: 1000 * 60 * 5, // 5 minutes
       gcTime: 1000 * 60 * 10, // 10 minutes (previously cacheTime)
-      retry: (failureCount, error: any) => {
-        if (error?.response?.status >= 400 && error?.response?.status < 500) {
-          return false
-        }
+      retry: (failureCount, error: Error & { statusCode?: number; response?: { status?: number } }) => {
+        const status = error?.statusCode ?? error?.response?.status
+        if (status !== undefined && status >= 400 && status < 500) return false
         return failureCount < 3
       },
       placeholderData: keepPreviousData,

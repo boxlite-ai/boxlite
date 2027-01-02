@@ -12,13 +12,13 @@ For example, `ada.l+dev@example.com` gets **Ada.l+dev's Project**.
 Accounts without an email start with **Personal Project**.
 
 Existing organizations keep their names.
-Owners can rename their organization in **Organization → General** and invite members.
+Owners can rename their organization in **Organization → Settings → General** and invite members.
 Renaming an organization leaves the default membership unchanged.
 
 ## Welcome dialog
 
-Console opens one dialog for owners on entry, on any page; members never see it. It has
-no close button. Clicking outside the card or pressing Escape closes it.
+Console shows Welcome to owners on entry on any page. Choose **Skip**, click
+outside the card or press Escape to stay on the current page. Members skip Welcome.
 
 **First visit in a browser.** The dialog welcomes the owner and offers the seven current
 use cases as optional single-choice tiles.
@@ -31,17 +31,39 @@ use cases as optional single-choice tiles.
 Manage [analytics preferences](README.md#product-analytics-preferences) from **Profile → Privacy**.
 
 Closing records completion under `boxlite:welcome:<user>:<organization>` in local
-storage, so the welcome does not return in that browser. With a use case picked, completion
-waits for the save; if it fails, the welcome returns on the next load.
+storage, so the welcome does not return in that browser.
+Closing with a use case selected starts a save. If that request fails after dismissal, the welcome returns on the next load.
 
-**No card on file.** With billing configured and no card in the wallet, every page load
-asks for one in two steps. Step 1 notes Stripe's temporary $0.50 verification hold.
+If a save fails while the dialog is open, retry or choose **skip**.
+Escape also skips after a visible failure without repeating the save.
+
+Dismissing the dialog during a save cancels the checkout step. A successful save still marks Welcome complete.
+
+**Using credit.** Welcome offers a card when the current wallet confirms
+no card on file and a nonpositive available balance.
+A positive balance lets an owner complete the first visit with **Get started**.
+Loading, failed or missing balances do not trigger the offer.
+
+Verified owners with billing enabled can choose **Redeem code** in Welcome, check the destination
+organization, enter a coupon and choose **Redeem**. As in Wallet, manual
+redemption leaves the plan unchanged. Coupon links follow their
+own claim and card verification flow.
+
+| Owner action | Result |
+| --- | --- |
+| Submit a code | Welcome pauses checkout. Both Welcome and Wallet prevent another manual redemption for this organization until the request and refresh finish. |
+| Receive an error | Correct the code or retry it. |
+| Redeem successfully | Welcome closes and the wallet refreshes. |
+| Submit, then dismiss or switch organizations | The request may finish for the original organization. A late reply cannot open checkout or show a success message in the new context. |
+
+**Adding a card.** The offer returns on each page load while the wallet
+meets those conditions. Step 1 notes Stripe's temporary $0.50 verification hold.
 
 - **Eligible trial:** the dialog names every paid plan with a trial, for example "Try
   Starter or Team free for 3 days". Trial lengths come from the eligibility API.
-- **Plan choice:** step 2 lists each plan by name, cheapest first. One line states the
-  chosen plan's terms, such as "Free for 3 days, then $5.00/mo. Renews monthly until you
-  cancel in Billing."
+- **Plan choice:** step 2 lists each plan by name, cheapest first. Arrow keys change
+  the selected option. The chosen plan, trial length and monthly renewal price
+  stay beside **Start free trial**.
 - **No trial:** the dialog makes no trial claim, and **Add payment method** runs the
   shared `useConnectCard` setup.
 
@@ -52,16 +74,12 @@ offer again. If you stop checkout, reload Console to try again.
 Stripe's card-setup page shows no price, so the terms line is the disclosure before
 the card is taken. Billing finishes the subscription when Stripe returns there.
 
-With a card already on file, the plan applies at once. Closing hides the prompt until the
-next page load; every refresh asks again until the wallet reports a card.
+If a card appears while the dialog is open, review the plan in Billing.
+A payment challenge can require further action. See [payment recovery](README.md#plan-changes-and-payment-recovery)
+before making another purchase.
 
-Completion and closing only hide the dialog; they never change the entry page. The dialog
-sends no analytics events, because the shared onboarding contract accepts use-case events
-only from the retired Welcome page.
-
-Plans, card setup and promo codes stay in Billing. The plan confirmation states the trial
-and first charge whenever the owner is eligible, and always returns to Billing. A
-card-setup return resumes the confirmed upgrade from Billing.
+Dismissing the dialog keeps the current page open. The next visit checks
+the wallet again.
 
 ## Quickstart and prompt drafts
 

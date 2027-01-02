@@ -28,6 +28,7 @@ export function useOrganizationConcurrencyQuery({
 
   return useQuery<UsageConcurrencySeriesDto>({
     queryKey: queryKeys.organization.usage.concurrency(organizationId, queryRange),
+    placeholderData: undefined,
     queryFn: async () => {
       const response = await usageApi.getOrganizationUsageConcurrency(organizationId, from, to, granularity)
       return response.data

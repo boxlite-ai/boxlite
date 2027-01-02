@@ -5,16 +5,15 @@
 
 import { type Box } from '@boxlite-ai/api-client'
 import { Check, Copy } from '@/components/ui/icon'
-import { useMemo, useState, type RefCallback } from 'react'
+import { useMemo, type RefCallback } from 'react'
 import { generatePath, Link } from 'react-router-dom'
-import { toast } from 'sonner'
 import { RoutePath } from '@/enums/RoutePath'
 import { useImagesQuery } from '@/hooks/queries/useImagesQuery'
 import { useVolumesQuery } from '@/hooks/queries/useVolumesQuery'
 import { useRegions } from '@/hooks/useRegions'
 import { getBoxPublicId, getBoxPublicIdLabel } from '@/lib/box-identity'
 import { catalogNameOf, registryHostOf } from '@/lib/image-ref'
-import { copyToClipboard } from '@/lib/copy-text'
+import { useCopyToClipboard } from '@/hooks/useCopyToClipboard'
 import { getRelativeTimeString } from '@/lib/utils'
 import { BoxUsage } from './BoxUsage'
 import { BoxSecretBindings } from './BoxSecretBindings'
@@ -66,7 +65,7 @@ export function BoxOverview({
   sshStatusRef: RefCallback<HTMLDivElement>
 }) {
   const { getRegionName } = useRegions()
-  const [copied, setCopied] = useState(false)
+  const [copied, copy] = useCopyToClipboard({ timeout: 1300 })
   // Volumes this box mounts, with the stored handle resolved back to a name.
   const { data: allVolumes = [] } = useVolumesQuery()
   // The image the box names is linked once it is in the catalog, which a
@@ -90,16 +89,7 @@ export function BoxOverview({
     })
   }, [box?.volumes, allVolumes])
 
-  const copyId = async () => {
-    const id = box ? getBoxPublicId(box) : null
-    if (!id) return
-    if (!(await copyToClipboard(id))) {
-      toast.error('Could not copy to clipboard')
-      return
-    }
-    setCopied(true)
-    setTimeout(() => setCopied(false), 1300)
-  }
+  const publicId = box ? getBoxPublicId(box) : null
 
   return (
     <div className="min-w-0 pb-2 pt-1">
@@ -116,12 +106,16 @@ export function BoxOverview({
                       <span className="min-w-0 break-all">{getBoxPublicIdLabel(box)}</span>
                       <button
                         type="button"
-                        onClick={copyId}
+                        onClick={() => publicId && void copy(publicId)}
                         title="Copy Box ID"
                         aria-label="Copy Box ID"
                         className="relative inline-flex size-5 shrink-0 items-center justify-center after:absolute after:-inset-0.5 text-muted-foreground hover:text-foreground"
                       >
-                        {copied ? <Check className="size-[14px] text-success" /> : <Copy className="size-[14px]" />}
+                        {copied && copied === publicId ? (
+                          <Check className="size-[14px] text-success" />
+                        ) : (
+                          <Copy className="size-[14px]" />
+                        )}
                       </button>
                     </span>
                   </BoxDetailField>

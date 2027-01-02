@@ -8,16 +8,18 @@ import {
   ForbiddenException,
   Get,
   HttpCode,
+  Logger,
   NotFoundException,
   Param,
   Post,
   Query,
+  Req,
   Res,
   UseGuards,
 } from '@nestjs/common'
 import { ApiExcludeController } from '@nestjs/swagger'
 import { IsObject, IsOptional, IsString, Matches, MaxLength } from 'class-validator'
-import type { Response } from 'express'
+import type { Request, Response } from 'express'
 import { RoutePath } from '../../../shared/console-routes'
 import { CombinedAuthGuard } from '../auth/combined-auth.guard'
 import { requireConsole } from '../boxlite-rest/agent-console'
@@ -25,6 +27,8 @@ import { AuthContext } from '../common/decorators/auth-context.decorator'
 import { Audit } from '../audit/decorators/audit.decorator'
 import { AuditAction } from '../audit/enums/audit-action.enum'
 import { AuditTarget } from '../audit/enums/audit-target.enum'
+import { AuditService } from '../audit/services/audit.service'
+import { CustomHeaders } from '../common/constants/header.constants'
 import { AuthenticatedRateLimitGuard } from '../common/guards/authenticated-rate-limit.guard'
 import type { OrganizationAuthContext } from '../common/interfaces/auth-context.interface'
 import { TypedConfigService } from '../config/typed-config.service'
@@ -87,14 +91,19 @@ function requireSignedIn(who: OrganizationAuthContext) {
 @UseGuards(CombinedAuthGuard, AuthenticatedRateLimitGuard, OrganizationResourceActionGuard)
 @RequiredOrganizationResourcePermissions([OrganizationResourcePermission.WRITE_BOXES])
 export class AgentAccountsController {
+  private readonly logger = new Logger(AgentAccountsController.name)
+
   constructor(
     private readonly accounts: AgentAccountsService,
     private readonly keys: AgentKeysService,
+    private readonly audit: AuditService,
   ) {}
 
+  /** The page asks again while the person enters a one-time code, so this is also where that sign-in ends. */
   @Get()
-  async list(@AuthContext() who: OrganizationAuthContext) {
+  async list(@AuthContext() who: OrganizationAuthContext, @Req() req: Request) {
     requireConsole()
+    if (!who.apiKey && (await this.accounts.finishCode(who))) await this.recordSignIn(who, req)
     const shared = await this.accounts.shared(who)
     const items = await this.accounts.list(who, shared)
     if (who.apiKey) return { items }
@@ -102,12 +111,30 @@ export class AgentAccountsController {
     return { items: [...items, ...named.items], can_manage: named.can_manage, shared }
   }
 
-  /** Changes nothing yet, so the audit log only gets {@link complete}. */
+  /** Like the record of {@link complete}. Most listings connect nothing, so they leave none. */
+  private async recordSignIn(who: OrganizationAuthContext, req: Request) {
+    await this.audit
+      .createLog({
+        actorId: who.userId,
+        actorEmail: who.email,
+        organizationId: who.organizationId,
+        action: AuditAction.CREATE,
+        targetType: AuditTarget.AGENT_ACCOUNT,
+        targetId: 'chatgpt',
+        statusCode: 204,
+        ipAddress: req.ip,
+        userAgent: req.get('user-agent'),
+        source: req.get(CustomHeaders.SOURCE.name),
+      })
+      .catch((error) => this.logger.error(`Could not record a ChatGPT sign-in of ${who.userId}: ${error}`))
+  }
+
+  /** Changes nothing yet, so the audit log only gets the end of the sign-in. */
   @Post('chatgpt/connect')
   @HttpCode(200)
   async startSignIn(@AuthContext() who: OrganizationAuthContext) {
     requireSignedIn(who)
-    return { url: await this.accounts.startSignIn(who) }
+    return this.accounts.usesCodes() ? this.accounts.startCode(who) : { url: await this.accounts.startSignIn(who) }
   }
 
   @Post('chatgpt/complete')

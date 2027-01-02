@@ -10,7 +10,6 @@ import { ResourceLoadingState } from '@/components/ResourceLayout'
 import { useOwnerPlanQuery } from '@/hooks/queries/billingQueries'
 import { usePlansQuery } from '@/hooks/queries/usePlansQuery'
 import { useRunningBoxCountQuery } from '@/hooks/queries/useRunningBoxCountQuery'
-import { planConcurrencyLimit } from '@/lib/plan-concurrency'
 import { useSelectedOrganization } from '@/hooks/useSelectedOrganization'
 import { formatAmount } from '@/lib/utils'
 import { differenceInCalendarDays, format } from 'date-fns'
@@ -68,13 +67,10 @@ export function ThisCycleCard() {
   const { data: plans } = usePlansQuery()
   const { selectedOrganization } = useSelectedOrganization()
 
-  // The ceiling is the catalog's, matched by plan id: a negotiated deal sits
-  // on no public catalog entry at all. `null` means a deal with no stated
-  // ceiling, which is not a ceiling of zero.
-  const concurrencyLimit = planConcurrencyLimit(plan, plans)
   const { data: runningBoxes } = useRunningBoxCountQuery({
     organizationId: selectedOrganization?.id,
-    enabled: Boolean(plan && concurrencyLimit != null),
+    enabled: Boolean(plan),
+    placeholderData: undefined,
   })
 
   if (isLoading) {
@@ -114,6 +110,7 @@ export function ThisCycleCard() {
               sub={daysLeft === 1 ? 'day' : 'days'}
             />
           )}
+          {runningBoxes != null && <Metric label="Concurrent boxes" value={runningBoxes} sub="Running now" />}
         </div>
 
         {plan.includedQuotaCents !== null && plan.includedQuotaCents > 0 && (
@@ -124,19 +121,6 @@ export function ThisCycleCard() {
               <SegmentedBar used={plan.quotaConsumedCents} limit={plan.includedQuotaCents} />
             </div>
             <PanelNote>Unused credit expires at the end of each cycle.</PanelNote>
-          </div>
-        )}
-
-        {concurrencyLimit != null && runningBoxes != null && (
-          <div className="border-t border-border px-[22px] py-4">
-            <div className={METER_ROW}>
-              <span className="font-sans text-muted-foreground">Concurrent boxes</span>
-              <span className="tabular-nums text-foreground">
-                {runningBoxes} / {concurrencyLimit}
-              </span>
-              <SegmentedBar used={runningBoxes} limit={concurrencyLimit} />
-            </div>
-            <PanelNote>Running now, against the plan&apos;s ceiling · not yet enforced</PanelNote>
           </div>
         )}
 

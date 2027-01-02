@@ -229,15 +229,62 @@ func (c *Client) checkpointImportArchive(source *checkpoint.DownloadedArchive, e
 		if err := validateCheckpointImportMemory(data, source.Artifact); err != nil {
 			return nil, err
 		}
-		if source.Artifact.NormalizedKind() == checkpoint.KindDisk && source.Artifact.SourceNativeID == "" {
-			var err error
-			data, err = c.rebindAgentBundle(data)
-			if err != nil {
-				return nil, err
-			}
-		}
 		return c.checkpointImportManifest(data, source.Artifact, env)
 	})
+}
+
+// Local binds must exist at boot, even for writable mounts, in both the
+// legacy volumes and the typed mounts a native archive carries since version
+// 7. Cloud and managed storage have their own resolution rules. Report only
+// the guest path.
+func validateImportMounts(options map[string]json.RawMessage) error {
+	var volumes []struct {
+		Host    string  `json:"host_path"`
+		Guest   string  `json:"guest_path"`
+		Cloud   bool    `json:"cloud_volume"`
+		Managed *string `json:"managed_volume"`
+	}
+	if raw := options["volumes"]; len(raw) > 0 {
+		if err := json.Unmarshal(raw, &volumes); err != nil {
+			return err
+		}
+	}
+	for _, volume := range volumes {
+		if volume.Cloud || volume.Managed != nil || volume.Host == "" {
+			continue
+		}
+		if err := localImportBind(volume.Host, volume.Guest); err != nil {
+			return err
+		}
+	}
+	var mounts []struct {
+		Type   string `json:"type"`
+		Source string `json:"source"`
+		Target string `json:"target"`
+	}
+	if raw := options["mounts"]; len(raw) > 0 {
+		if err := json.Unmarshal(raw, &mounts); err != nil {
+			return err
+		}
+	}
+	for _, mount := range mounts {
+		if mount.Type != "bind" {
+			continue
+		}
+		if err := localImportBind(mount.Source, mount.Target); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func localImportBind(host, guest string) error {
+	if host != "" {
+		if _, err := os.Stat(host); err == nil {
+			return nil
+		}
+	}
+	return fmt.Errorf("checkpoint mount %s is unavailable on this Runner", guest)
 }
 
 // Native export writes manifest.json first. Replace only that member, then copy
@@ -320,11 +367,17 @@ func (c *Client) checkpointImportManifest(data []byte, artifact checkpoint.Artif
 	if err := json.Unmarshal(manifest["box_options"], &options); err != nil || options == nil {
 		return nil, fmt.Errorf("checkpoint manifest has no editable box_options")
 	}
+	full := artifact.NormalizedKind() == checkpoint.KindFull
 	// Only migration exports retain the captured native ID.
 	if artifact.SourceNativeID != "" {
-		if err := c.rebindMigrationAgents(options); err != nil {
+		if err := c.rebindMigrationAgents(options, full); err != nil {
 			return nil, err
 		}
+	} else if _, err := c.rebindCheckpointVolumes(options, full); err != nil {
+		return nil, err
+	}
+	if err := validateImportMounts(options); err != nil {
+		return nil, err
 	}
 	var variables [][2]string
 	if err := json.Unmarshal(options["env"], &variables); err != nil && len(options["env"]) != 0 {
@@ -439,13 +492,21 @@ func (c *Client) prepareMigrationAgents() (agentMounts, error) {
 	return plan, nil
 }
 
-func (c *Client) rebindMigrationAgents(options map[string]json.RawMessage) error {
+func (c *Client) rebindMigrationAgents(options map[string]json.RawMessage, full bool) error {
 	binds, err := c.migrationBinds(options)
 	if err != nil || len(binds) == 0 {
 		return err
 	}
 	plan, err := c.prepareMigrationAgents()
 	if err != nil {
+		return err
+	}
+	if full && len(binds) == 2 {
+		root, _ := c.agentRoot()
+		for i := range binds {
+			binds[i].Host = filepath.Join(root, binds[i].Guest)
+		}
+		options["volumes"], err = json.Marshal(binds)
 		return err
 	}
 	options["volumes"], err = json.Marshal([]migrationBind{{

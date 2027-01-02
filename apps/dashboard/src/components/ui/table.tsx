@@ -12,7 +12,7 @@ const Table = React.forwardRef<HTMLTableElement, React.HTMLAttributes<HTMLTableE
   ({ className, ...props }, ref) => (
     <div
       tabIndex={0}
-      className="flex-1 w-full overflow-auto scrollbar-thin scrollbar-thumb-border scrollbar-track-background focus-visible:outline-offset-[-2px]"
+      className="flex-1 w-full overflow-auto has-[>table>thead.sticky]:scroll-pt-12 scrollbar-thin scrollbar-thumb-border scrollbar-track-background focus-visible:outline-offset-[-2px]"
     >
       <table ref={ref} className={cn('w-full caption-bottom text-body', className)} {...props} />
     </div>

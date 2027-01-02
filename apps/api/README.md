@@ -362,8 +362,8 @@ The routes exist while `AGENTS_CONSOLE_ENABLED=true`.
 | Route under `/v1/{organizationId}` | Result |
 | --- | --- |
 | `GET /agent-accounts` | Available accounts and models by agent. Dashboard sessions also get named keys, `shared` and `can_manage` |
-| `POST /agent-accounts/chatgpt/connect` | `{url}`, where the person signs in |
-| `POST /agent-accounts/chatgpt/complete` | Takes `code`, `state` and `client_id` from the caller's own browser |
+| `POST /agent-accounts/chatgpt/connect` | `{url}`, where the person signs in. With [one-time codes](#chatgpt-with-a-one-time-code), `{url, code}` |
+| `POST /agent-accounts/chatgpt/complete` | Takes `code` and `state`. First registration requires the issued `client_id`. For a known client, send it if returned. A mismatch fails |
 | `POST /agent-accounts/{provider}/connect`                                   | Takes `{key}`, and `fields` where [the provider needs them](#keys-for-other-providers). Tries the key, then saves it. For every provider but `chatgpt` |
 | `POST /agent-accounts/{provider}/test`, `DELETE /agent-accounts/{provider}` | Test, and remove. `{revoked: false}` means OpenAI did not confirm the end of the session |
 
@@ -373,14 +373,44 @@ No response or log contains a credential. For example, Ana's list shows `"status
 | Setting | Use |
 | --- | --- |
 | `AGENT_ACCOUNT_ENCRYPTION_KEYS` | Comma-separated keys, each the base64 of 32 random bytes. The first encrypts, and all of them decrypt. Without one no account is available |
-| `OPENAI_SIGN_IN_REDIRECT_URI` | This API's `/api/agent-accounts/chatgpt/callback`. Without it only API keys are available |
+| `OPENAI_DEVICE_SIGN_IN` | `true` connects ChatGPT with a [one-time code](#chatgpt-with-a-one-time-code) instead of the browser flow. Off by default |
+| `OPENAI_SIGN_IN_REDIRECT_URI` | This API's `/api/agent-accounts/chatgpt/callback`, for the browser flow |
 | `OPENAI_SIGN_IN_CLIENT_ID` | The client ID OpenAI approved. Needed unless the redirect address is `http://127.0.0.1` with a port, such as `:3000` |
-| `AGENT_ACCOUNT_TYPES` | Comma-separated types to offer besides `chatgpt` and `openai`, such as `openrouter,grok`. The rest show "Not available yet" |
+| `AGENT_ACCOUNT_TYPES` | Comma-separated types to offer besides `chatgpt` and `openai`, such as `openrouter,grok`. Disabled types show "Not available yet" except `codex-cli`, which stays hidden |
 | `AGENT_ACCOUNT_PAIRS` | Extra [agent and provider combinations](#agent-rollout), disabled by default |
 | `OPENAI_API_URL` | Where OpenAI keys are used, by default `https://api.openai.com/v1`. A ChatGPT token always goes to OpenAI |
 
 - **ChatGPT plan:** it works only while the person is the organization's only member. Members share Boxes, and [OpenAI's terms](https://openai.com/policies/sign-in-with-chatgpt-terms/), section 3.1, forbid answering one person's requests with another's plan.
+- [OpenAI requires approval for commercial plan usage](https://developers.openai.com/siwc/quickstart). Under the public terms, persistent sign-in storage must be local and under the user's control. Enable this connection only where the account store and runtime meet the applicable terms.
 - **When someone joins:** the next use of the plan gets `409`, and the list shows `unavailable` with a `message`. The account stays, can be removed, and works again once the others have left. API keys are not affected.
+
+### ChatGPT with a one-time code
+
+`OPENAI_DEVICE_SIGN_IN=true` lets a person connect their ChatGPT plan without a client ID of your own. It follows
+[Codex's device sign-in](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/login/src/device_code_auth.rs) and uses Codex's public client ID.
+
+> OpenAI says this authentication ["has never been permitted for commercial or hosted services"](https://learn.chatgpt.com/docs/app-server#auth-endpoints). Decide whether to accept that before turning it on.
+
+```text
+Dashboard                 API                       OpenAI
+connect ----------------> ask for a code ---------> code
+person enters the code ---------------------------> approved
+GET /agent-accounts ----> ask if approved --------> tokens, sealed in the API
+```
+
+- **Finishing:** the Dashboard's `GET /agent-accounts` completes the sign-in and writes the audit record. Requests with an API key never do.
+- **Polling:** all API instances together ask OpenAI once per interval. A code works for 15 minutes, and a new one replaces it.
+- **Failures:** the list carries `sign_in_error` until the person gets a new code.
+- **Removal:** removing the account also cancels a pending code. If a sign-in is being finished at that moment, the API does not save it and ends its session.
+- **Agents:** only Codex can use these accounts. The relay sends its requests to `chatgpt.com/backend-api/codex` and sets `ChatGPT-Account-ID` itself.
+- **Renewal:** only a `401` or an ended session expires the account. Another refusal, such as Cloudflare's `403`, leaves it connected.
+- **Codex updates:** change `CODEX_VERSION` in [`openai.client.ts`](src/agent-accounts/openai.client.ts) together with the [Runner's pinned program](../infra/mdeploy/runner-codex/codex.json). A test compares them.
+
+To roll out, update every API instance first, then set the switch and redeploy. Before offering it to people, connect a
+real plan, run Codex in two Boxes, let the token renew and remove the account.
+
+To stop, unset the switch and redeploy. The relay then answers `403` for these accounts, and they stay listed with **Remove**.
+An earlier API cannot decrypt them, so after a rollback the person has to connect again, and no token is sent anywhere.
 
 ### Keys for other providers
 
@@ -584,7 +614,7 @@ may send its key in `x-api-key` instead.
 | --- | --- |
 | Unknown key, stopped or deleted Box, the person left, or the organization is suspended | `401` |
 | The account needs a new sign-in | `401`, asking to connect it |
-| A ChatGPT plan in an organization with other members | `403` |
+| A ChatGPT plan in an organization with other members, or an account type that is turned off | `403` |
 | More than eight requests at once from one Box, counted across API instances | `429` |
 | A body over 32 MiB, or one that takes over 60 seconds to arrive | `413`, or a closed connection |
 | One API instance holds 256 MiB of requests, or 64 MiB for this organization | `503` with `Retry-After` |
@@ -695,7 +725,7 @@ Open it to approve edits and check the result of the task.
 ### Agents with their own sign-in
 
 `POST /v1/{org}/agent-starts/terminal` takes `{"agent":"claude","repository":"octocat/Hello-World","task":"Explain the build"}`.
-The repository and task are optional. You can also sign in through `gemini` or `muse`.
+The repository and task are optional. You can also sign in through `gemini`, `muse` or `codex`.
 
 ```text
 Ana opens Claude Code -> Box + tmux + Claude Code -> Ana signs in inside the terminal
@@ -703,7 +733,7 @@ Ana closes the page   -> Claude Code keeps working -> Ana comes back to the same
 the Box stops         -> Claude Code and its sign-in are gone, the files stay
 ```
 
-BoxLite never sees the sign-in. These rules keep it with the one person it belongs to:
+With in-terminal sign-in, the provider's program handles authentication. The following rules protect personal terminals, including [terminals linked to a dashboard account](#codex-cli).
 
 - **Memory only:** the program's settings folder is in `/dev/shm`, so no disk, disk checkpoint or Runner move holds the sign-in. Full checkpoints answer `400`, because they hold memory.
 - **Conversations:** Claude Code's conversations stay on the Box's disk, without the sign-in, because `/dev/shm` is too small for them. Whoever opens a disk checkpoint of the Box can read them.
@@ -711,9 +741,9 @@ BoxLite never sees the sign-in. These rules keep it with the one person it belon
 - **Joining:** accepting an invitation first stops every running marked Box and answers `409` until they have stopped. The invitation stays open. A Box that is being recovered meanwhile is stopped again.
 - **Waking:** `auto_resume` is off, so only the person wakes the Box.
 - **Idle stop:** the Box stops 8 hours after its last terminal closes. An open terminal counts as activity.
-- Before reverting personal Box protection, remove `claude`, `google` and `muse-plan` from `AGENT_ACCOUNT_TYPES` on every replica. Have owners save their work and delete each Box listed by `SELECT box_id FROM agent_terminal`. The migration refuses rollback until they are deleted.
+- Before reverting personal Box protection, remove `claude`, `google`, `muse-plan` and `codex-cli` from `AGENT_ACCOUNT_TYPES` on every replica. Have owners save their work and delete each Box listed by `SELECT box_id FROM agent_terminal`. The migration refuses rollback until they are deleted.
 
-The [terminal installer](src/agent-starts/terminal-programs.ts) pins each program's version, address and checksum. The Box refuses a mismatch.
+The [terminal installer](src/agent-starts/terminal-programs.ts) pins the version, address and checksum of each program it downloads. The Box refuses a mismatch.
 To update Claude Code, verify the extracted executable against the checksums in the release manifest.
 
 Before adding `claude` to `AGENT_ACCOUNT_TYPES`:
@@ -723,6 +753,32 @@ Before adding `claude` to `AGENT_ACCOUNT_TYPES`:
 
 Before enabling Google or Muse sign-in, verify where the pinned version stores credentials.
 Stop and wake the Box. Check that files survive and that the program asks for a fresh sign-in.
+
+#### Codex CLI
+
+The optional `codex-cli` account lets a sole member open the [Runner's pinned program](../infra/mdeploy/runner-codex/codex.json).
+Choose how the terminal gets model access when calling `POST /v1/{org}/agent-starts/terminal`.
+
+| Request | Behavior |
+| --- | --- |
+| `{"agent":"codex","account":"chatgpt","model":"gpt-6"}` | Use a model offered by the connected ChatGPT account. Each Box gets its own relay key |
+| `{"agent":"codex"}` | Sign in inside this Box. The CLI receives no relay key |
+
+The linked launch checks the plan and model before creating a Box and marks the Box private before issuing its key.
+The account belongs to this user and organization.
+
+Removing it invalidates every linked Box key, including those for managed chat.
+Signing in again to renew an existing connection preserves those keys.
+
+The CLI home holds session history, any in-terminal login and the pending first prompt in memory.
+
+- If setup closes before the CLI saves a conversation, reopening the terminal retries the prompt.
+- After a session is saved, reopening resumes it.
+- Stopping the Box clears the CLI home and preserves workspace files. A linked terminal restores its relay settings on wake. A standalone terminal needs a fresh login.
+
+Before adding `codex-cli` to `AGENT_ACCOUNT_TYPES`, confirm provider requirements for your deployment.
+[OpenAI restricts hosted app-server authentication](https://learn.chatgpt.com/docs/app-server#auth-endpoints).
+Verify that only a standalone terminal asks for another login after stop and wake.
 
 ## Box lookup cache and exec admission snapshots
 
@@ -2348,6 +2404,12 @@ It uses `cloud_metrics_schema='1'` and the same occurrence UUID/time in PostHog 
 | Custom image | Successful create/start job with stored `imageIsOrgOwned=true`                                                          | Admission alone, failed jobs, curated images, unknown historical provenance |
 | Checkpoint   | Archive upload committed as ready (`archive_ready`), or an owned import receipt committed as completed (`box_restored`) | Create clicks, queued exports, failed or cancelled imports and replay       |
 
+PostHog gets one tunnel event per organization and UTC hour: the first one that passes the consent check. Other features still send every event.
+
+OTLP logs keep every tunnel event. Use PostHog for which organizations used tunnels and when. Use the logs for request counts and the split between `established_connection` and `successful_request`.
+
+Redis key `analytics:tunnel-use:<organization id>:<UTC hour>` marks the hour for 8 days, because an event may be up to 7 days late. A refused delivery deletes the key, so the next tunnel event tries again. If Redis cannot claim the key, nothing goes to PostHog.
+
 Feature attributes are `feature.name`, `feature.evidence` and `feature.source`.
 `correlation.id` identifies the CI Job for CI events and the Box for other features. Login, key, command, URL, repository and workflow names are omitted.
 Source evidence does not identify customer versus internal/probe traffic; use an authoritative organization cohort.
@@ -2487,6 +2549,8 @@ For usage events, Redis caches organization creators and user preferences for 30
 Saving a choice invalidates that user's cache entry, and linking accounts invalidates the moved organizations' cached creators. An in-flight transfer may finish after withdrawal. A stale cache entry expires within 30 seconds.
 The Console reads membership and effective consent together when loading organization preferences. A saturated consent backlog or unavailable Redis, database or transport can lose optional analytics. Retention follows the PostHog project.
 
+An account or organization missing from PostgreSQL is never cached. A signup checks consent before its transaction commits. A cached "missing" answer would also drop the `user.registration` success event sent after the commit.
+
 An Activity consumer needs the PostHog **API origin** (for example `https://us.posthog.com`, distinct
 from an ingestion origin such as `https://us.i.posthog.com`), project ID and a backend-only personal
 API key scoped to that project with **Query Read** permission. The producer's project capture key
@@ -2552,6 +2616,16 @@ Redis key `analytics:account-facts:<user id>` marks the window. If the database 
 A timeout can hide a delivery that PostHog accepted, so a second event can repeat the facts within the window.
 
 Nothing deletes the PostHog person when an account is deleted. Whoever handles the deletion must also find the user ID under **People** in PostHog and delete the person with their events and recordings.
+
+### Organization names
+
+The first approved `org.active` event per organization every 24 hours also sends `$groupidentify`. PostHog then shows names instead of bare IDs.
+
+The group properties are `name`, `created_at`, `is_default_for_creator` and `environment`. They are read from PostgreSQL at that moment, so renames arrive too.
+
+Redis key `analytics:organization-facts:<organization id>` marks the window. If the database read or the delivery fails, the API deletes the key and later activity tries again. If Redis cannot claim the key, no name is sent.
+
+`org.active` needs a member request, so an organization with only tunnel traffic can stay unnamed. `POST /api/organizations` also identifies the new organization right after creating it.
 
 ### Console onboarding analytics
 

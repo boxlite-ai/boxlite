@@ -35,7 +35,6 @@ function fixture(schedules: Spec['schedules']) {
     currentSpec: async () => ({ schedules }),
     appUrl: async () => env.public_url,
     boxStatus: jest.fn().mockResolvedValue('running'),
-    wakeFailure: () => null,
     wake: jest.fn(),
   }
   const scheduler = new Scheduler({ store, resources, bus: { publish: jest.fn() } } as unknown as Ctx)

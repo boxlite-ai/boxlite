@@ -148,7 +148,38 @@ describe('plan trial eligibility', () => {
   })
 })
 
+describe('checkout redirects', () => {
+  it.each(['upgradePlan', 'downgradePlan'] as const)('rejects relative checkout paths from %s', async (action) => {
+    await expect(serve({ url: '/checkout' })[action]('org-1', 'pro')).rejects.toThrow('Invalid plan change response')
+  })
+
+  it.each(['not a URL', 'http://checkout.example.test/pay', 'https:/checkout', 'https://[invalid'])(
+    'rejects an invalid downgrade redirect %s',
+    async (url) => {
+      await expect(serve({ url }).downgradePlan('org-1', 'go')).rejects.toThrow('Invalid plan change response')
+    },
+  )
+
+  it('rejects a relative card setup link', async () => {
+    await expect(serve('/checkout').getOrganizationCheckoutUrl('org-1')).rejects.toThrow('Invalid payment redirect')
+  })
+
+  it('rejects an invalid wallet checkout link', async () => {
+    await expect(serve({ url: 'https://' }).topUpWallet('org-1', 1000)).rejects.toThrow('Invalid payment redirect')
+  })
+})
+
 describe('upgradePlan', () => {
+  it.each(['upgradePlan', 'downgradePlan'] as const)('plan write recovery rejects HTML from %s', async (action) => {
+    const api = serve('<html>Service unavailable</html>')
+    await expect(api[action]('org-1', 'pro')).rejects.toThrow('Invalid plan change response')
+  })
+
+  it.each(['upgradePlan', 'downgradePlan'] as const)('accepts empty Axios responses from %s', async (action) => {
+    const api = serve('')
+    await expect(api[action]('org-1', 'pro')).resolves.toBeUndefined()
+  })
+
   it('returns the checkout URL when a first subscribe needs one', async () => {
     const api = serve({ url: 'https://checkout.stripe.com/pay/cs_test_123' })
     const url = await api.upgradePlan('org-1', 'pro')
@@ -431,6 +462,13 @@ describe('saved card actions', () => {
 })
 
 describe('subscription cancellation API', () => {
+  it('returns the authentication URL for a trial downgrade', async () => {
+    const url = 'https://hooks.stripe.com/3d_secure_2/hosted?intent=pi_test'
+    const api = serve({ url })
+    expect(await api.downgradePlan('org-1', 'go')).toBe(url)
+    expect(requestedUrl).toBe('http://billing.test/api/billing/organization/org-1/plan/downgrade')
+    expect(JSON.parse(requestedData as string)).toEqual({ planId: 'go' })
+  })
   it.each([undefined, 10_000])('preserves plan reads with timeout %s', async (timeout) => {
     const api = serve({})
     expect(await api.getOrganizationPlan('org-1', timeout)).toBeNull()

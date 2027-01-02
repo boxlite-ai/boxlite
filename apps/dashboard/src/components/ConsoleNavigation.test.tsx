@@ -227,7 +227,7 @@ describe('ConsoleNavigation primary navigation', () => {
     const current = document.querySelector('nav [aria-current="page"]')
     expect(current?.textContent).toBe('Webhooks')
     expect(current?.previousElementSibling?.textContent).toBe('API Keys')
-    expect(current?.nextElementSibling?.getAttribute('href')).toBe('/dashboard/billing')
+    expect(current?.nextElementSibling).toBeNull()
   })
 
   it.each([
@@ -242,14 +242,15 @@ describe('ConsoleNavigation primary navigation', () => {
 
   it.each([
     ['Resources', '/dashboard/checkpoints', 'Checkpoints'],
-    ['Resources', '/dashboard/images/registries', 'Private registries'],
+    ['Resources', '/dashboard/images', 'Images'],
+    ['Resources', '/dashboard/images/registries', 'Images'],
     ['Resources', '/dashboard/volumes', 'Volumes'],
     ['Applications', '/dashboard/ci/connections', 'CI'],
     ['Applications', '/dashboard/apps', 'Applet'],
-    ['Management', '/dashboard/audit', 'Audit'],
-    ['Management', '/dashboard/keys', 'API Keys'],
-    ['Management', '/dashboard/billing', 'Billing'],
-    ['Management', '/dashboard/settings', 'Organization'],
+    ['Developers', '/dashboard/keys', 'API Keys'],
+    ['Organization', '/dashboard/billing', 'Billing'],
+    ['Organization', '/dashboard/settings', 'Settings'],
+    ['Organization', '/dashboard/audit', 'Audit'],
   ])('marks only the matching destination in %s for %s', (group, path, label) => {
     renderRoute(path)
     const links = document.querySelectorAll('nav [aria-current="page"]')
@@ -258,7 +259,7 @@ describe('ConsoleNavigation primary navigation', () => {
     expect(links[0].textContent).toBe(label)
   })
 
-  it('leaves audit logs out of management without read access', async () => {
+  it('leaves audit logs out of Organization without read access', async () => {
     organizationState.permissions.clear()
     renderRoute('/dashboard/settings')
     expect(document.querySelector('a[href="/dashboard/audit"]')).toBeNull()
@@ -290,9 +291,15 @@ describe('ConsoleNavigation primary navigation', () => {
     renderRoute('/dashboard/billing?tab=wallet')
     const links = document.querySelectorAll('a[href="/dashboard/billing"]')
     expect(links).toHaveLength(1)
-    expect(links[0].closest('[role="group"]')?.getAttribute('aria-label')).toBe('Management')
+    expect(links[0].closest('[role="group"]')?.getAttribute('aria-label')).toBe('Organization')
     expect(links[0].textContent).toContain('$12.34 left')
     expect(links[0].getAttribute('aria-current')).toBe('page')
+  })
+
+  it('puts developer and organization tools after product resources', () => {
+    renderRoute('/dashboard/boxes')
+    const groups = [...document.querySelectorAll('nav [role="group"]')].map((group) => group.getAttribute('aria-label'))
+    expect(groups).toEqual(['Resources', 'Applications', 'Developers', 'Organization'])
   })
 
   it('has one link per destination while the desktop sidebar is open', () => {
@@ -305,10 +312,14 @@ describe('ConsoleNavigation primary navigation', () => {
     organizationState.role = 'owner'
     organizationState.permissions.clear()
     await openDrawer()
-    for (const path of ['keys', 'webhooks', 'billing']) {
+    for (const [path, group] of [
+      ['keys', 'Developers'],
+      ['webhooks', 'Developers'],
+      ['billing', 'Organization'],
+    ]) {
       const links = document.querySelectorAll(`a[href="/dashboard/${path}"]`)
       expect(links).toHaveLength(1)
-      expect(links[0].closest('[role="group"]')?.getAttribute('aria-label')).toBe('Management')
+      expect(links[0].closest('[role="group"]')?.getAttribute('aria-label')).toBe(group)
     }
     expect(document.querySelector('nav a[href="/dashboard/keys"]')?.nextElementSibling?.textContent).toBe('Webhooks')
     expect(document.querySelector('nav a[href="/dashboard/billing"]')?.textContent).toContain('$12.34 left')
@@ -469,10 +480,18 @@ describe('ConsoleNavigation primary navigation', () => {
     expect(document.querySelector('[role="dialog"]')).toBeNull()
   })
 
+  it('reveals the single organization ID on activation without switching', async () => {
+    renderRoute('/dashboard/boxes')
+    const label = required(document.querySelector<HTMLElement>('.workspace-organization [data-slot="tooltip-trigger"]'))
+    await act(async () => label.click())
+    expect(document.querySelector('[role="tooltip"]')?.textContent ?? '').toContain(organizationState.personal.id)
+    expect(document.querySelector('[aria-label^="Switch organization"]')).toBeNull()
+  })
+
   it('reveals the single organization name and ID on focus without offering a switch', async () => {
     renderRoute('/dashboard/boxes')
-    const label = required(document.querySelector<HTMLElement>('.workspace-organization span'))
-    expect(document.querySelector('.workspace-organization button')).toBeNull()
+    const label = required(document.querySelector<HTMLElement>('.workspace-organization [data-slot="tooltip-trigger"]'))
+    expect(document.querySelector('[aria-label^="Switch organization"]')).toBeNull()
     expect(label.textContent).toBe(organizationState.personal.name)
     expect(label.tabIndex).toBe(0)
     await act(async () => label.focus())

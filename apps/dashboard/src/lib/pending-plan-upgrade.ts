@@ -7,6 +7,14 @@ export type PendingPlanUpgrade = {
   userId: string
   organizationId: string
   planId: string
+  source?: {
+    planId: string
+    pendingPlanId?: string
+    cancelAtPeriodEnd?: true
+    cycleEnd: number
+    trialEnd?: number
+    action: 'upgrade' | 'downgrade'
+  }
   expiresAt: number
 }
 
@@ -39,6 +47,13 @@ export function readPendingPlanUpgrade(): PendingPlanUpgrade | null {
       typeof value?.userId === 'string' &&
       typeof value.organizationId === 'string' &&
       typeof value.planId === 'string' &&
+      (value.source === undefined ||
+        (typeof value.source?.planId === 'string' &&
+          (value.source.pendingPlanId === undefined || typeof value.source.pendingPlanId === 'string') &&
+          (value.source.cancelAtPeriodEnd === undefined || value.source.cancelAtPeriodEnd === true) &&
+          Number.isFinite(value.source.cycleEnd) &&
+          (value.source.trialEnd === undefined || Number.isFinite(value.source.trialEnd)) &&
+          (value.source.action === 'upgrade' || (value.source.action === 'downgrade' && value.source.trialEnd)))) &&
       Number.isFinite(value.expiresAt) &&
       value.expiresAt > Date.now() &&
       // The retired Welcome checkout kept its own phase; resuming it here could submit a second upgrade.

@@ -16,7 +16,7 @@ export interface ISelectedOrganizationContext {
   refreshOrganizationPermissions: (organizationId: string) => Promise<void>
   authenticatedUserOrganizationMember: OrganizationUser | null
   authenticatedUserHasPermission: (permission: OrganizationRolePermissionsEnum) => boolean
-  onSelectOrganization: (organizationId: string) => Promise<boolean>
+  onSelectOrganization: (organizationId: string, isActive?: () => boolean) => Promise<boolean>
 }
 
 export const SelectedOrganizationContext = createContext<ISelectedOrganizationContext | undefined>(undefined)

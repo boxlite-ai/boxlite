@@ -67,6 +67,7 @@ export const mockAccounts = (): AgentAccount[] => [
   { provider: 'claude', status: 'in_box', models: {} },
   { provider: 'google', status: 'unavailable', models: {} },
   { provider: 'muse-plan', status: 'unavailable', models: {} },
+  { provider: 'codex-cli', status: 'in_box', models: {} },
   { provider: 'copilot', status: 'unavailable', models: {} },
 ]
 

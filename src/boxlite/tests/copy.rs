@@ -185,6 +185,15 @@ async fn streaming_stream_error_after_data_fails(bx: &LiteBox, tmp: &Path) {
         result.is_err(),
         "a stream error after a complete archive must fail the copy"
     );
+    assert_eq!(
+        exec_exit_code(
+            bx,
+            BoxCommand::new("test").args(["!", "-e", "/root/stream-err.txt"])
+        )
+        .await,
+        0,
+        "the guest must discard the file after a late source error"
+    );
 }
 
 /// A failed upload surfaces as an error through the streaming path.

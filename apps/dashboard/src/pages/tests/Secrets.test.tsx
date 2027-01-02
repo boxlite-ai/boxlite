@@ -640,6 +640,24 @@ describe('organization secrets', () => {
     click(button('Custom secret Set your own hosts and headers'))
     expect((screen.getByLabelText('Secret value') as HTMLInputElement).value).toBe('')
   })
+  it.each(['template', 'name'])('clears stale secret errors on edits to %s', async (field) => {
+    session.read = false
+    respond = () => reply(409)
+    render()
+    fillSecret()
+    if (field === 'template') {
+      input('Template', 'missing-placeholder')
+      submit()
+      expect(screen.getByRole('alert').textContent).toContain('exactly one')
+      act(() => input('Template', 'Bearer {value}'))
+    } else {
+      submit()
+      await screen.findByText(/already exists/)
+      act(() => input('Name', 'another'))
+    }
+    expect(screen.queryByRole('alert')).toBeNull()
+  })
+
   it('rejects blank hosts and duplicate headers until the draft is corrected', async () => {
     session.read = false
     respond = () => reply(201, { id: original.id, name: original.name })

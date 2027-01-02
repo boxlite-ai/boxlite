@@ -23,8 +23,7 @@ export type ImagesTab = 'images' | 'registries'
  * tab is a route, so a box's pull error can link straight to the second one.
  */
 const Images: React.FC<{ tab: ImagesTab }> = ({ tab }) => {
-  const title = tab === 'registries' ? 'Private registries' : 'Images'
-  usePageTitle(title)
+  usePageTitle(tab === 'registries' ? 'Private registries' : 'Images')
   const navigate = useNavigate()
   const { search } = useLocation()
   const [showImageHelp, setShowImageHelp] = useState(false)
@@ -38,7 +37,7 @@ const Images: React.FC<{ tab: ImagesTab }> = ({ tab }) => {
       }
     >
       <header className="resource-page-header">
-        <h1 className="resource-title">{title}</h1>
+        <h1 className="resource-title">Images</h1>
         {tab === 'images' && (
           <button
             type="button"
@@ -50,7 +49,7 @@ const Images: React.FC<{ tab: ImagesTab }> = ({ tab }) => {
             How to add an image {showImageHelp ? '−' : '+'}
           </button>
         )}
-        <TabsList variant="underline" aria-label="Image views" className="w-full md:hidden">
+        <TabsList variant="underline" aria-label="Image views" className="w-full">
           <TabsTrigger value="images">
             <TabIcon name="images" />
             Images

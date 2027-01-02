@@ -1091,7 +1091,12 @@ MAIL_TOKEN = "app/mail"`)
     expect(await responseBody(await request(main + '/services'))).toEqual([
       expect.objectContaining({ state: 'stopped (Box asleep)', memory_bytes: null }),
     ])
-    expect(await responseBody(await request(main + '/probe'))).toMatchObject({ starting: true, reason: 'starting' })
+    expect(await responseBody(await request(main + '/probe'))).toMatchObject({
+      status: 204,
+      starting: false,
+      reason: 'ok',
+    })
+    expect(ctx.boxlite.startBox).toHaveBeenCalledWith('box')
 
     expect(await responseBody(await request(main + '/access'))).toEqual({ access: 'private', source: 'manifest' })
     expect(await responseBody(await request(main + '/dev-env'))).toMatchObject({

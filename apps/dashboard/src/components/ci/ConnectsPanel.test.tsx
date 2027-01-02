@@ -4,6 +4,7 @@ import { act, StrictMode } from 'react'
 import { createRoot, Root } from 'react-dom/client'
 import { MemoryRouter } from 'react-router-dom'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { waitFor } from '@testing-library/dom'
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { prepareCiRedirect, getCiConnectSession } from '@/lib/ci-connect'
 import { ConnectsPanel } from './ConnectsPanel'
@@ -113,6 +114,10 @@ describe('CI connects panel', () => {
   }
   const button = (text: string) =>
     [...document.querySelectorAll<HTMLButtonElement>('button')].find((item) => item.textContent === text)!
+  async function connectGitHub() {
+    await waitFor(() => expect(button('Connect GitHub')?.disabled).toBe(false))
+    await act(async () => button('Connect GitHub').click())
+  }
   it('restores the connect action on browser back while authorization start is pending', async () => {
     let fail!: (reason: unknown) => void
     mocks.api.startCiConnect.mockImplementationOnce(
@@ -122,8 +127,7 @@ describe('CI connects panel', () => {
         }),
     )
     await render()
-    await act(async () => button('Connect GitHub').click())
-    if (button('Authorize GitHub')) await act(async () => button('Authorize GitHub').click())
+    await connectGitHub()
     expect(mocks.api.startCiConnect).toHaveBeenCalledTimes(1)
     try {
       await act(async () => window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true })))
@@ -153,14 +157,14 @@ describe('CI connects panel', () => {
     pendingAttempt()
     mocks.api.cancelCiConnect.mockRejectedValue(Error('access lost'))
     await render()
-    await act(async () => button('Connect GitHub').click())
+    await connectGitHub()
     expect(mocks.api.startCiConnect).not.toHaveBeenCalled()
     expect(document.body.textContent).toContain('could not be cancelled')
     expect(button('Discard local authorization')).toBeDefined()
     await act(async () => button('Discard local authorization').click())
     expect(getCiConnectSession()).toBeUndefined()
     mocks.api.startCiConnect.mockRejectedValueOnce(Error('test stop'))
-    await act(async () => button('Connect GitHub').click())
+    await connectGitHub()
     expect(mocks.api.startCiConnect).toHaveBeenCalledTimes(1)
   })
   it('expands and collapses repository inventory without changing the connection', async () => {
@@ -404,6 +408,7 @@ describe('CI connects panel', () => {
       apps: [{ account_type: 'User', web_connect_available: false }],
     })
     await render()
+    await waitFor(() => expect(document.body.textContent).toContain('Browser connect is not configured'))
     await act(async () => button('Connect GitHub').click())
     expect(button('Connect GitHub').disabled).toBe(true)
     expect(document.body.textContent).toContain('Browser connect is not configured')

@@ -7,6 +7,7 @@
 import { act, type ReactNode } from 'react'
 import { screen } from '@testing-library/dom'
 import { focusManager, keepPreviousData, QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { BoxliteError } from '@/api/errors'
 import { queryKeys } from '@/hooks/queries/queryKeys'
 import { SelectedOrganizationProvider } from '@/providers/SelectedOrganizationProvider'
 import { createRoot, type Root } from 'react-dom/client'
@@ -23,7 +24,10 @@ const state = vi.hoisted(() => ({
   // The catalog behind the image suggestions. Empty by default: the dialog has
   // to work before an organization has pulled anything, which is the state
   // every new organization is in.
-  catalogImages: [] as { name: string; curated: boolean; aliases: string[] }[],
+  catalogImages: [] as { name: string; curated: boolean; aliases: string[] }[] | undefined,
+  lookupError: null as Error | null,
+  retryImages: vi.fn(),
+  retryVolumes: vi.fn(),
 }))
 
 const LIVE_PRICES = {
@@ -39,6 +43,7 @@ const LIVE_PRICES = {
 
 const mutationMocks = vi.hoisted(() => ({
   createBox: vi.fn(),
+  navigate: vi.fn(),
   refreshOrganizations: vi.fn().mockResolvedValue(undefined),
 }))
 
@@ -58,10 +63,14 @@ vi.mock('@/hooks/useSelectedOrganization', () => ({
   useSelectedOrganization: () => ({ selectedOrganization: state.org }),
 }))
 vi.mock('@/hooks/queries/useVolumesQuery', () => ({
-  useVolumesQuery: () => ({ data: [{ id: 'vol-1', name: 'subtitle-models', state: 'ready' }] }),
+  useVolumesQuery: () =>
+    state.lookupError
+      ? { error: state.lookupError, refetch: state.retryVolumes }
+      : { data: [{ id: 'vol-1', name: 'subtitle-models', state: 'ready' }] },
 }))
 vi.mock('@/hooks/queries/useImagesQuery', () => ({
-  useImagesQuery: () => ({ data: state.catalogImages }),
+  useImagesQuery: () =>
+    state.lookupError ? { error: state.lookupError, refetch: state.retryImages } : { data: state.catalogImages },
 }))
 vi.mock('@/hooks/useConfig', () => ({ useConfig: () => state.config }))
 vi.mock('@/hooks/queries/usePlansQuery', () => ({ usePlansQuery: () => ({}) }))
@@ -72,10 +81,10 @@ vi.mock('@/hooks/queries/useUsagePricesQuery', () => ({
 vi.mock('@/hooks/mutations/useCreateBoxMutation', () => ({
   useCreateBoxMutation: () => ({ mutateAsync: mutationMocks.createBox }),
 }))
-vi.mock('sonner', () => ({ toast: { error: vi.fn(), success: vi.fn() } }))
+vi.mock('sonner', () => ({ toast: { error: vi.fn(), success: vi.fn(), dismiss: vi.fn() } }))
 vi.mock('react-router-dom', async (importOriginal) => {
   const actual = await importOriginal<typeof import('react-router-dom')>()
-  return { ...actual, useNavigate: () => vi.fn() }
+  return { ...actual, useNavigate: () => mutationMocks.navigate }
 })
 
 function makeOrg(over: Record<string, unknown>) {
@@ -140,6 +149,10 @@ describe('CreateBoxDialog per-org resource cap', () => {
     state.config = { billingApiUrl: 'http://billing.test' }
     state.pricesQuery = { data: LIVE_PRICES, isLoading: false }
     state.catalogImages = []
+    state.lookupError = null
+    state.retryImages.mockClear()
+    state.retryVolumes.mockClear()
+    mutationMocks.navigate.mockReset()
     mutationMocks.refreshOrganizations.mockReset().mockResolvedValue(undefined)
     organizationsApi.getOrganization.mockReset().mockImplementation(async () => ({ data: state.org }))
     mutationMocks.createBox.mockReset().mockResolvedValue({ id: 'created-box' })
@@ -576,6 +589,104 @@ describe('CreateBoxDialog per-org resource cap', () => {
     },
   )
 
+  it.each(['1.5', '-9', '1 5', '0', ''])('rejects invalid disk text %j until corrected', async (value) => {
+    await renderOpen()
+    const disk = resourceInputs()[2]
+    await act(async () => typeInto(disk, value))
+    await act(async () => disk.dispatchEvent(new FocusEvent('focusout', { bubbles: true })))
+    expect(button('Create Box').disabled).toBe(true)
+    expect(disk.value).toBe(value)
+    expect(disk.getAttribute('aria-invalid')).toBe('true')
+    await act(async () => typeInto(disk, '9'))
+    await submit()
+    expect(toBoxApiCreateRequest(mutationMocks.createBox.mock.calls[0][0]).disk_size_gb).toBe(9)
+  })
+
+  it('releases Create Box when the selected organization changes during creation', async () => {
+    const previous = Promise.withResolvers<{ id: string }>()
+    mutationMocks.createBox.mockReturnValueOnce(previous.promise)
+    await rerenderOpen()
+    await submit()
+    expect(button('Creating…').disabled).toBe(true)
+
+    state.org = makeOrg({ id: 'org-other' })
+    await rerenderOpen()
+    await act(async () => previous.resolve({ id: 'previous-box' }))
+    expect(screen.queryByRole('button', { name: 'Creating…' })).toBeNull()
+    expect(mutationMocks.navigate).not.toHaveBeenCalled()
+    await submit()
+    expect(mutationMocks.createBox).toHaveBeenCalledTimes(2)
+    expect(mutationMocks.navigate).toHaveBeenCalledExactlyOnceWith('/dashboard/boxes/created-box')
+  })
+
+  it.each(['name', 'restored name', 'wake', 'idle timer', 'unfinished duration'])(
+    'keeps a newer Box draft after a pending creation succeeds (%s)',
+    async (edit) => {
+      const request = Promise.withResolvers<{ id: string }>()
+      mutationMocks.createBox.mockReturnValueOnce(request.promise)
+      const onOpenChange = vi.fn()
+      const onCreated = vi.fn()
+      root = createRoot(document.body.appendChild(document.createElement('div')))
+      await act(async () => root?.render(withQueries(<CreateBoxDialog open {...{ onOpenChange, onCreated }} />)))
+      const name = screen.getByRole<HTMLInputElement>('textbox', { name: 'Name' })
+      await act(async () => typeInto(name, 'first'))
+      await submit()
+      if (edit === 'wake') {
+        await act(async () => screen.getByRole('switch', { name: 'Wake on access' }).click())
+      } else if (edit === 'idle timer' || edit === 'unfinished duration') {
+        await openDropdown('Stop when idle')
+        await selectMenuItem(edit === 'idle timer' ? '15 min' : 'Custom…')
+        if (edit === 'unfinished duration')
+          await act(async () => typeInto(screen.getByLabelText('Stop when idle'), '45'))
+      } else {
+        await act(async () => typeInto(name, 'second'))
+        if (edit === 'restored name') await act(async () => typeInto(name, 'first'))
+      }
+      expect(button('Creating…').disabled).toBe(true)
+      await act(async () => request.resolve({ id: 'first-box' }))
+      expect(mutationMocks.createBox).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ name: 'first' }))
+      expect(onCreated).toHaveBeenCalledOnce()
+      expect(onOpenChange).not.toHaveBeenCalled()
+      expect(mutationMocks.navigate).not.toHaveBeenCalled()
+      expect(nameInput()?.value).toBe(edit === 'name' ? 'second' : 'first')
+      expect(button('Create Box').disabled).toBe(false)
+    },
+  )
+
+  it('keeps a reopened Box draft when the first creation finishes', async () => {
+    const request = Promise.withResolvers<{ id: string }>()
+    mutationMocks.createBox.mockReturnValueOnce(request.promise)
+    await rerenderOpen()
+    await submit()
+    const current = root
+    if (!current) throw new Error('Dialog not mounted')
+    await act(async () => current.render(withQueries(<CreateBoxDialog open={false} />)))
+    await rerenderOpen()
+    const name = nameInput()
+    if (!name) throw new Error('Missing Box name')
+    await act(async () => typeInto(name, 'new-draft'))
+    await act(async () => request.resolve({ id: 'first' }))
+    expect(mutationMocks.navigate).not.toHaveBeenCalled()
+    expect(nameInput()?.value).toBe('new-draft')
+  })
+
+  it.each([
+    ['images', new Error('offline'), 'Could not load images'],
+    ['volumes', new Error('offline'), 'Could not load volumes'],
+    ['images', new BoxliteError('forbidden', { statusCode: 403 }), 'No permission to list images'],
+    ['volumes', new BoxliteError('forbidden', { statusCode: 403 }), 'No permission to list volumes'],
+  ] as const)('offers retry for %s after %s', async (resource, error, message) => {
+    state.lookupError = error
+    await rerenderOpen()
+    if (resource === 'volumes') await act(async () => button('+ Mount a volume').click())
+    await openDropdown(resource === 'images' ? 'Browse images' : 'Select a volume')
+    expect(screen.getByRole('menuitem', { name: message }).getAttribute('aria-disabled')).toBe('true')
+    expect(document.body.textContent).not.toContain(`No ${resource} yet`)
+    await selectMenuItem(`Retry ${resource}`)
+    expect(resource === 'images' ? state.retryImages : state.retryVolumes).toHaveBeenCalledOnce()
+    expect(resource === 'images' ? state.retryVolumes : state.retryImages).not.toHaveBeenCalled()
+  })
+
   describe('subscribed Cloud resource limits', () => {
     beforeEach(() => {
       state.org = makeOrg({ maxCpuPerBox: 16, maxMemoryPerBox: 32, maxDiskPerBox: 100 })
@@ -707,6 +818,22 @@ describe('CreateBoxDialog per-org resource cap', () => {
     await act(async () => button('Cargo').click())
     await submit()
     expect(toBoxApiCreateRequest(mutationMocks.createBox.mock.calls[0][0]).disk_size_gb).toBe(50)
+  })
+
+  it('still opens the created Box if a limit refresh changes its preset during submission', async () => {
+    vi.useFakeTimers()
+    const request = Promise.withResolvers<{ id: string }>()
+    mutationMocks.createBox.mockReturnValueOnce(request.promise)
+    await rerenderOpen()
+    await act(async () => button('Crate').click())
+    const refresh = deferRefresh()
+    await submit()
+    await act(async () => vi.advanceTimersByTimeAsync(10_000))
+    await act(async () => refresh.resolve(makeOrg({ maxDiskPerBox: 100 })))
+    await flush()
+    expect(document.body.textContent).toMatch(/2 vCPU.*4 GiB.*20 GiB/)
+    await act(async () => request.resolve({ id: 'first' }))
+    expect(mutationMocks.navigate).toHaveBeenCalledExactlyOnceWith('/dashboard/boxes/first')
   })
 
   it('restores the selected preset when background refresh raises the limits', async () => {
@@ -841,6 +968,14 @@ describe('CreateBoxDialog per-org resource cap', () => {
     function menuItems() {
       return [...document.querySelectorAll('[role="menuitem"]')].map((item) => item.textContent)
     }
+
+    it('shows a loading notice while the image catalog is pending', async () => {
+      state.catalogImages = undefined
+      await rerenderOpen()
+      await openDropdown('Browse images')
+      expect(menuItems()).toEqual(['Loading images…'])
+      expect(screen.getByRole('menuitem', { name: 'Loading images…' }).getAttribute('aria-disabled')).toBe('true')
+    })
 
     // The whole reason the field is free text: the catalog only ever contains
     // images something already booted from, so the first box on a new image
@@ -1011,32 +1146,25 @@ describe('CreateBoxDialog per-org resource cap', () => {
     )
   })
 
-  // The delete is entered as a delay *after* the stop, so the absolute value the
-  // API receives is always strictly later than the stop threshold — the
-  // relationship `validateLifecyclePolicy` enforces cannot be violated from the
-  // UI, which is why the Create button no longer needs to block on it.
-  it('submits auto-delete as an absolute value strictly later than auto-stop', async () => {
+  it.each([
+    ['15 min', 900],
+    ['4 hours', 14400],
+  ] as const)('submits the chosen post-stop delay with a %s idle timer', async (idle, seconds) => {
     await renderOpen()
 
     await openDropdown('Stop when idle')
-    await selectMenuItem('15 min')
+    await selectMenuItem(idle)
     await openDropdown('Delete after stopping')
     await selectMenuItem('1 hour')
 
     await submit()
 
     const params = mutationMocks.createBox.mock.calls.at(-1)?.[0]
-    expect(params.autoStopIntervalSeconds).toBe(900)
-    // 15m stop + the 1h delay picked above.
-    expect(params.autoDelete).toBe(900 + 3600)
-    expect(params.autoDelete).toBeGreaterThan(params.autoStopIntervalSeconds)
+    expect(params.autoStopIntervalSeconds).toBe(seconds)
+    expect(params.autoDelete).toBe(3600)
   })
 
-  // Stop/Delete are already plain-English rows with real values ("15 min",
-  // "1 hour") — a third line re-deriving their sum, plus a raw `auto_delete=`
-  // payload line, restated what those two rows already say. Cut entirely
-  // rather than reworded; the submitted value is covered by the test above.
-  it('does not restate the stop+delay sum or the raw auto_delete payload', async () => {
+  it('keeps the policy controls free of derived deadlines and raw payloads', async () => {
     await renderOpen()
 
     await openDropdown('Delete after stopping')

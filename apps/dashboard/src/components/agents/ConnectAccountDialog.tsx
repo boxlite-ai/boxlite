@@ -37,34 +37,43 @@ export function useAccountDialogFocus() {
 function DeviceCode({ id, connected }: { id: string; connected: () => void }) {
   const { api, org } = useAgentsApi()
   const { short } = provider(id)
-  const [copied, setCopied] = useState(false)
+  const client = useQueryClient()
+  const [copied, setCopied] = useState<string>()
   // Each opening asks for its own code, so nothing is cached.
   const device = useQuery({
     queryKey: ['agent-account-code', org, id],
-    queryFn: () => api.connect(id),
+    queryFn: async () => {
+      const made = await api.connect(id)
+      // A list on its way would still be about an earlier code.
+      await client.cancelQueries({ queryKey: agentKeys.accounts(org) })
+      return made
+    },
     gcTime: 0,
     staleTime: Infinity,
     retry: false,
     refetchOnWindowFocus: false,
   })
   const accounts = useAgentAccounts(device.isSuccess ? 1500 : undefined)
-  const done = accounts.data?.items.find((account) => !account.id && account.provider === id)?.status === 'connected'
+  const account = accounts.data?.items.find((account) => !account.id && account.provider === id)
+  const done = account?.status === 'connected'
+  // A list from before this code is about an earlier one.
+  const refused = accounts.dataUpdatedAt > device.dataUpdatedAt ? account?.sign_in_error : undefined
   const finish = useRef(connected)
   finish.current = connected
   useEffect(() => {
     if (device.isSuccess && done) finish.current()
   }, [device.isSuccess, done])
 
-  if (device.isError)
+  if (device.isError || (refused && !device.isFetching))
     return (
       <div role="alert" className="grid justify-items-start gap-3 text-body">
-        <p className="text-destructive-foreground">{problem(device.error)}</p>
+        <p className="text-destructive-foreground">{device.isError ? problem(device.error) : refused}</p>
         <Button size="sm" variant="outline" onClick={() => device.refetch()}>
           Try again
         </Button>
       </div>
     )
-  if (!device.data)
+  if (!device.data || device.isFetching)
     return (
       <p role="status" className="text-body text-muted-foreground">
         Preparing sign-in…
@@ -87,17 +96,23 @@ function DeviceCode({ id, connected }: { id: string; connected: () => void }) {
               <Button
                 size="icon-sm"
                 variant="quiet"
-                aria-label={copied ? 'Copied' : 'Copy code'}
+                aria-label={copied === code ? 'Copied' : 'Copy code'}
                 onClick={async () => {
                   await navigator.clipboard.writeText(code)
-                  setCopied(true)
+                  setCopied(code)
                 }}
               >
-                {copied ? <Check /> : <Copy />}
+                {copied === code ? <Check /> : <Copy />}
               </Button>
             </span>
           </li>
-          <li>Open {short}, enter the code and approve. The code works for 15 minutes.</li>
+          <li>
+            Open {short}, enter the code and approve. The code works for 15 minutes.
+            <span className="mt-1 block text-meta text-muted-foreground">
+              Never enter a code that someone sent you. If {short} refuses this one, allow device codes under Settings →
+              Security there.
+            </span>
+          </li>
         </ol>
       ) : (
         <p className="text-body">Open {short} and approve.</p>
@@ -397,7 +412,9 @@ export function ConnectAccountDialog({
           Connect your {name}
         </DialogTitle>
         <DialogDescription>
-          You do this once, for every agent you start.
+          {last.current === 'chatgpt'
+            ? 'Sign in once. Each Box where you choose ChatGPT uses your plan. You can disconnect them all in Agent accounts.'
+            : 'You do this once, for every agent you start.'}
           {key && ' Teammates cannot see the key, but their messages to your agents spend on it.'}
         </DialogDescription>
         {done ? (

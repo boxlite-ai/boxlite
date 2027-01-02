@@ -18,7 +18,7 @@ import {
 } from '@/components/ui/alert-dialog'
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from '@/components/ui/dropdown-menu'
 import { MoreHorizontal, Plus } from '@/components/ui/icon'
-import { ResourceLoadingState } from '@/components/ResourceLayout'
+import { ResourceErrorNotice, ResourceLoadingState } from '@/components/ResourceLayout'
 import { Spinner } from '@/components/ui/spinner'
 import { useState } from 'react'
 
@@ -26,6 +26,8 @@ type PaymentMethodsPanelProps = {
   paymentMethods: PaymentMethod[]
   isLoading: boolean
   isError: boolean
+  isUpdating: boolean
+  onRetry: () => void
   isAddLoading: boolean
   onAdd: () => void
   onSetDefault: (paymentMethodId: string) => void
@@ -76,6 +78,8 @@ export function PaymentMethodsPanel({
   paymentMethods,
   isLoading,
   isError,
+  isUpdating,
+  onRetry,
   isAddLoading,
   onAdd,
   onSetDefault,
@@ -84,7 +88,8 @@ export function PaymentMethodsPanel({
   const [pendingRemovalId, setPendingRemovalId] = useState<string | null>(null)
   // Resolved against the current list: a card that became the default or
   // disappeared while the dialog was open closes it for good.
-  const pendingRemoval = paymentMethods.find((method) => method.id === pendingRemovalId && !method.isDefault) ?? null
+  const pendingRemoval =
+    !isError && !isUpdating && paymentMethods.find((method) => method.id === pendingRemovalId && !method.isDefault)
   if (pendingRemovalId && !pendingRemoval) setPendingRemovalId(null)
   const removalDisplay = pendingRemoval ? paymentMethodDisplay(pendingRemoval.details) : null
   // The default card leads; the rest keep the API's order (sort is stable).
@@ -101,7 +106,7 @@ export function PaymentMethodsPanel({
           </div>
         ) : isError ? (
           <div className="px-[22px] py-5">
-            <span className="font-sans text-body text-muted-foreground">Payment methods unavailable</span>
+            <ResourceErrorNotice title="Payment methods unavailable" retrying={isUpdating} onRetry={onRetry} />
           </div>
         ) : paymentMethods.length > 0 ? (
           <ul aria-label="Saved payment methods" className="w-full divide-y divide-border">
@@ -135,16 +140,22 @@ export function PaymentMethodsPanel({
                           variant="quiet"
                           size="icon"
                           aria-label={`Actions for ${display.brand} ${display.cardNumber}`}
+                          disabled={isUpdating}
                         >
                           <MoreHorizontal className="h-4 w-4" />
                         </AsciiButton>
                       </DropdownMenuTrigger>
                       <DropdownMenuContent align="end">
-                        <DropdownMenuItem className="cursor-pointer" onSelect={() => onSetDefault(method.id)}>
+                        <DropdownMenuItem
+                          disabled={isUpdating}
+                          className="cursor-pointer"
+                          onSelect={() => onSetDefault(method.id)}
+                        >
                           Set as default
                         </DropdownMenuItem>
                         <DropdownMenuItem
                           className="cursor-pointer text-destructive-foreground"
+                          disabled={isUpdating}
                           onSelect={() => setPendingRemovalId(method.id)}
                         >
                           Remove

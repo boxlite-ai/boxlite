@@ -16,6 +16,11 @@ describe('topUpGate', () => {
     expect(topUpGate(MIN_TOP_UP_DOLLARS - 0.01).reason).toBe('Minimum top-up is $10.')
   })
 
+  it('rejects a cent above the payment limit', () => {
+    expect(topUpGate(1_000_000).enabled).toBe(true)
+    expect(topUpGate(1_000_000.01).enabled).toBe(false)
+  })
+
   it('allows the minimum itself and anything above it', () => {
     expect(topUpGate(MIN_TOP_UP_DOLLARS)).toEqual({ enabled: true, reason: null })
     expect(topUpGate(25)).toEqual({ enabled: true, reason: null })

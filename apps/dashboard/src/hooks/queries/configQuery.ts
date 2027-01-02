@@ -12,9 +12,20 @@ export const configQuery = {
   queryFn: async ({ signal }: QueryFunctionContext): Promise<BoxliteConfiguration> => {
     const res = await fetch(`${apiUrl}/config`, { signal })
     if (!res.ok) throw res
-    return res.json()
+    const config: BoxliteConfiguration = await res.json()
+    const oidc = config?.oidc
+    if (
+      typeof oidc?.issuer !== 'string' ||
+      !oidc.issuer.trim() ||
+      typeof oidc.clientId !== 'string' ||
+      !oidc.clientId.trim()
+    ) {
+      throw new Error('Invalid dashboard sign-in configuration')
+    }
+    return config
   },
   // The deployment config stays fresh until registration explicitly refreshes it.
+  retry: false,
   staleTime: Infinity,
   gcTime: Infinity,
 }

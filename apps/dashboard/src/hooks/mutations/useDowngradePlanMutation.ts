@@ -19,11 +19,13 @@ export const useDowngradePlanMutation = () => {
   const queryClient = useQueryClient()
 
   return useMutation({
+    mutationKey: queryKeys.billing.write('plan'),
     mutationFn: ({ organizationId, planId }: DowngradePlanParams) => billingApi.downgradePlan(organizationId, planId),
     onSuccess: async (_data, { organizationId }) => {
       void queryClient.invalidateQueries({ queryKey: queryKeys.organization.detail(organizationId) })
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: queryKeys.organization.plan(organizationId) }),
+        queryClient.invalidateQueries({ queryKey: queryKeys.organization.wallet(organizationId) }),
         queryClient.invalidateQueries({ queryKey: queryKeys.organization.usage.overview(organizationId) }),
         queryClient.invalidateQueries({ queryKey: queryKeys.billing.transactions(organizationId) }),
         queryClient.invalidateQueries({ queryKey: queryKeys.billing.invoices(organizationId) }),

@@ -4,8 +4,9 @@
  */
 
 import { PaginatedAuditLogs } from '@boxlite-ai/api-client'
-import { useQuery } from '@tanstack/react-query'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { useApi } from '../useApi'
+import { useRetryAfter } from '../useRetryAfter'
 import { useSelectedOrganization } from '../useSelectedOrganization'
 import { queryKeys } from './queryKeys'
 
@@ -52,33 +53,40 @@ export function useAuditLogsQuery(
   },
 ) {
   const { auditApi } = useApi()
+  const client = useQueryClient()
   const { selectedOrganization } = useSelectedOrganization()
-  const queryKey = queryKeys.audit.logs(selectedOrganization?.id ?? '', params)
+  const organizationId = selectedOrganization?.id ?? ''
+  const queryKey = queryKeys.audit.logs(organizationId, params)
+  const { waiting, run } = useRetryAfter('audit-logs', organizationId)
 
-  return useQuery<PaginatedAuditLogs>({
+  const query = useQuery<PaginatedAuditLogs>({
     queryKey,
-    queryFn: async () => {
-      if (!selectedOrganization) {
-        throw new Error('No organization selected')
-      }
-
-      const response = await auditApi.getOrganizationAuditLogs(
-        selectedOrganization.id,
-        params.page,
-        params.pageSize,
-        params.from,
-        params.to,
-        params.cursor,
-        true,
-        params.target?.type,
-        params.target?.id,
-        params.action,
-      )
-
-      return response.data
-    },
-    enabled: Boolean(selectedOrganization && options?.enabled !== false),
+    queryFn: () =>
+      run(async () => {
+        if (!organizationId) throw new Error('No organization selected')
+        const response = await auditApi.getOrganizationAuditLogs(
+          organizationId,
+          params.page,
+          params.pageSize,
+          params.from,
+          params.to,
+          params.cursor,
+          true,
+          params.target?.type,
+          params.target?.id,
+          params.action,
+        )
+        return response.data
+      }),
+    enabled: !!organizationId && options?.enabled !== false && !waiting,
     placeholderData: (previousData, previousQuery) =>
       isSameAuditLogScope(queryKey, previousQuery?.queryKey) ? previousData : undefined,
   })
+  const refresh = async () => {
+    const view = { queryKey, exact: true }
+    // A late success would clear the invalidation before this view can refresh.
+    if (waiting) await client.cancelQueries(view)
+    await client.invalidateQueries(view)
+  }
+  return { ...query, waiting, refresh }
 }

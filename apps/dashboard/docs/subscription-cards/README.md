@@ -33,7 +33,21 @@ so arrow keys work even at the bottom of a long comparison.
 
 The authoritative benefits are from Notion `11·16 新的订阅计划`
 (41a8d8d971798052930bfdcdb28e3877), with the product definitions: Free is
-presented as Pay as you go and creation concurrency means total Boxes held.
+presented as Pay as you go.
+
+**Total Boxes (including stopped)** comes from the catalog's `concurrencyLimit`.
+Zero allows no Boxes, `null` means unlimited and a missing or invalid value
+leaves the limit unspecified.
+
+The published number of Boxes running at once is informational.
+The service checks the total held at creation and has no
+separate running cap.
+
+The organization limits above the table use the same detail query as New Box.
+An organization override can exceed the published size.
+
+A failed refresh identifies the last known values for that organization. Switching organizations
+clears the previous values while the new limits load.
 
 The Plans page preserves the order of self-serve catalog entries and appends Custom.
 When the catalog includes Starter (legacy), all members see it after Custom.
@@ -56,12 +70,11 @@ uses the same amount. The preview uses $100 for Starter, $1,000 for Team
 and $20 for Starter (legacy).
 
 The Starter trial offer shows the duration returned by Commerce
-(default three days) and requires card verification. The comparison lists 80
-Boxes, concurrency of 80 and a Box size of 2 vCPU, 4 GiB memory and 20 GiB disk.
-These display values do not set the resource limits enforced at creation.
+(default three days) and requires card verification. The published Starter
+figures are 80 running Boxes and a Box size of 2 vCPU, 4 GiB memory and 20 GiB disk.
 
 Starter (legacy) displays its fee and included usage from the catalog.
-Its comparison column shows 40 Boxes and concurrency of four.
+Its published running figure is four.
 
 The price check uses the catalog's actual monthly fee. A mismatched price
 sends the owner to support.
@@ -155,8 +168,8 @@ and Team ribbons for an owner with a default card and no subscription.
   Team use the document names. Prices are 5 and 100, with no inferred period.
 - Bonuses: 20 and 400, no inferred issue frequency, expiry or credit type.
 - Trial availability and duration are shown per plan.
-- Box limits: 20/40/1000 total Boxes, 1C·2G·10G / 2C·4G·20G / 16C·32G·100G,
-  and 2/4/1000 maximum runtime concurrency. CI sharing is a table row, not a footer.
+- The published Box sizes were 1C·2G·10G / 2C·4G·20G / 16C·32G·100G.
+  See [Catalog and benefits](#catalog-and-benefits) for current limits.
 - Retention: overdue-only, with the reference point and maximum offset separated.
 - Included facts: public URLs, CI projects, domains, bandwidth, volumes, images,
   warm-up, virtualization, observability and 20 organization members.
@@ -175,11 +188,9 @@ and Team ribbons for an owner with a default card and no subscription.
 - Starter uses the approved five-dollar display, matching the public website
   and subscription documentation. The included bonus remains 20.
 
-Earlier presentation decisions retained: no Free or zero-monthly headline for
-PAYG, aligned plan actions, no shared-slots jargon,
-Max Box size wording, members away from the top, and independent Plans navigation.
-Per-card expand/collapse is intentionally replaced by the approved comparison
-table. The comparison tab preserves the existing active/scheduled indicators.
+Pay as you go shows metered usage in place of a monthly price.
+The comparison table aligns plan actions across columns and marks active
+and scheduled plans. The Plans tab has its own navigation.
 
 Contact actions open https://boxlite.ai/contact in a new tab; the Console does
 not display a support email. Custom uses the Book a call label.

@@ -163,7 +163,12 @@ func (p *Proxy) forwardToGuest(ctx *gin.Context, boxId string, targetPort uint16
 	if p.config != nil && p.config.ProxyProtocol != "" {
 		forwardedProto = p.config.ProxyProtocol
 	}
+	// The App gateway's second hop arrives on the Box tunnel's name; the API's signed proof
+	// restores the visitor's host, so the application sees the origin it was asked on.
 	forwardedHost := ctx.Request.Host
+	if public := p.verifiedPublicHost(ctx.Request); public != "" {
+		forwardedHost = public
+	}
 	forwardedPort := forwardedPortFromHost(forwardedHost, forwardedProto)
 
 	headers := map[string]string{
@@ -194,7 +199,11 @@ func (p *Proxy) forwardToGuest(ctx *gin.Context, boxId string, targetPort uint16
 				writeBillingRefusal(writer, ctx.Request)
 				return
 			}
-			ctx.Error(guestDialFailure(writer.Header(), err))
+			failure := guestDialFailure(writer.Header(), err)
+			if failure.StatusCode == http.StatusBadGateway || failure.StatusCode == http.StatusGatewayTimeout {
+				writer.Header().Set("X-BoxLite-Error-Code", "guest_unreachable")
+			}
+			ctx.Error(failure)
 		},
 	}, nil
 }

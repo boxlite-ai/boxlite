@@ -292,7 +292,7 @@ and permanent deletion of the entire App require `delete:apps`.
 | `GET` | `/v1/{organizationId}/apps/{app}/envs/{env}/volumes` | List the environment's volume declarations. |
 | `GET`, `PUT`, `DELETE` | `/v1/{organizationId}/apps/{app}/envs/{env}/volumes/{name}/files` | List or stream a mounted path with `read:apps`. Upload and delete require `write:apps`. |
 | `GET` / WebSocket | `/v1/{organizationId}/apps/{app}/envs/{env}/db/connect` | Opens a read-only PostgreSQL session by default. Writes require `write=1` and write permission. The proxy authenticates to the hosted database over TLS using SCRAM-SHA-256 or password authentication. |
-| HTTP / WebSocket | `/internal/apps/ingress/{environmentId}/...` | Proxy-authenticated App ingress. Validates the preview or bound hostname, then applies App access and end-user authentication. |
+| HTTP / WebSocket | `/internal/apps/ingress/{environmentId}/...` | Proxy-authenticated App ingress. Validates the preview or bound hostname, then applies App access and end-user authentication. A stopped Box is woken once per Box across API replicas (wake records in Redis). Only `GET` and `HEAD` retry for up to 4 s while the app's port opens. Deploy the updated Proxy and Supervisor before the API to preserve startup detection. Older versions can return an unmarked `503`, which the API passes through as an application error. The startup page polls with `HEAD`. Pending starts return `503` with `Retry-After: 3` and `X-BoxLite-Starting: 1`, WebSocket upgrades included. A wake that fails at once is `503` `unavailable` with `Retry-After: 60`. Without wake evidence a tunnel `502` stays `502`; an application's own `403`, `404` and `503` pass through unchanged, and `X-BoxLite-Starting` / `X-BoxLite-Error-Code` set by the application are removed. |
 | HTTP | `/internal/apps/sv/v1/...` | Environment-token-authenticated Supervisor callbacks and release data. |
 | `GET` | `/api/apps/auth/start` | Starts a hosted App sign-in on the public API origin and redirects the browser to its provider. |
 | `GET`, `POST` | `/api/apps/auth/callback/{provider}` | Uses the signed state to select the organization and hands the browser back to the App. Apple returns the authorization code by form POST. |
@@ -1113,8 +1113,11 @@ Box, never a user's token or API key.
 
 [Agent starts](../../../../apps/api/README.md#agent-starts) add `POST /v1/{prefix}/agent-starts` and
 `GET /v1/{prefix}/agent-starts/{id}` for the Dashboard. They require `write:boxes`, and only the
-person who started one can read it. `POST /v1/{prefix}/agent-starts/terminal` opens an agent with
-[its own sign-in](../../../../apps/api/README.md#agents-with-their-own-sign-in).
+person who started one can read it.
+
+`POST /v1/{prefix}/agent-starts/terminal` opens a [private terminal](../../../../apps/api/README.md#agents-with-their-own-sign-in).
+The person signs in inside the terminal or selects [their connected ChatGPT plan](../../../../apps/api/README.md#codex-cli) for Codex.
+Each linked Box has a separate relay key.
 
 Two more routes serve the Dashboard's queue: `POST …/agents/{agent_id}/turns/{turn_id}/promote` sends a waiting
 message to the running turn, and `POST …/turns/{turn_id}/remove` [takes it back](../../../../apps/runner/README.md#agent-turns-and-event-streams).
@@ -1162,6 +1165,14 @@ and are excluded from the delegated business request.
 | Business input changed | `409 idempotency_request_mismatch` |
 | Outcome cannot be confirmed | `503 idempotency_outcome_unknown` when a platform failure caused it, `422 idempotency_outcome_unknown` otherwise; never automatically bypass with a new key |
 | Proven rejection before effects | Allows another attempt with the same key and input |
+
+`POST /api/v1/boxes/{boxId}/stop` is the reference case. Its `409` refusals (a
+change still in progress, a Box that is not started, or a Box that failed on the
+way to another state) precede the only write and the only event, so the same key
+may be retried once the Box has moved on. A stop of an already stopped Box
+succeeds without another job, event or billing period. A stop still running on
+the Runner is not proven effect-free: it keeps `409 invalid_state` and a key
+whose outcome cannot be confirmed stays fenced.
 
 Every attempt checks current authentication and permissions. Keys are scoped to
 organization, user and operation; targets, business query and JSON values bind

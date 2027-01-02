@@ -12,7 +12,7 @@ import { useQueryClient } from '@tanstack/react-query'
 import { usePostHog } from 'posthog-js/react'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { useAuth } from 'react-oidc-context'
-import { Link, useLocation } from 'react-router-dom'
+import { useLocation } from 'react-router-dom'
 import LandingPage from './LandingPage'
 import LoadingFallback from '@/components/LoadingFallback'
 
@@ -80,9 +80,9 @@ const Logout = () => {
         Retry sign-out
       </AsciiButton>
       {cleared && (
-        <Link to={RoutePath.LANDING} className="mt-4 inline-block text-body underline underline-offset-4">
+        <a href={RoutePath.LANDING} className="mt-4 inline-block text-body underline underline-offset-4">
           Sign in
-        </Link>
+        </a>
       )}
     </AccountEntryLayout>
   )

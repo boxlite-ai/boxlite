@@ -23,6 +23,7 @@ import {
   IsUUID,
   Matches,
   MaxLength,
+  ValidateIf,
 } from 'class-validator'
 import { type Provider, PROVIDERS } from '../agent-accounts/agent-accounts.service'
 import { CombinedAuthGuard } from '../auth/combined-auth.guard'
@@ -77,6 +78,14 @@ export class OpenTerminalInput extends RepositoryInput {
   @MaxLength(20_000)
   @Matches(/\S/)
   task?: string
+  @ValidateIf((input: OpenTerminalInput) => input.account !== undefined || input.model !== undefined)
+  @IsIn(['chatgpt'])
+  account?: 'chatgpt'
+  @ValidateIf((input: OpenTerminalInput) => input.account !== undefined || input.model !== undefined)
+  @IsString()
+  @Matches(/\S/)
+  @MaxLength(200)
+  model?: string
 }
 
 @ApiExcludeController()
@@ -97,10 +106,13 @@ export class AgentStartsController {
 
   @Post('terminal')
   @HttpCode(202)
-  open(@AuthContext() who: OrganizationAuthContext, @Body() { agent, task, repository }: OpenTerminalInput) {
+  open(
+    @AuthContext() who: OrganizationAuthContext,
+    @Body() { agent, task, repository, account, model }: OpenTerminalInput,
+  ) {
     requireConsole()
     if (who.apiKey) throw new ForbiddenException('Sign in to the Dashboard to open an agent.')
-    return this.starts.open(who, agent, { task, repository })
+    return this.starts.open(who, agent, { task, repository, account, model })
   }
 
   @Get(':id')

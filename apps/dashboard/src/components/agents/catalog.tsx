@@ -147,7 +147,13 @@ const KEYS: Record<string, Provider> = {
   'anthropic-compatible': compatible('Anthropic', 'The part before /messages.', 'claude-sonnet-5-6', 'OpenCode'),
 }
 const PROVIDERS: Record<string, Provider> = {
-  chatgpt: { name: 'ChatGPT subscription', short: 'ChatGPT', Mark: CodexMark, use: 'OpenCode and Codex' },
+  chatgpt: { name: 'ChatGPT subscription', short: 'ChatGPT', Mark: CodexMark, use: 'Codex' },
+  'codex-cli': {
+    name: 'ChatGPT in Codex CLI (separate sign-in)',
+    short: 'ChatGPT in terminal',
+    Mark: CodexMark,
+    use: 'Codex CLI',
+  },
   openai: {
     name: 'OpenAI API key',
     short: 'OpenAI key',
@@ -183,7 +189,7 @@ export const HARNESSES: Record<string, Harness> = {
   codex: {
     name: 'Codex',
     Mark: CodexMark,
-    accounts: ['chatgpt', 'openai'],
+    accounts: ['chatgpt', 'openai', 'codex-cli'],
     queues: false,
   },
   claude: {
@@ -214,8 +220,9 @@ export const STATUS: Record<AgentStatus, { name: string; dot: string }> = {
   working: { name: 'Working', dot: 'bg-info animate-pulse motion-reduce:animate-none' },
   idle: { name: 'Idle', dot: 'bg-muted-foreground' },
   failed: { name: 'Failed', dot: 'bg-destructive' },
+  unavailable: { name: 'Status unavailable', dot: 'bg-muted-foreground' },
 }
-export const STATUS_ORDER: AgentStatus[] = ['needs_input', 'working', 'idle', 'failed']
+export const STATUS_ORDER: AgentStatus[] = ['needs_input', 'working', 'idle', 'failed', 'unavailable']
 
 export const PHASES = {
   box: 'Creating a Box',

@@ -14,7 +14,6 @@ import {
   LockKeyhole,
   Layers,
   Play,
-  Server,
   Settings,
   Webhook,
 } from './ui/icon'
@@ -30,7 +29,6 @@ const GLYPHS = {
   domain: Globe,
   secret: LockKeyhole,
   ci: Play,
-  registry: Server,
   github: Github,
   management: Settings,
   key: KeyRound,

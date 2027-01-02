@@ -8,6 +8,7 @@ import { Input } from '@/components/ui/input'
 import { Spinner } from '@/components/ui/spinner'
 import { queryKeys } from '@/hooks/queries/queryKeys'
 import { useApi } from '@/hooks/useApi'
+import { useRetryAfter } from '@/hooks/useRetryAfter'
 import type { WebhookCallbackTest } from '@boxlite-ai/api-client'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { isAxiosError } from 'axios'
@@ -97,6 +98,7 @@ function DeliveryResult({ data, error, refetch }: ReturnType<typeof useDeliveryS
 
 export function WebhookSettings({ organizationId }: { organizationId: string }) {
   const { webhooksApi } = useApi()
+  const { waiting, run: runTest } = useRetryAfter('webhook-test', organizationId)
   const client = useQueryClient()
   const queryKey = queryKeys.webhooks.callback(organizationId)
   const [draft, setDraft] = useState<string>()
@@ -141,6 +143,7 @@ export function WebhookSettings({ organizationId }: { organizationId: string }) 
     )
 
   async function run(action: 'save' | 'test' | 'secret' | 'remove') {
+    if (action === 'test' && waiting) return
     setError('')
     setBusy(action)
     try {
@@ -150,7 +153,9 @@ export function WebhookSettings({ organizationId }: { organizationId: string }) 
       }
       setTest(undefined)
       if (action === 'test') {
-        const response = await webhooksApi.testWebhookCallback(organizationId, undefined, { timeout: testTimeout })
+        const response = await runTest(() =>
+          webhooksApi.testWebhookCallback(organizationId, undefined, { timeout: testTimeout }),
+        )
         setTest({ revision, result: response.data })
         return
       }
@@ -170,7 +175,7 @@ export function WebhookSettings({ organizationId }: { organizationId: string }) 
       if (reason) setDenied(reason)
       else if (e instanceof BoxliteError && e.statusCode === 400)
         setError('Enter a public HTTPS URL without credentials or a fragment.')
-      else if (e instanceof BoxliteError && e.statusCode === 429) setError('Wait a few seconds before testing again.')
+      else if (action === 'test' && e instanceof BoxliteError && e.statusCode === 429) return
       else if (e instanceof BoxliteError && e.statusCode === 409) {
         setError('The callback changed or is busy. Check the saved address and try again.')
         void query.refetch()
@@ -245,6 +250,7 @@ export function WebhookSettings({ organizationId }: { organizationId: string }) 
               }}
             />
             {pending && <p role="status">Syncing callback. Updates will retry automatically.</p>}
+            {active && !dirty && waiting && <p role="status">Wait before sending another test.</p>}
             {data.status === 'failed' && (
               <p role="alert" className="text-destructive">
                 {data.lastErrorCode === 'webhook_changed'
@@ -263,7 +269,7 @@ export function WebhookSettings({ organizationId }: { organizationId: string }) 
                   <Button
                     type="button"
                     variant={dirty ? 'outline' : 'default'}
-                    disabled={disabled || dirty || testing}
+                    disabled={disabled || dirty || testing || waiting}
                     aria-busy={testing}
                     onClick={() => void run('test')}
                   >

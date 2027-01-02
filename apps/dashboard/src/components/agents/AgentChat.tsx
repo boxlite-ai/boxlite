@@ -72,6 +72,7 @@ function QueuedMessages({
   actions: ChatActions
   takeBack: (item: QueuedMessage, edit: boolean) => Promise<void>
 }) {
+  const sendDisabled = useAuiState((state) => state.thread.isSendDisabled)
   const [taking, setTaking] = useState(false)
   const take = async (item: QueuedMessage, edit: boolean) => {
     setTaking(true)
@@ -84,7 +85,7 @@ function QueuedMessages({
       className="mx-2 max-h-[16dvh] min-h-10 shrink-[3] divide-y divide-border overflow-y-auto rounded-t-control border border-b-0 border-border bg-muted text-meta"
     >
       {queue.map((item) => {
-        const unsent = item.id === 'sending'
+        const disabled = sendDisabled || taking || item.id === 'sending'
         return (
           <li key={item.id} className="flex items-center gap-1 px-2 py-1.5 sm:px-3">
             <span className="mr-1 shrink-0 text-muted-foreground">
@@ -98,7 +99,7 @@ function QueuedMessages({
                 size="sm"
                 variant="quiet"
                 title={waiting ? undefined : SEND_NOW}
-                disabled={unsent || taking}
+                disabled={disabled}
                 onClick={() => actions.promote(item.id)}
               >
                 Send now
@@ -110,7 +111,7 @@ function QueuedMessages({
                 variant="quiet"
                 aria-label="Edit message"
                 title="Edit"
-                disabled={unsent || taking}
+                disabled={disabled}
                 onClick={() => void take(item, true)}
               >
                 <Pencil />
@@ -121,7 +122,7 @@ function QueuedMessages({
               variant="quiet"
               aria-label="Remove message"
               title="Remove"
-              disabled={unsent || taking}
+              disabled={disabled}
               onClick={() => void take(item, false)}
             >
               <X />
