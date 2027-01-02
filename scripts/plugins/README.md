@@ -14,7 +14,7 @@ make plugin:boxlite:check:cc
 ```
 
 The Claude check requires `claude` on PATH; it validates both the plugin and marketplace with the native validator.
-Unit tests cover the package boundary, both archive formats, and the actual local-launcher subprocess boundary.
+Unit tests cover the package boundary, both archive formats, host process group cleanup (including an exited group that reports EPERM on macOS), and the actual local-launcher subprocess boundary.
 They do not prove host OAuth login, a running VM, or directory approval.
 
 | Artifact under `target/plugins` | Use |
