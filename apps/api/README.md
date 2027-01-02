@@ -2536,6 +2536,25 @@ The HTTP response must finish after the guards verify the actor's organization m
 
 Status polling, terminal resize frames, credential introspection and local-only SDK calls produce no operation rows. File and execution requests contribute at most one row per finished HTTP response, regardless of stream size. Use `cloud.feature.use` for committed checkpoint outcomes, an actual SSH session or tunnel traffic; the HTTP rows measure different stages and should not be summed with click or feature events.
 
+#### One event per request
+
+Box, API key, volume and image requests reach PostHog as `cloud.api.operation`, whether they succeed or fail. Requests from platform staff accounts are not counted. Before adding an event for a new route, check that no existing one answers the question.
+
+Earlier events also carry the names below. Count only one column, or each request counts twice. To cover days before `cloud.api.operation` existed, combine both names and count distinct organizations.
+
+| Name in earlier events | `api.operation` |
+| --- | --- |
+| `api_box_created`, `api_box_creation_failed` | `box.create`, or `checkpoint.restore` for a Box created from a checkpoint |
+| `api_box_started`, `api_box_stopped`, `api_box_deleted` and their failures | `box.start`, `box.stop`, `box.delete` |
+| `api_box_inbound_mode_updated` and its failure | `network.inbound.update` |
+| `api_api_key_created` and its failure | `api_key.create` |
+| `api_volume_created`, `api_volume_deleted` and their failures | `volume.create`, `volume.delete` |
+| `api_image_deleted` and its failure | `image.delete` |
+
+For a Box ID, SDK version or requested size, use [`cloud.box.create`](#cloud-readiness-metrics). PostHog receives no Box name, requested username or image name from these requests.
+
+Creating or deleting an organization and changing its members, roles or invitations have no `api.operation`. Use their `api_organization_*` and `api_invitation_*` events.
+
 ### Querying Activity in PostHog
 
 The producer uses the existing `POSTHOG_API_KEY`, `POSTHOG_HOST` and `POSTHOG_ENVIRONMENT` settings.
@@ -2601,7 +2620,7 @@ The example documents the contract; it has not been executed against a live Post
 | Client/auth          | `properties['client.source']`, `properties['sdk.version']`, `properties['auth.method']`  |
 
 Always filter `properties.activity_schema = '1'` and the exact configured producer environment, including
-nested queries. Legacy `api_*` events remain available for existing analytics but are not Activity rows.
+nested queries. Organization and invitation `api_*` events are not Activity rows.
 Organization-scoped events also carry the existing `organization` group. Unknown people use namespaced
 anonymous/platform distinct IDs with person profiles disabled; do not treat those IDs as people.
 `user.login` has no organization: associate it only with users observed in the requested organization
@@ -2660,6 +2679,8 @@ The Console's welcome dialog records no clicks. Saving its answer with `PUT /api
 Welcome actions such as `org_name_submit_click`,
 `use_case_selected` and `starter_sub_click` appear only in earlier events, which the shared contract
 still accepts and queries still return.
+
+`console_control_click` covers a click on a control with a listed [action](../shared/console-analytics.ts), or on a link to another Console page. Other clicks send nothing. To measure a new control, give it a `data-console-action` and add the action to that list.
 
 **Usage analytics** controls Console clicks and pageviews grouped by organization ID in the `organization` group.
 After a successful preference write the Console reads the effective decision for the current organization again.
