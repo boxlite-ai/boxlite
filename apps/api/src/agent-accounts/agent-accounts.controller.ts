@@ -199,10 +199,25 @@ export class AgentAccountsController {
   })
   setClaudePolicy(@AuthContext() who: OrganizationAuthContext, @Body() body: unknown) {
     requireSignedIn(who)
-    const parsed = z.strictObject({ personal_only: z.boolean() }).safeParse(body)
-    if (!parsed.success)
-      throw new BadRequestException('Choose whether members must use their own Claude subscriptions.')
-    return this.keys.setClaudePolicy(who, parsed.data.personal_only)
+    const parsed = z
+      .union([z.strictObject({ personal_only: z.boolean() }), z.strictObject({ automatic_fallback: z.boolean() })])
+      .safeParse(body)
+    if (!parsed.success) throw new BadRequestException('Choose one Claude subscription setting.')
+    return this.keys.setClaudePolicy(who, parsed.data)
+  }
+
+  @Post('claude-plan/order')
+  @HttpCode(204)
+  @Audit({
+    action: AuditAction.UPDATE,
+    targetType: AuditTarget.AGENT_ACCOUNT,
+    targetIdFromRequest: () => 'claude-plan',
+  })
+  orderClaude(@AuthContext() who: OrganizationAuthContext, @Body() body: unknown) {
+    requireSignedIn(who)
+    const parsed = z.strictObject({ ids: z.array(z.uuid()).min(1).max(100) }).safeParse(body)
+    if (!parsed.success) throw new BadRequestException('Choose the Claude subscription order.')
+    return this.keys.orderClaude(who, parsed.data.ids)
   }
 
   @Post(':provider/connect')

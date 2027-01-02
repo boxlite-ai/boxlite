@@ -719,9 +719,15 @@ use the same encrypted storage. A personal `claude-plan` has a user and a null `
 It follows the user across organizations, with unique labels per user. A shared subscription belongs to one organization.
 `expires_at` is unknown for imported tokens. Other providers always require an organization.
 
+`plan_order` ranks subscriptions within one scope. `plan_usage` and `usage_at` record the most recent
+reported windows. Boxes share `limited_until` and `limited_window` for a plan. A refusal or renewal
+advances `limit_revision` so an earlier success from another Box cannot clear the limit.
+
 `agent_claude_policy.personal_only` prevents members from using organization subscriptions.
 Turning this on revokes grants containing a shared subscription, including fallback entries.
-Removing or replacing a personal subscription revokes its grants in every organization.
+`automatic_fallback` controls switching and waiting for a reset across existing and new chats.
+Removing a personal subscription revokes its grants in every organization. Replacement does the same
+unless the owner explicitly [keeps existing chats](../../../../apps/api/README.md#managed-claude-subscriptions).
 
 `agent_key_grant` ties a Box to its launcher's membership, a hashed relay key, an agent, a model and approved key IDs.
 The zero-based position identifies the payer in that list.

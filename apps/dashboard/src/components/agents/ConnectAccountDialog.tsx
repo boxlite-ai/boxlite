@@ -138,14 +138,17 @@ const dialogClass = 'max-h-[calc(100dvh-2rem)] scroll-py-4 overflow-y-auto [over
 const titleClass = 'flex items-center gap-2 pr-7'
 
 export function ClaudePlanDialog({
-  account,
+  account: existing,
+  plans,
   canManage,
   close,
   connected,
-}: Named & { close: () => void; connected?: (id: string) => void }) {
+}: Named & { plans: AgentAccount[]; close: () => void; connected?: (id: string) => void }) {
   const { api } = useAgentsApi()
   const cache = useQueryClient()
   const { focus } = useAccountDialogFocus()
+  const [account, setAccount] = useState(existing)
+  const [keepChats, setKeepChats] = useState(false)
   const [label, setLabel] = useState(account?.label ?? '')
   const [scope, setScope] = useState<KeyScope>(account?.scope ?? 'personal')
   const shared = scope === 'organization'
@@ -158,8 +161,19 @@ export function ClaudePlanDialog({
   const stream = useRef<AbortController>(null)
   const submitted = useRef(false)
   useEffect(() => () => stream.current?.abort(), [])
-  const connection = { id: account?.id, label: label.trim(), scope }
+  const connection = {
+    id: account?.id,
+    label: label.trim(),
+    scope,
+    ...(account?.id && keepChats && { keep_chats: true }),
+  }
   const locked = preparing || !!attempt || saving
+  const duplicate =
+    !account &&
+    !locked &&
+    plans.find(
+      (plan) => plan.id && plan.provider === 'claude-plan' && plan.scope === scope && plan.label === connection.label,
+    )
 
   const begin = async () => {
     setPreparing(true)
@@ -218,14 +232,12 @@ export function ClaudePlanDialog({
         <DialogDescription>
           {shared ? 'Organization members can start agents with this plan.' : 'Only you can select this plan.'} Anyone
           with access to an agent’s Box can spend on its plan.
-          {account &&
-            ' Renewing ends access for existing agents, including those with this fallback. Start new agents after renewal.'}
         </DialogDescription>
         <form
           className="grid gap-4 text-body"
           onSubmit={(event) => {
             event.preventDefault()
-            if (!saving && !preparing && connection.label && (!shared || canManage)) void submit()
+            if (!duplicate && !saving && !preparing && connection.label && (!shared || canManage)) void submit()
           }}
         >
           <label className="grid gap-1.5">
@@ -250,6 +262,40 @@ export function ClaudePlanDialog({
               Share with the organization
             </label>
           )}
+          {duplicate && (
+            <div className="grid justify-items-start gap-2">
+              <p role="status">This name is already in use. Choose another name or renew the existing plan.</p>
+              <Button
+                type="button"
+                variant="outline"
+                onClick={() => {
+                  setAccount(duplicate)
+                  setLabel(connection.label)
+                  setToken(false)
+                  setError('')
+                }}
+              >
+                Renew {duplicate.label}
+              </Button>
+            </div>
+          )}
+          {account && (
+            <div>
+              <label className="flex min-h-7 items-center gap-2">
+                <input
+                  type="checkbox"
+                  checked={keepChats}
+                  disabled={locked}
+                  onChange={(event) => setKeepChats(event.target.checked)}
+                />
+                Keep existing chats on this subscription
+              </label>
+              <p className="text-meta text-muted-foreground">
+                If you keep chats, anyone with access to their Boxes can spend on the replacement plan. Otherwise, start
+                new chats after renewal.
+              </p>
+            </div>
+          )}
           {attempt && (
             <div className="grid justify-items-start gap-2">
               <Button asChild variant="outline">
@@ -260,7 +306,7 @@ export function ClaudePlanDialog({
               <p className="text-meta text-muted-foreground">Approve in the new tab, then paste the code here.</p>
             </div>
           )}
-          {(attempt || token) && (
+          {!duplicate && (attempt || token) && (
             <label className="grid gap-1.5">
               {token ? 'Setup token' : 'Authorization code'}
               <Input
@@ -279,24 +325,32 @@ export function ClaudePlanDialog({
               {error}
             </p>
           )}
-          <div className="flex flex-wrap gap-2">
-            <Button type="submit" disabled={preparing || saving || !connection.label || (shared && !canManage)}>
-              {saving ? 'Connecting…' : preparing ? 'Preparing…' : attempt || token ? 'Connect' : 'Continue in browser'}
-            </Button>
-            {!attempt && (
-              <Button
-                type="button"
-                variant="quiet"
-                disabled={locked}
-                onClick={() => {
-                  setToken(!token)
-                  setError('')
-                }}
-              >
-                {token ? 'Use browser sign-in' : 'Use a setup token'}
+          {!duplicate && (
+            <div className="flex flex-wrap gap-2">
+              <Button type="submit" disabled={preparing || saving || !connection.label || (shared && !canManage)}>
+                {saving
+                  ? 'Connecting…'
+                  : preparing
+                    ? 'Preparing…'
+                    : attempt || token
+                      ? 'Connect'
+                      : 'Continue in browser'}
               </Button>
-            )}
-          </div>
+              {!attempt && (
+                <Button
+                  type="button"
+                  variant="quiet"
+                  disabled={locked}
+                  onClick={() => {
+                    setToken(!token)
+                    setError('')
+                  }}
+                >
+                  {token ? 'Use browser sign-in' : 'Use a setup token'}
+                </Button>
+              )}
+            </div>
+          )}
         </form>
       </DialogContent>
     </Dialog>

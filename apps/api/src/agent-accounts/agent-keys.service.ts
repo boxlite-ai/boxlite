@@ -77,6 +77,10 @@ type Row = IdentityWithSecret & {
   allowed_models: string[] | null
   is_default: boolean
   usage?: Usage
+  plan_usage?: Usage
+  usage_at?: Date
+  limited_until?: Date
+  limited_window?: string
 }
 type Payer = Row & { key_hash: string; position: number; generation: number; quota_version: number; status: Status }
 export type NamedGrant = Person & {
@@ -90,12 +94,26 @@ export type NamedGrant = Person & {
   index: number
   generation: number
   quotaVersion: number
+  automaticFallback?: boolean
+  limitedUntil?: Date
+  limitedWindow?: string
+  limitRevision?: number
+  connection?: string
 }
 const binding = (row: Identity) => JSON.stringify(['agent_key', row.org_id, row.user_id, row.provider, row.id])
 const scope = (row: Identity): Scope => (row.user_id === null ? 'organization' : 'personal')
 const sharedPlan = (row: Identity) => row.provider === 'opencode-go' && row.user_id === null
 const expired = (row: Row) => row.expired || !!(row.expires_at && row.expires_at.getTime() <= Date.now())
 const rawModel = (agent: string, model: string) => (agent === 'opencode' ? model.slice(model.indexOf('/') + 1) : model)
+
+function planReading(row: Row) {
+  const recent = row.usage_at && row.usage_at.getTime() > Date.now() - 3600000
+  const reset = row.limited_until && row.limited_until > new Date() ? row.limited_until.toISOString() : undefined
+  return {
+    ...(recent && row.plan_usage && { usage: row.plan_usage, usage_at: row.usage_at?.toISOString() }),
+    ...(reset && { limited_until: reset, ...(row.limited_window && { reset_at: reset }) }),
+  }
+}
 
 /** The picker and launcher must agree even when only one Foundry deployment has a different format. */
 function route(agent: string, provider: NamedAccount, model: string, fields: Fields = {}) {
@@ -120,13 +138,13 @@ export class AgentKeysService {
 
   async list(who: OrganizationAuthContext) {
     const offer = this.enabled(CLAUDE_PLAN) && !who.apiKey
-    const personalOnly = offer && (await this.personalOnly(who.organizationId))
+    const policy = offer ? await this.policy(who.organizationId) : undefined
     const keys: Row[] = await this.db.query(
       `SELECT k.*, (SELECT usage FROM agent_key_grant g WHERE g.org_id = $1 AND g.user_id = $2
         AND g.key_ids[g.position+1] = k.id AND g.usage IS NOT NULL ORDER BY g.reported_at DESC LIMIT 1) AS usage
        FROM agent_key k WHERE (org_id = $1 AND (user_id = $2 OR user_id IS NULL))
          OR (org_id IS NULL AND user_id=$2 AND provider='claude-plan')
-       ORDER BY user_id NULLS LAST, is_default DESC, label`,
+       ORDER BY user_id NULLS LAST, is_default DESC, plan_order NULLS LAST, label`,
       [who.organizationId, who.userId],
     )
     const groups = new Map<string, { id: string; alternatives: Record<string, string[]> }[]>()
@@ -139,7 +157,7 @@ export class AgentKeysService {
           : expired(row) || !value
             ? 'expired'
             : 'connected'
-        const suppressed = personalOnly && row.provider === CLAUDE_PLAN && row.user_id === null
+        const suppressed = policy?.personalOnly && row.provider === CLAUDE_PLAN && row.user_id === null
         const models = status === 'connected' && value && !suppressed ? this.models(row, value.fields) : {}
         const alternatives: Record<string, string[]> = {}
         if (value && status === 'connected' && row.provider !== 'opencode-go') {
@@ -168,7 +186,7 @@ export class AgentKeysService {
           connected_at: row.connected_at.toISOString(),
           ...(row.expires_at && { expires_at: row.expires_at.toISOString() }),
           ...(row.allowed_models && { allowed_models: row.allowed_models }),
-          ...(row.usage && { usage: row.usage }),
+          ...(row.provider === CLAUDE_PLAN ? planReading(row) : row.usage && { usage: row.usage }),
           models,
           fallback_ids_by_model: alternatives,
         }
@@ -176,32 +194,61 @@ export class AgentKeysService {
     return {
       items: offer ? [...items, { provider: CLAUDE_PLAN, status: 'none' as const, models: {} }] : items,
       can_manage: !who.apiKey && who.organizationUser?.role === 'owner',
-      ...(offer && { claude_personal_only: personalOnly }),
+      ...(policy && { claude_personal_only: policy.personalOnly, claude_automatic_fallback: policy.automaticFallback }),
     }
   }
 
-  private async personalOnly(org: string, tx?: EntityManager) {
-    const [policy] = await (tx ?? this.db).query('SELECT personal_only FROM agent_claude_policy WHERE org_id=$1', [org])
-    return policy?.personal_only === true
+  private async policy(org: string, tx?: EntityManager) {
+    const [row] = await (tx ?? this.db).query('SELECT * FROM agent_claude_policy WHERE org_id=$1', [org])
+    return { personalOnly: row?.personal_only === true, automaticFallback: row?.automatic_fallback !== false }
   }
 
-  async setClaudePolicy(who: OrganizationAuthContext, personalOnly: boolean) {
+  async setClaudePolicy(
+    who: OrganizationAuthContext,
+    change: { personal_only: boolean } | { automatic_fallback: boolean },
+  ) {
     if (!this.enabled(CLAUDE_PLAN)) throw new AccountNotConnected()
     await this.db.transaction(async (tx) => {
       await this.manage(who, null, tx)
       // Serialize policy changes with grant creation, including the first time the policy is set.
       await tx.query('SELECT 1 FROM organization WHERE id=$1 FOR UPDATE', [who.organizationId])
+      if ('automatic_fallback' in change) {
+        await tx.query(
+          `INSERT INTO agent_claude_policy(org_id,automatic_fallback) VALUES ($1,$2)
+           ON CONFLICT (org_id) DO UPDATE SET automatic_fallback=EXCLUDED.automatic_fallback`,
+          [who.organizationId, change.automatic_fallback],
+        )
+        return
+      }
       await tx.query(
         `INSERT INTO agent_claude_policy(org_id,personal_only) VALUES ($1,$2)
          ON CONFLICT (org_id) DO UPDATE SET personal_only=EXCLUDED.personal_only`,
-        [who.organizationId, personalOnly],
+        [who.organizationId, change.personal_only],
       )
-      if (personalOnly)
+      if (change.personal_only)
         await tx.query(
           `DELETE FROM agent_key_grant g USING agent_key k WHERE g.org_id=$1 AND k.org_id=$1
            AND k.provider='claude-plan' AND k.id=ANY(g.key_ids)`,
           [who.organizationId],
         )
+    })
+  }
+
+  async orderClaude(who: OrganizationAuthContext, ids: string[]) {
+    if (!this.enabled(CLAUDE_PLAN)) throw new AccountNotConnected()
+    const first = await this.find(who, ids[0])
+    if (first.provider !== CLAUDE_PLAN) throw new NotFoundException('No such subscription.')
+    await this.db.transaction(async (tx) => {
+      await this.manage(who, first.user_id, tx)
+      const rows: { id: string }[] = await tx.query(
+        `SELECT id FROM agent_key WHERE provider='claude-plan' AND org_id IS NOT DISTINCT FROM $1::uuid
+         AND user_id IS NOT DISTINCT FROM $2::varchar ORDER BY id FOR UPDATE`,
+        [first.org_id, first.user_id],
+      )
+      const proposed = new Set(ids)
+      if (rows.length !== ids.length || proposed.size !== rows.length || rows.some(({ id }) => !proposed.has(id)))
+        throw new ConflictException('Refresh Agent accounts and choose the order again.')
+      await tx.query('UPDATE agent_key SET plan_order=array_position($1::uuid[],id) WHERE id=ANY($1::uuid[])', [ids])
     })
   }
 
@@ -242,12 +289,14 @@ export class AgentKeysService {
       const expiry = "CASE WHEN $7 THEN now()+interval '365 days' END"
       if (locked) {
         await tx.query(
-          `UPDATE agent_key SET label=$4,credential=$5,models=$6,connected_at=now(),expired=false,expires_at=${expiry}
+          `UPDATE agent_key SET label=$4,credential=$5,models=$6,connected_at=now(),expired=false,expires_at=${expiry},
+           plan_usage=NULL,usage_at=NULL,limited_until=NULL,limited_window=NULL,limit_revision=limit_revision+1
            WHERE id=$1 AND org_id IS NOT DISTINCT FROM $2::uuid AND user_id IS NOT DISTINCT FROM $3::varchar`,
           values,
         )
-        // A replacement could be a different person. Never transfer an existing Box's spending authority.
-        await tx.query('DELETE FROM agent_key_grant WHERE $1=ANY(key_ids)', [identity.id])
+        // A setup token carries no verified account ID. Only the owner can reauthorize existing chats.
+        if (target.keep_chats) await this.reconnected(tx, identity.id)
+        else await tx.query('DELETE FROM agent_key_grant WHERE $1=ANY(key_ids)', [identity.id])
       } else {
         const saved = await tx.query(
           `INSERT INTO agent_key (id,org_id,user_id,label,credential,models,expires_at,provider,is_default)
@@ -397,7 +446,9 @@ export class AgentKeysService {
       scope: scope(row),
       switched: row.position > 0,
       status: !this.enabled(row.provider) ? 'revoked' : expired(row) ? 'expired' : row.status,
-      ...(row.usage && { usage: row.usage, reset_at: row.usage.reset_at }),
+      ...(row.provider === CLAUDE_PLAN
+        ? planReading(row)
+        : row.usage && { usage: row.usage, reset_at: row.usage.reset_at }),
       ...(choice && { next: choice.preview }),
     }
   }
@@ -412,7 +463,7 @@ export class AgentKeysService {
   }
 
   private async choice(row?: Payer, tx?: EntityManager) {
-    if (row?.status !== 'quota') return
+    if (row?.status !== 'quota' || row.provider === CLAUDE_PLAN) return
     // Lock in the same order as a default change, independent of the launcher's payer order.
     if (tx)
       await tx.query(
@@ -471,7 +522,8 @@ export class AgentKeysService {
       [hash, offset],
     )
     if (!row || sharedPlan(row) || !this.enabled(row.provider) || expired(row)) return
-    if (row.provider === CLAUDE_PLAN && row.user_id === null && (await this.personalOnly(row.workspace_org, tx))) return
+    const policy = row.provider === CLAUDE_PLAN ? await this.policy(row.workspace_org, tx) : undefined
+    if (policy?.personalOnly && row.user_id === null) return
     const value = this.open(row)
     const model = row.agent === 'opencode' ? `${openCodeProvider(row.provider)}/${row.model}` : row.model
     if (!value || !this.models(row, value.fields)[row.agent]?.includes(model)) return
@@ -488,11 +540,79 @@ export class AgentKeysService {
       index: row.position,
       generation: row.generation,
       quotaVersion: row.quota_version,
+      ...(policy && {
+        automaticFallback: policy.automaticFallback,
+        limitedUntil: row.limited_until > new Date() ? row.limited_until : undefined,
+        limitedWindow: row.limited_window,
+        limitRevision: row.limit_revision,
+        connection: row.connection,
+      }),
     }
     return { grant, label: row.label, scope: scope(row), connection: row.connection }
   }
 
-  async report(grant: NamedGrant, status: Status, usage?: Usage): Promise<void> {
+  /** Limits follow the account across Boxes. A late success must not clear a newer refusal
+   * from another Box, or write into a replacement made under the same label. */
+  private async reportClaude(grant: NamedGrant, status: Status, usage?: Usage, window?: string) {
+    await this.db.transaction(async (tx) => {
+      const rows = await tx.query(
+        `SELECT id FROM agent_key WHERE id=$1 AND extract(epoch FROM connected_at)::text=$2
+         AND NOT expired AND ($3 <> 'active' OR limit_revision=$4) FOR UPDATE`,
+        [grant.id, grant.connection, status, grant.limitRevision],
+      )
+      if (!rows.length) return
+      const [, changed] = await tx.query(
+        `UPDATE agent_key_grant SET status=$4,reported_at=now(),
+         quota_version=quota_version + CASE WHEN $4='quota' THEN 1 ELSE 0 END
+         WHERE key_hash=$1 AND generation=$2 AND key_ids[position+1]=$3 AND status<>'expired'
+         AND ($4<>'active' OR quota_version=$5)`,
+        [grant.hash, grant.generation, grant.id, status, grant.quotaVersion],
+      )
+      if (!changed) return
+      const reading =
+        usage?.five_hour || usage?.seven_day ? { five_hour: usage.five_hour, seven_day: usage.seven_day } : null
+      await tx.query(
+        `UPDATE agent_key SET expired=$2='expired',
+         plan_usage=COALESCE($3::jsonb,plan_usage), usage_at=CASE WHEN $3 IS NULL THEN usage_at ELSE now() END,
+         limited_until=CASE WHEN $2='quota' THEN COALESCE($4::timestamptz,now()+interval '1 hour') END,
+         limited_window=$5,limit_revision=limit_revision+CASE WHEN $2='quota' THEN 1 ELSE 0 END
+         WHERE id=$1`,
+        [grant.id, status, reading, usage?.reset_at, window],
+      )
+    })
+  }
+
+  /** Walk only the launcher's chain. If every plan is limited, wait on the earliest reset.
+   * The relay rechecks membership, the model and the winning credential before dispatch. */
+  async recoverClaude(grant: NamedGrant) {
+    await this.db.transaction(async (tx) => {
+      await tx.query('SELECT 1 FROM organization WHERE id=$1 FOR SHARE', [grant.organizationId])
+      const policy = await this.policy(grant.organizationId, tx)
+      await tx.query(
+        `WITH choice AS (
+           SELECT k.id, k.limited_until > now() AS waiting FROM agent_key_grant g
+           JOIN agent_key k ON k.id=ANY(g.key_ids) AND k.provider='claude-plan'
+           JOIN agent_key current_key ON current_key.id=g.key_ids[g.position+1]
+           WHERE g.key_hash=$1 AND g.generation=$2 AND current_key.id=$3
+             AND current_key.limited_until>now() AND g.status<>'expired'
+             AND (k.id=current_key.id OR $4) AND NOT k.expired AND (k.expires_at IS NULL OR k.expires_at>now())
+             AND g.model=ANY(k.models) AND (k.user_id IS NOT NULL OR NOT $5)
+           ORDER BY CASE WHEN k.limited_until>now() AND k.limited_window IS NULL THEN 1 ELSE 0 END,
+             CASE WHEN k.limited_until>now() THEN k.limited_until END NULLS FIRST,
+             array_position(g.key_ids,k.id) LIMIT 1
+         )
+         UPDATE agent_key_grant g SET position=array_position(g.key_ids,choice.id)-1,
+           generation=generation+CASE WHEN choice.id=$3 THEN 0 ELSE 1 END,
+           status=CASE WHEN choice.waiting THEN 'quota' ELSE 'active' END,usage=NULL,reported_at=NULL
+         FROM choice WHERE key_hash=$1 AND generation=$2 AND key_ids[position+1]=$3 AND status<>'expired'`,
+        [grant.hash, grant.generation, grant.id, policy.automaticFallback, policy.personalOnly],
+      )
+    })
+    return this.resolve(grant.hash)
+  }
+
+  async report(grant: NamedGrant, status: Status, usage?: Usage, window?: string): Promise<void> {
+    if (grant.provider === CLAUDE_PLAN) return this.reportClaude(grant, status, usage, window)
     // Only a request dispatched after the last refusal can clear it. An earlier success
     // arriving late must preserve both the pending switch and the reported reset time.
     await this.db.query(
@@ -518,6 +638,7 @@ export class AgentKeysService {
 
   /** Only the credential generation that saw a quota refusal can switch the payer. */
   async advance(grant: NamedGrant): Promise<NamedGrant | undefined> {
+    if (grant.provider === CLAUDE_PLAN) return this.recoverClaude(grant)
     const [active, candidate] = await Promise.all([this.resolve(grant.hash), this.lookup(grant.hash, 1)])
     if (active?.generation === grant.generation && candidate?.grant.generation === grant.generation)
       await this.move(grant, candidate.grant.id)
@@ -576,12 +697,13 @@ export class AgentKeysService {
       [who.organizationId, who.userId, ids, account],
     )
     if (rows.length !== ids.length || rows.some(sharedPlan) || rows.some(expired)) throw new AccountNotConnected()
-    if (
-      account === CLAUDE_PLAN &&
-      rows.some((row) => row.user_id === null) &&
-      (await this.personalOnly(who.organizationId, tx))
-    )
-      throw new ConflictException('This organization requires a personal Claude subscription.')
+    if (account === CLAUDE_PLAN) {
+      const policy = await this.policy(who.organizationId, tx)
+      if (policy.personalOnly && rows.some((row) => row.user_id === null))
+        throw new ConflictException('This organization requires a personal Claude subscription.')
+      if (!policy.automaticFallback && rows.length > 1)
+        throw new ConflictException('This organization has disabled automatic fallback.')
+    }
     const model = rawModel(agent, input.model)
     const values = rows.map((row) => {
       const value = this.open(row)

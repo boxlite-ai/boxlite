@@ -11,11 +11,13 @@ import { randomBytes } from 'node:crypto'
 import type { Response } from 'express'
 import Redis from 'ioredis'
 import { ClaudeLogin } from './claude-login.service'
+import { planBinding, planCompletion, planInput } from './claude-plan'
 
 jest.mock('node:child_process', () => ({ ...jest.requireActual('node:child_process'), spawn: jest.fn() }))
 
 const who = { organizationId: 'org', userId: 'user' }
-const binding = 'personal'
+const target = { scope: 'personal', label: 'Work', id: 'cafeface-cafe-41fe-86ff-111111111111' }
+const binding = planBinding(planInput(target))
 const code = randomBytes(24).toString('base64url') + '#' + randomBytes(32).toString('base64url')
 const token = 'sk-ant-oat01-' + randomBytes(64).toString('base64url')
 const provider = 'https://claude.ai/oauth/authorize?' + randomBytes(33).toString('base64url')
@@ -130,10 +132,12 @@ describe('Claude login across two API instances', () => {
   it('binds submissions and cancellation to the person, organization, requested account and attempt', async () => {
     const { id } = await start()
     const save = jest.fn()
+    const changed = planCompletion({ ...target, keep_chats: true, attempt_id: id, code })
     for (const [person, scope, attempt] of [
       [{ ...who, userId: 'other' }, binding, id],
       [{ ...who, organizationId: 'other' }, binding, id],
       [who, 'organization', id],
+      [who, planBinding(changed), id],
       [who, binding, id + '0'],
     ] as const) {
       await receiver.cancel(person, scope, attempt)

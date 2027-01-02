@@ -754,15 +754,32 @@ For example, use the connection ID and a model returned by `GET /v1/{org}/agent-
 
 Sign-in holds an NDJSON stream open while the CLI waits for the code.
 Closing that stream cancels the attempt. Another replica can complete the same attempt through Redis.
-Only a matching user, organization, label, scope and replacement ID can submit it once.
+Only the same user in the same organization can complete the attempt, once.
+The label, scope, replacement ID and `keep_chats` choice must match on `/connect` and `/complete`.
 A fresh login lasts up to one year. Imports have no known expiry.
 
-Agent accounts and chat show the five-hour and seven-day usage windows from the last request.
-Each reported window has a utilization fraction and, when available, a reset time.
-Unreported windows stay hidden. A full window or a generic throttle alone never switches the payer.
+Removing a connection ends access for every Box that selected it, including as a fallback.
+Replacing it does the same unless the owner supplies its `id` and `keep_chats: true`.
+This lets existing Boxes and teammates spend the new subscription across the original scope.
+The token does not identify its subscriber to BoxLite. Check the account before granting access.
+Files and transcripts stay in the Box in either case.
 
-Each grant permits one model. Replacing or removing a connection ends access for all Boxes that selected it, including fallback choices.
-Files and transcripts remain. Start a new chat to use the replacement.
+Under `/v1/{org}/agent-accounts/claude-plan`, post the complete ordered `ids` for one scope
+to `/order`. An owner can post either `personal_only` or `automatic_fallback` to `/policy`.
+Requiring personal plans revokes every grant that includes a shared plan in that organization.
+Turning off automatic fallback stops switching and automatic waits for existing grants too.
+
+Each grant permits one model and up to four additional plans. The relay retries only a complete
+HTTP 429 rate-limit error that identifies a rejected five-hour or seven-day subscription window.
+It skips exhausted plans across Boxes until reset, or for an hour if the reset is unknown.
+Usage percentages and generic throttles alone never change the payer.
+When every eligible plan is limited, Claude Code can wait for the earliest known reset for up to seven days.
+The Box keeps running and can incur charges. Stop the turn or send another message to cancel the wait.
+
+Agent accounts and chat show usage reported with model requests in the past hour.
+`usage_at` dates the reading. Each reported window has a utilization fraction and an optional reset time.
+An absent reading means usage is unknown.
+
 To stop new charges across the deployment, remove `claude-plan` from every replica. To revert the migration, disconnect all plans first.
 
 Before rollout, check a real model list, a tool approval and denial, a teammate's follow-up and an idle restart.

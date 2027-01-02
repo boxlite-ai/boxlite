@@ -23,6 +23,9 @@ pub struct ClaudeAuth {
     /// Replace this connection instead of adding one.
     #[arg(long)]
     id: Option<Uuid>,
+    /// Let existing Boxes and their members spend the replacement subscription's quota. Requires --id.
+    #[arg(long, requires = "id")]
+    keep_chats: bool,
     /// Show the Claude sign-in link without opening a browser.
     #[arg(long)]
     no_browser: bool,
@@ -53,6 +56,9 @@ impl ClaudeAuth {
         let mut body = json!({ "scope": scope, "label": label });
         if let Some(id) = self.id {
             body["id"] = id.to_string().into();
+        }
+        if self.keep_chats {
+            body["keep_chats"] = true.into();
         }
 
         // The open response holds the sign-in process until the code is claimed.

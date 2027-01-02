@@ -1215,9 +1215,10 @@ configured. A forwarding failure leaves the preceding configuration unchanged.
 
 ### `boxlite agent`
 
-`boxlite agent claude-auth --label NAME [--org] [--id UUID] [--no-browser]`
+`boxlite agent claude-auth --label NAME [--org] [--id UUID [--keep-chats]] [--no-browser]`
 [connects a Claude subscription](../../../src/cli/README.md#connect-a-claude-subscription) to the signed-in hosted account.
-Use `--org` as an owner to share it or `--id` to replace a connection.
+Use `--org` as an owner to share it. To replace a connection, supply `--id` with its original label and scope.
+By default, replacement revokes existing Boxes' access. Add `--keep-chats` to let those Boxes and their members spend the replacement subscription's quota.
 Pass setup tokens through standard input only.
 
 The other agent commands address a Box, an agent and, where needed, a turn. Each run

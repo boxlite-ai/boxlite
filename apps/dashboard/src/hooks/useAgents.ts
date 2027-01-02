@@ -143,7 +143,7 @@ export function useAgentModels({ box_id, agent_id, box_state }: ListedAgent) {
 
 export function useAgentAccounts(poll?: number) {
   const { api, org } = useAgentsApi()
-  return useQuery({
+  const accounts = useQuery({
     queryKey: agentKeys.accounts(org),
     queryFn: ({ signal }) => api.accounts(signal),
     // A stale shared subscription can be removed, but never tested, replaced or selected.
@@ -166,6 +166,19 @@ export function useAgentAccounts(poll?: number) {
     enabled: !!org,
     refetchInterval: poll,
   })
+  // Restore a plan's priority at its reset even if the picker stays open.
+  const now = Date.now()
+  const next = accounts.data?.items.reduce((first, item) => {
+    const reset = item.limited_until && Date.parse(item.limited_until)
+    return reset && reset > now ? Math.min(first, reset) : first
+  }, Infinity)
+  const [, updateClock] = useState(0)
+  useEffect(() => {
+    if (!next || !Number.isFinite(next)) return
+    const timer = setTimeout(() => updateClock((tick) => tick + 1), next - Date.now())
+    return () => clearTimeout(timer)
+  }, [next])
+  return accounts
 }
 
 /**

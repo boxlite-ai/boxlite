@@ -6,29 +6,32 @@ import { z } from 'zod'
 import type { KeyProvider } from './key-providers'
 
 export const CLAUDE_PLAN = 'claude-plan'
-const name = {
-  scope: z.enum(['personal', 'organization']),
-  label: z
-    .string()
-    .trim()
-    .min(1)
-    .max(80)
-    .regex(/^[^\p{Cc}]+$/u),
-  id: z.uuid().optional(),
-}
+const target = z
+  .strictObject({
+    scope: z.enum(['personal', 'organization']),
+    label: z
+      .string()
+      .trim()
+      .min(1)
+      .max(80)
+      .regex(/^[^\p{Cc}]+$/u),
+    id: z.uuid().optional(),
+    keep_chats: z.boolean().optional(),
+  })
+  .refine(({ id, keep_chats }) => !keep_chats || id !== undefined)
 const printable = z
   .string()
   .min(1)
   .max(4096)
   .regex(/^[\x21-\x7e]+$/)
-const target = z.strictObject(name)
 const completion = z.union([
-  z.strictObject({ ...name, token: printable.regex(/^sk-ant-oat\d+-[\w-]+$/) }),
-  z.strictObject({ ...name, attempt_id: printable, code: printable }),
+  target.safeExtend({ token: printable.regex(/^sk-ant-oat\d+-[\w-]+$/) }),
+  target.safeExtend({ attempt_id: printable, code: printable }),
 ])
 
 export type PlanTarget = z.infer<typeof target>
-export const planBinding = ({ scope, label, id }: PlanTarget) => JSON.stringify([scope, label, id])
+export const planBinding = ({ scope, label, id, keep_chats = false }: PlanTarget) =>
+  JSON.stringify([scope, label, id, keep_chats])
 
 export function planInput(body: unknown) {
   const value = target.safeParse(body)

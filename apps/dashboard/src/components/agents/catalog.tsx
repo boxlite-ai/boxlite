@@ -219,21 +219,29 @@ export function payer({ label, scope }: { label?: string; scope?: KeyScope }) {
   return label && label !== owner ? `${label} · ${owner}` : owner
 }
 const percent = new Intl.NumberFormat('en', { style: 'percent', maximumFractionDigits: 1 })
+const localTime = (date: Date) => date.toLocaleString(undefined, { dateStyle: 'short', timeStyle: 'short' })
+
+export function planLimit(account: AgentAccount) {
+  if (account.provider !== 'claude-plan' || !account.limited_until) return
+  const reset = new Date(account.limited_until)
+  if (reset.getTime() > Date.now()) return 'Limit reached · Try again ' + localTime(reset)
+}
+
 function windowText(label: string, period?: UsageWindow) {
   if (!period || !Number.isFinite(period.utilization) || period.utilization < 0 || period.utilization > 1) return
   const used = `${label} · ${percent.format(period.utilization)} used`
   const reset = period.reset_at && new Date(period.reset_at)
-  return reset && Number.isFinite(reset.getTime())
-    ? used + ' · Resets ' + reset.toLocaleString(undefined, { dateStyle: 'short', timeStyle: 'short' })
-    : used
+  return reset && Number.isFinite(reset.getTime()) ? used + ' · Resets ' + localTime(reset) : used
 }
-export function usageText(usage?: KeyUsage) {
+export function usageText(usage?: KeyUsage, at?: string) {
   if (!usage) return ''
   const { remaining, limit, reset_at } = usage
   const left = remaining !== undefined && (limit === undefined ? `${remaining} left` : `${remaining} of ${limit} left`)
+  const when = at && Number.isFinite(Date.parse(at)) ? ' ' + localTime(new Date(at)) : ''
   return [
     left,
     reset_at && 'Resets ' + new Date(reset_at).toLocaleString(),
+    (usage.five_hour || usage.seven_day) && 'Last reported' + when,
     windowText('5 hours', usage.five_hour),
     windowText('7 days', usage.seven_day),
   ]

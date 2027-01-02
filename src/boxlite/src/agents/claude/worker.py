@@ -3,6 +3,7 @@ import asyncio
 import collections
 import contextlib
 import fcntl
+import http.client
 import json
 import os
 from pathlib import Path
@@ -10,6 +11,8 @@ import signal
 import socket
 import sqlite3
 import sys
+import time
+from urllib.parse import urlsplit
 import uuid
 
 ROOT = Path("/home/boxlite/.boxlite-agent")
@@ -17,6 +20,7 @@ RUNTIME = Path("/dev/shm/boxlite-claude")
 CLI = "/usr/local/lib/boxlite-agent/claude"
 MAX_BODY = 256 * 1024
 MAX_REPLY = 2 * 1024 * 1024
+MAX_WAIT_MS = 7 * 24 * 60 * 60 * 1000
 
 
 def encode(value):
@@ -44,6 +48,19 @@ def settings():
     require(key and base.startswith(("https://", "http://")) and model and not model.startswith("-")
             and len(model) <= 200 and not any(c.isspace() for c in model) and os.access(CLI, os.X_OK), "grant")
     return key, base, model
+
+
+def quota_reset(base, key):
+    # The relay checks membership and the Box grant without calling Anthropic.
+    # Never forward the Box key across redirects.
+    url = urlsplit(base)
+    require(url.hostname and not (url.username or url.password or url.query or url.fragment), "grant")
+    connect = http.client.HTTPSConnection if url.scheme == "https" else http.client.HTTPConnection
+    with contextlib.closing(connect(url.hostname, url.port, timeout=4)) as conn:
+        conn.request("GET", url.path.rstrip("/") + "/v1/models", headers={"Authorization": "Bearer " + key})
+        reply = conn.getresponse()
+        require(reply.status == 200, "grant")
+        return reply.getheader("x-boxlite-quota-reset", "")
 
 
 def page(q):
@@ -114,6 +131,7 @@ class Run:
         self.denied = set()
         self.background = set()
         self.cancelled = False
+        self.wait_until = 0
 
     def state(self):
         queued = [row[0] for row in self.sql("SELECT id FROM turns WHERE agent=? AND status='queued' ORDER BY rowid", (self.sid,))]
@@ -183,6 +201,38 @@ class Run:
         self.emit("turn.started")
         self.item(self.active, "user_message", prompt)
         self.task = asyncio.create_task(self.run(prompt))
+
+    async def interrupt(self):
+        self.cancelled = True
+        self.wait_until = 0
+        if self.process:
+            for rid in list(self.pending):
+                self.respond(rid, dict(type="permission", approved=False))
+            with contextlib.suppress(ProcessLookupError):
+                self.process.terminate()
+        task = self.task
+        if not (await asyncio.wait([task], timeout=5))[0] and self.process:
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(self.process.pid, signal.SIGKILL)
+        await asyncio.shield(task)
+
+    async def check_retry(self, packet, base, key):
+        # Claude emits api_retry every 30s during a wait. These pulses keep the
+        # Box awake only while the relay still confirms a plan reset.
+        delay = packet["retry_delay_ms"]
+        require(packet["error_status"] == 429 and 0 < delay <= MAX_WAIT_MS, "grant")
+        # A last pulse can precede reset by milliseconds. Avoid racing the
+        # model request, which reauthorizes the grant at dispatch.
+        if self.wait_until and delay <= 5000:
+            return
+        self.wait_until = time.monotonic() + delay / 1000
+        header = await asyncio.wait_for(asyncio.to_thread(quota_reset, base, key), 5)
+        if self.wait_until > time.monotonic():
+            require(header.isascii() and header.isdigit() and len(header) <= 10, "grant")
+            reset = int(header)
+            remaining = reset - time.time()
+            require(0 < remaining <= MAX_WAIT_MS / 1000 and self.wait_until - time.monotonic() <= remaining + 2, "grant")
+            self.emit("quota.wait", resetAt=reset)
 
     def ask(self, packet):
         rid, req = packet["request_id"], packet["request"]
@@ -290,8 +340,13 @@ class Run:
             # A missing transcript after a successful turn must never silently
             # start a new conversation under the old identifier.
             require(resume or not self.sql("SELECT 1 FROM turns WHERE agent=? AND status='completed'", (self.sid,)).fetchone())
+            # Only Claude can retry the unaccepted Messages call without
+            # replaying the user's prompt or tools that already ran.
             env = dict(HOME=str(ROOT.parent), PATH="/usr/local/bin:/usr/bin:/bin", CLAUDE_CONFIG_DIR=str(config),
                        ANTHROPIC_AUTH_TOKEN=key, ANTHROPIC_BASE_URL=base,
+                       CLAUDE_CODE_RETRY_WATCHDOG="1", CLAUDE_CODE_MAX_RETRIES="0",
+                       CLAUDE_CODE_RETRY_WATCHDOG_MAX_WAIT_MS=str(MAX_WAIT_MS),
+                       CLAUDE_CODE_RETRY_WATCHDOG_MAX_USAGE_LIMIT_WAIT_MS=str(MAX_WAIT_MS),
                        DISABLE_AUTOUPDATER="1", CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC="1")
             self.process = await asyncio.create_subprocess_exec(
                 CLI, "-p", "--verbose", "--input-format", "stream-json", "--output-format", "stream-json",
@@ -308,6 +363,10 @@ class Run:
             settling = False
             while line := await asyncio.wait_for(self.process.stdout.readline(), 30 if settling else None):
                 packet = json.loads(line)
+                if packet["type"] == "system" and packet.get("subtype") == "api_retry":
+                    await self.check_retry(packet, base, key)
+                    continue
+                self.wait_until = 0
                 if packet["type"] == "result":
                     if self.background and packet.get("subtype") == "success":
                         continue
@@ -320,11 +379,15 @@ class Run:
                 self.consume(packet)
                 if self.steering and self.steering["status"] == "applied":
                     settling = False
-        except (OSError, ValueError, KeyError, TypeError, Refused, asyncio.TimeoutError):
+        except (OSError, http.client.HTTPException, ValueError, KeyError, TypeError, Refused, asyncio.TimeoutError):
             # A bad or truncated stream has unknown effects. Never echo its
             # contents to the SDK or resubmit it to the model.
             status = "failed"
+            if self.process:
+                with contextlib.suppress(ProcessLookupError):
+                    self.process.terminate()
         finally:
+            self.wait_until = 0
             if self.process:
                 with contextlib.suppress(BrokenPipeError, ConnectionError, Refused):
                     for rid in list(self.pending):
@@ -415,6 +478,9 @@ class Supervisor:
             require(not self.closing and (sid in self.live or len(self.live) < 4), "busy")
             result = run.send(q)
             self.live[sid] = run
+            if run.wait_until > time.monotonic():
+                await run.interrupt()
+                return run.turn(result["id"])
             return result
         if op == "turn":
             return run.turn(q["turn"])
@@ -428,21 +494,11 @@ class Supervisor:
             require(q["text"].strip())
             receipt = dict(id=uid(), turn_id=run.active, status="accepted")
             run.message(receipt["id"], q["text"], "now")
+            run.wait_until = 0
             run.steering = receipt
             return receipt
         if op == "interrupt":
-            run.cancelled = True
-            if run.process:
-                for rid in list(run.pending):
-                    run.respond(rid, dict(type="permission", approved=False))
-                with contextlib.suppress(ProcessLookupError):
-                    run.process.terminate()
-            task = run.task
-            if not (await asyncio.wait([task], timeout=5))[0] and run.process:
-                with contextlib.suppress(ProcessLookupError):
-                    os.killpg(run.process.pid, signal.SIGKILL)
-            await asyncio.shield(task)
-            return None
+            return await run.interrupt()
         raise Refused("invalid")
 
     async def handle(self, reader, writer):

@@ -197,13 +197,82 @@ describeIfDatabase('named agent keys', () => {
       expect(account).not.toHaveProperty('expires_at')
       const grant = hash(await service.issue(ben, 'box', use(id)))
       expect(await service.resolve(grant)).toMatchObject({ userId: 'ben' })
-      await expect(service.setClaudePolicy(ben, true)).rejects.toMatchObject({ status: 403 })
-      await service.setClaudePolicy(ana, true)
+      await expect(service.setClaudePolicy(ben, { personal_only: true })).rejects.toMatchObject({ status: 403 })
+      await service.setClaudePolicy(ana, { personal_only: true })
       expect(await service.resolve(grant)).toBeUndefined()
       expect((await service.list(ana)).items[0].models).toEqual({})
       await expect(service.prepare(ben, use(id))).rejects.toMatchObject({ status: 409 })
-      await service.setClaudePolicy(ana, false)
+      await service.setClaudePolicy(ana, { personal_only: false })
       expect(await service.resolve(grant)).toBeUndefined()
+    })
+
+    it('orders only complete, owned scopes and applies the fallback policy to running chats', async () => {
+      const x = await service.saveClaude(ana, { ...personal, label: 'A' }, token)
+      const y = await service.saveClaude(ana, { ...personal, label: 'B' }, token + '-b')
+      const z = await service.saveClaude(ana, team, token + '-team')
+      await expect(service.orderClaude(ana, [x.id])).rejects.toMatchObject({ status: 409 })
+      await expect(service.orderClaude(ana, [x.id, x.id])).rejects.toMatchObject({ status: 409 })
+      await expect(service.orderClaude(ana, [z.id, y.id])).rejects.toMatchObject({ status: 409 })
+      await expect(service.orderClaude(ben, [z.id])).rejects.toMatchObject({ status: 403 })
+      await expect(service.orderClaude(ben, [x.id])).rejects.toMatchObject({ status: 404 })
+      await service.orderClaude(ana, [y.id, x.id])
+      expect((await service.list(ana)).items.slice(0, 3)).toMatchObject([{ id: y.id }, { id: x.id }, { id: z.id }])
+      const launch = { ...use(y.id), fallback_ids: [x.id] }
+      const key = hash(await service.issue(ana, 'box', launch))
+      await expect(service.setClaudePolicy(ben, { automatic_fallback: false })).rejects.toMatchObject({ status: 403 })
+      await service.setClaudePolicy(ana, { automatic_fallback: false })
+      expect(await service.list(ana)).toMatchObject({ claude_automatic_fallback: false, claude_personal_only: false })
+      await expect(service.prepare(ana, launch)).rejects.toMatchObject({ status: 409 })
+      expect(await activeGrant(key)).toMatchObject({ id: y.id, automaticFallback: false })
+      await service.setClaudePolicy(ana, { personal_only: true })
+      expect(await service.list(ana)).toMatchObject({ claude_automatic_fallback: false, claude_personal_only: true })
+    })
+
+    it('retains account limits across Boxes and honors a disabled fallback on an existing grant', async () => {
+      const first = await service.saveClaude(ana, personal, token)
+      const second = await service.saveClaude(ana, team, token + '-team')
+      const launch = { ...use(first.id), fallback_ids: [second.id] }
+      const a = hash(await service.issue(ana, 'box', launch))
+      await db.query(`INSERT INTO box(id,"organizationId") VALUES ('second',$1)`, [org])
+      const b = hash(await service.issue(ana, 'second', launch))
+      const late = await activeGrant(b)
+      const reset_at = new Date(Date.now() + 60000).toISOString()
+      await service.report(
+        await activeGrant(a),
+        'quota',
+        { reset_at, five_hour: { utilization: 1, reset_at } },
+        'five_hour',
+      )
+      await service.report(late, 'active', { five_hour: { utilization: 0 } })
+      expect(await service.get(ana, 'second')).toMatchObject({
+        limited_until: reset_at,
+        usage_at: expect.any(String),
+        usage: { five_hour: { utilization: 1 } },
+      })
+      await service.setClaudePolicy(ana, { automatic_fallback: false })
+      expect(await service.recoverClaude(await activeGrant(b))).toMatchObject({
+        id: first.id,
+        automaticFallback: false,
+      })
+      await service.setClaudePolicy(ana, { automatic_fallback: true })
+      expect(await service.recoverClaude(await activeGrant(a))).toMatchObject({ id: second.id })
+      await db.query("UPDATE agent_key SET usage_at=now()-interval '61 minutes' WHERE id=$1", [first.id])
+      expect(await service.get(ana, 'second')).not.toHaveProperty('usage')
+      expect(await service.get(ana, 'second')).toMatchObject({ limited_until: reset_at })
+    })
+
+    it('keeps existing chats only with explicit authorization and discards stale reports', async () => {
+      const { id } = await service.saveClaude(ana, personal, token)
+      const key = hash(await service.issue(ana, 'box', use(id)))
+      const original = await activeGrant(key)
+      const renewal = { ...personal, id, keep_chats: true }
+      await expect(service.saveClaude(ben, renewal, token)).rejects.toMatchObject({ status: 404 })
+      await service.saveClaude(ana, renewal, token + '-renewed')
+      await service.report(original, 'expired')
+      expect(await service.resolve(key)).toMatchObject({ credential: { token: token + '-renewed' } })
+      expect(await service.get(ana, 'box')).toMatchObject({ status: 'active' })
+      await service.saveClaude(ana, { ...personal, id }, token)
+      expect(await service.resolve(key)).toBeUndefined()
     })
 
     it('denies expired, disabled and replaced credentials and keeps explicit renewal in scope', async () => {

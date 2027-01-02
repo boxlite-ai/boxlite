@@ -166,6 +166,11 @@ export class AgentModelService {
     if (!caller)
       throw new UnauthorizedException('This key does not work, or its Box, person or organization is not active.')
     if ('hash' in caller && path === '/models') {
+      if (caller.provider === CLAUDE_PLAN && caller.automaticFallback && caller.limitedWindow && caller.limitedUntil) {
+        res.setHeader('x-boxlite-quota-reset', String(Math.floor(caller.limitedUntil.getTime() / 1000)))
+        res.setHeader('Cache-Control', 'no-store')
+        await this.boxes.updateLastActivityAt(caller.boxId, new Date())
+      }
       res.json({ object: 'list', data: [{ id: caller.model, object: 'model' }] })
       return
     }
@@ -204,6 +209,8 @@ export class AgentModelService {
       })
       res.writeHead(answer.statusCode ?? 502, {
         ...pick(answer.headers, RESPONSE_HEADERS),
+        ...(caller.provider === CLAUDE_PLAN &&
+          answer.headers['x-should-retry'] === 'false' && { 'x-should-retry': 'false' }),
         'x-accel-buffering': 'no',
       })
       res.flushHeaders()

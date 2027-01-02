@@ -236,6 +236,107 @@ describeWithServices('model relay (real PostgreSQL and Redis, a provider on loca
     }
   })
 
+  it('recovers Claude requests only from explicit plan exhaustion and remembers the first reset', async () => {
+    const send = sending.sendToProvider
+    const probe = jest
+      .spyOn(sending, 'sendToProvider')
+      .mockImplementation((request) => send({ ...request, url: providerUrl + new URL(request.url).pathname.slice(3) }))
+    const model = 'claude-sonnet-4-6'
+    const actor = ana as OrganizationAuthContext
+    const call = () => ask({ body: JSON.stringify({ model, messages: [] }) }, bases[1], '/messages')
+    const first = Math.floor(Date.now() / 1000) + 300
+    const failure = (res: ServerResponse, reset: number, extra = {}) =>
+      res
+        .writeHead(429, {
+          'content-type': 'application/json',
+          'anthropic-ratelimit-unified-status': 'rejected',
+          'anthropic-ratelimit-unified-representative-claim': 'five_hour',
+          'anthropic-ratelimit-unified-reset': String(reset),
+          ...extra,
+        })
+        .end('{"type":"error","error":{"type":"rate_limit_error"}}')
+    try {
+      reply = (res) => res.writeHead(200).end(JSON.stringify({ data: [{ id: model }] }))
+      const add = (label: string) => keys.saveClaude(actor, { scope: 'personal', label }, 'sk-ant-oat01-local-' + label)
+      const a = await add('first')
+      const b = await add('second')
+      const selection = {
+        credential_id: a.id,
+        fallback_ids: [b.id],
+        account: 'claude-plan' as const,
+        agent: 'claude',
+        model,
+      }
+      key = await keys.issue(actor, box, selection)
+      reply = (res) => failure(res, first, { 'anthropic-ratelimit-unified-status': 'allowed' })
+      const throttle = await call()
+      expect(throttle.status).toBe(429)
+      expect(throttle.headers.get('x-should-retry')).toBe('false')
+      expect(received).toHaveLength(3)
+      for (const extra of [
+        { 'x-should-retry': 'false' },
+        { 'anthropic-ratelimit-unified-representative-claim': 'overage' },
+        { 'anthropic-ratelimit-unified-reset': String(first + 604800) },
+        { 'anthropic-ratelimit-unified-reset': 'invalid' },
+      ]) {
+        reply = (res) => failure(res, first, extra)
+        expect((await call()).status).toBe(429)
+        expect(await keys.get(ana, box)).toMatchObject({ label: 'first', status: 'active' })
+      }
+      const attempt = received.length
+      reply = (res, count) => (count === attempt + 1 ? failure(res, first) : res.writeHead(200).end('{}'))
+      expect((await call()).status).toBe(200)
+      expect(received[attempt].body.equals(received[attempt + 1].body)).toBe(true)
+      expect(received[attempt + 1].headers.authorization).toBe('Bearer sk-ant-oat01-local-second')
+      expect(await keys.get(ana, box)).toMatchObject({ label: 'second', switched: true })
+      expect((await keys.list(actor)).items).toContainEqual(
+        expect.objectContaining({
+          id: a.id,
+          limited_until: new Date(first * 1000).toISOString(),
+        }),
+      )
+      reply = (res) => failure(res, first + 900)
+      const blocked = await call()
+      expect(blocked.status).toBe(429)
+      expect(blocked.headers.get('anthropic-ratelimit-unified-reset')).toBe(String(first))
+      const before = received.length
+      const models = await fetch(bases[0] + '/models', { headers: { authorization: 'Bearer ' + key } })
+      expect(models.headers.get('x-boxlite-quota-reset')).toBe(String(first))
+      expect((await call()).status).toBe(429)
+      expect(received).toHaveLength(before)
+      await db.query("UPDATE agent_key SET limited_until=now()-interval '1 second' WHERE id=$1", [a.id])
+      reply = (res) => res.writeHead(200).end('{}')
+      expect((await call()).status).toBe(200)
+      expect(received.at(-1)?.headers.authorization).toBe('Bearer sk-ant-oat01-local-first')
+      expect(await keys.get(ana, box)).toMatchObject({ label: 'first', status: 'active' })
+      reply = (res) =>
+        res
+          .writeHead(429, {
+            'content-type': 'application/json',
+            'anthropic-ratelimit-unified-status': 'rejected',
+            'anthropic-ratelimit-unified-representative-claim': 'seven_day',
+          })
+          .end('{"type":"error","error":{"type":"rate_limit_error"}}')
+      const known = first + 7200
+      await db.query('UPDATE agent_key SET limited_until=to_timestamp($1) WHERE id=$2', [known, b.id])
+      const start = Date.now()
+      const preferKnown = await call()
+      expect(preferKnown.headers.get('anthropic-ratelimit-unified-reset')).toBe(String(known))
+      await db.query("UPDATE agent_key SET limited_until=now()-interval '1 second' WHERE id=$1", [b.id])
+      const unknown = await call()
+      expect(unknown.status).toBe(429)
+      expect(unknown.headers.get('x-should-retry')).toBe('false')
+      expect(unknown.headers.has('anthropic-ratelimit-unified-reset')).toBe(false)
+      const state = await keys.get(ana, box)
+      expect(state).not.toHaveProperty('reset_at')
+      const limit = Date.parse(state?.limited_until ?? '')
+      expect(limit).toBeGreaterThanOrEqual(start + 3600000 - 1000)
+      expect(limit).toBeLessThanOrEqual(Date.now() + 3600000 + 1000)
+    } finally {
+      probe.mockRestore()
+    }
+  })
+
   describe('named billing and recovery', () => {
     const json = { 'content-type': 'application/json' }
     const quota = (res: ServerResponse) =>

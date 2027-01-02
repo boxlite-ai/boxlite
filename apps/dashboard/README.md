@@ -3010,16 +3010,39 @@ Anyone with access to the Box can spend on its plan, even a personal one.
 The chat shows teammates whether the organization or the workspace owner pays.
 If the Dashboard cannot confirm who pays, you can edit your draft and retry the check before sending.
 
-Check **Agent accounts** or the chat you started to see how much of each 5-hour and 7-day limit
-you’ve used. The Dashboard shows reset times in your local time and leaves out any window or
-reset time Claude hasn’t reported.
+In **Agent accounts**, drag a subscription or use its up and down arrows to change the order.
+Personal and organization plans have separate lists. Only an owner can reorder organization plans.
+For Claude Code, the picker prefers your available accounts over shared accounts and subscriptions
+over API keys in the same list. You can choose a different account, including one waiting for reset.
+
+**Last reported** shows the latest usage from Claude messages in **Agent accounts** and the chat you
+started. The Dashboard shows the percentage used in each reported 5-hour and 7-day window.
+Reading and reset times use your local time. Missing values are unknown.
 
 **Agent accounts** shows the next sign-in date when known. Imported setup tokens have no known expiry date.
-Use **Renew** to sign in again under the same name and scope. Both **Renew** and **Remove** end access
-for agents that use the plan, including as a fallback. Their Boxes and files stay. Start a new agent to use the renewed plan.
+Use **Renew** to sign in again under the same name and scope. By default, renewal ends access for
+existing agents, including those with the plan as a fallback. To let those Boxes and their members spend
+on the replacement plan, select **Keep existing chats on this subscription** before signing in.
+**Remove** always ends access. The Boxes and files stay.
 
 An owner can turn on **Require personal Claude subscriptions for this organization**. This ends access
 for agents with an organization plan, including as a fallback. Owners can still remove saved organization plans.
+
+### Claude limits and fallback
+
+Claude chat preselects up to four compatible fallback plans in your saved order. It skips plans waiting
+for a reset. Review who pays under **Fallback** before starting. Change the selection or use
+**Turn off fallback** to spend only on the chosen plan. Owners can disable automatic fallback for the organization.
+When automatic fallback is disabled or every plan is at its limit, the picker keeps the first plan
+in your preferred order. Only the selected account is sent at launch unless you add a fallback.
+**Try again** shows the next retry time. If Claude omits the reset time, BoxLite waits an hour.
+
+If **Start** gets no answer, retry without editing. The Dashboard keeps the same account, model,
+fallback list and request key even if a plan reaches its limit or resets. Before changing the request,
+check **Agents** to see whether the original Box is running.
+
+Chat shows the new payer when a plan changes. While an active turn waits for a reset, the Box stays
+running. Choose **Stop** to cancel the wait. Sending a new message replaces the waiting turn.
 
 **Claude in terminal** uses a separate sign-in inside each Box.
 
@@ -3041,8 +3064,9 @@ For an OpenAI-compatible server, choose **Chat Completions** or
 - Use **Test** to check access and **Replace** to rotate a key with the same settings. Removing a key
   ends access for agents that rely on it, including as a fallback. The Box and files stay.
 
-**Fallback** starts off. For a named API key or a Claude subscription, select up to four other accounts
-in the order to try on quota exhaustion. The server checks the provider, model, endpoint and API format.
+For named API keys, **Fallback** starts off. Select up to four other keys in the order to try
+on quota exhaustion. The server checks the provider, model, endpoint and API format.
+See [Claude limits and fallback](#claude-limits-and-fallback) for subscription defaults.
 
 Changing the model clears your selection. Two Foundry keys can match for one deployment and use different APIs for another.
 
@@ -3083,9 +3107,10 @@ The page reads the hosted agent routes above and these. [Agent accounts](../api/
 | `POST /agent-accounts/{provider}/connect` | Saves the `key` it is given, or answers with a sign-in address and, for a one-time code, the `code` |
 | `POST /agent-accounts/chatgpt/complete` | Finishes the sign-in when ChatGPT sends the person back to **Agent accounts** |
 | `POST /agent-accounts/claude-plan/connect` | Starts an NDJSON stream for the name and scope. Keep it open after receiving the attempt ID, Claude URL and expiry. Include the account ID to renew. |
-| `POST /agent-accounts/claude-plan/complete` | Submit the same account details with the attempt ID and code, or a setup token. Returns the saved account ID. |
+| `POST /agent-accounts/claude-plan/complete` | Submit the same account details with the attempt ID and code, or a setup token. For renewal, send the same `keep_chats` choice on both requests. Returns the saved account ID. |
 | `DELETE /agent-accounts/claude-plan/{id}` | Remove one Claude subscription |
-| `POST /agent-accounts/claude-plan/policy` | An owner sets `personal_only`. The account list returns `claude_personal_only` when Claude chat is enabled. |
+| `POST /agent-accounts/claude-plan/policy` | An owner changes `personal_only` or `automatic_fallback` independently. The account list returns `claude_personal_only` and `claude_automatic_fallback`. |
+| `POST /agent-accounts/claude-plan/order` | Submit `ids` with the complete ordered list of up to 100 subscription IDs in one scope. |
 | `POST /agent-accounts/{provider}/test`, `DELETE /agent-accounts/{provider}` | **Test** and **Remove** |
 | `POST /agent-keys`, `POST /agent-keys/{id}/test`, `DELETE /agent-keys/{id}` | Add, replace, test and remove a named key |
 | `GET /agent-keys/boxes/{boxId}` | Current payer, recovery status and any next fallback for the person who started the agent. Claude chat teammates see payer scope and status. |
@@ -3102,7 +3127,7 @@ How the page reads `GET /agents`:
   when this field is present. An empty answer means there is no named key.
 - **`agent_id`:** `terminal` opens the native program. Claude chat uses `provider: claude` and a `claude_` ID.
   The Dashboard checks its payer even when the viewer does not receive `account`.
-- **After a new sign-in:** existing agents can resume unless the connection requires a new grant, as Claude subscriptions do.
+- **After a new sign-in:** existing agents can resume a renewed Claude connection only when its owner chose to keep chats.
 - **`key_revoked`:** when it is `true`, the agent has lost its account for good, so the page offers a new agent.
 
 ### Radix versions

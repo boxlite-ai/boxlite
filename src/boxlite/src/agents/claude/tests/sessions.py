@@ -1,5 +1,8 @@
-"""Exercise the worker with a deterministic stream-json process, without a network."""
+"""Exercise the worker with a deterministic stream-json process and loopback relay."""
+import http.server
 import tempfile
+import threading
+import time
 
 FAKE_CLI = """#!{python}
 import json, os, pathlib, sys
@@ -15,6 +18,16 @@ assert sys.argv[-2] == ("--resume" if saved.exists() else "--session-id")
 saved.touch()
 def send(**frame):
     print(json.dumps(frame), flush=True)
+if msg["message"]["content"] in ("wait", "revoked", "reset"):
+    send(type="system", subtype="api_retry", error_status=429, retry_delay_ms=60000)
+    if msg["message"]["content"] == "reset":
+        send(type="system", subtype="api_retry", error_status=429, retry_delay_ms=1)
+        send(type="result", subtype="success", result="resumed")
+        sys.exit(0)
+    if msg["message"]["content"] == "revoked":
+        send(type="system", subtype="api_retry", error_status=429, retry_delay_ms=30000)
+    input()
+    sys.exit(1)
 if msg["message"]["content"] == "steer":
     send(type="stream_event", api_message_id="a", event=dict(index=0, delta=dict(type="text_delta", text="start")))
     priority = json.loads(input())
@@ -37,6 +50,17 @@ send(type="user", message={"content":[dict(type="tool_result", tool_use_id="tool
 send(type="stream_event", api_message_id="a", event=dict(index=0, delta=dict(type="text_delta", text="yes")))
 send(type="result",subtype="success",result="yes")
 """
+
+
+class Relay(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        assert self.path == "/v1/models"
+        assert self.headers["Authorization"] == "Bearer synthetic"
+        reset = self.server.replies.pop(0)
+        self.send_response(401 if reset == "revoked" else 200)
+        if type(reset) is int:
+            self.send_header("x-boxlite-quota-reset", str(reset))
+        self.end_headers()
 
 
 async def exercise():
@@ -119,6 +143,34 @@ async def exercise():
     assert items[0]["tool"]["output"] == "finished"
     assert items[1]["id"] == receipt["id"]
     assert items[1]["text"] == "use the new instructions"
+    with http.server.HTTPServer(("127.0.0.1", 0), Relay) as relay:
+        threading.Thread(target=relay.serve_forever, daemon=True).start()
+        (ROOT / "base").write_text(f"http://127.0.0.1:{relay.server_port}")
+        reset = int(time.time()) + 60
+        relay.replies = [reset, None, reset, "revoked", reset, reset]
+        resumed = await call("send", model=None, text="reset", reject=False)
+        assert (await done(resumed["id"]))["result"]["text"] == "resumed"
+        for text in ("wait", "revoked"):
+            refused = await call("send", model=None, text=text, reject=False)
+            assert (await done(refused["id"]))["status"] == "failed"
+            waits = [e["data"]["resetAt"] for _, _, e in service.events
+                     if e["kind"] == "claude.quota.wait" and e["turn"] == refused["id"]]
+            assert waits == ([] if text == "wait" else [reset])
+        for stop in ("interrupt", "replace"):
+            turn = await call("send", model=None, text="wait", reject=False)
+            while not any(e["kind"] == "claude.quota.wait" and e["turn"] == turn["id"]
+                          and e["data"]["resetAt"] == reset for _, _, e in service.events):
+                await service.changed.wait()
+            if stop == "interrupt":
+                await call("interrupt", turn=turn["id"])
+            else:
+                await rejected("busy", "send", model=None, text="bad", reject=True)
+                new = await call("send", model=None, text="replacement", reject=False)
+            assert (await done(turn["id"]))["status"] == "cancelled"
+        assert (await permission())["active_turn_id"] == new["id"]
+        await call("interrupt", turn=new["id"])
+        assert relay.replies == []
+        relay.shutdown()
     service.history.db.close()
     print(json.dumps(dict(state=state, result=result, page=before, events=events)))
 

@@ -70,7 +70,8 @@ export type AgentModels = { models: AgentModel[]; current: SendOptions }
 export type AgentItemPage = { items: AgentItem[]; turns: AgentTurn[]; next_page_token: string | null }
 
 export type KeyScope = 'personal' | 'organization'
-type ClaudeConnection = { id?: string; scope: KeyScope; label: string }
+type ClaudeConnection = { id?: string; scope: KeyScope; label: string; keep_chats?: boolean }
+type ClaudePolicy = { personal_only: boolean } | { automatic_fallback: boolean }
 type ClaudeProof = { attempt_id: string; code: string } | { token: string }
 const claudeAttempt = z.object({
   id: z.string().min(1),
@@ -104,6 +105,7 @@ export type SessionKey = {
   next?: { label: string; scope: KeyScope; revision: string }
   reset_at?: string
   usage?: KeyUsage
+  usage_at?: string
 }
 export type AgentAccount = {
   provider: string
@@ -116,6 +118,8 @@ export type AgentAccount = {
   is_default?: boolean
   allowed_models?: string[]
   usage?: KeyUsage
+  usage_at?: string
+  limited_until?: string
   name?: string
   /** `in_box`: the person signs in inside each agent, so there is nothing to connect. */
   status: 'connected' | 'expired' | 'none' | 'in_box' | 'unavailable'
@@ -261,11 +265,15 @@ export function agentsApi(http: AxiosInstance, org: string) {
       post(`${agent(boxId, id)}/requests/${segment(request)}/respond`, { response }),
 
     accounts: (signal?: AbortSignal) =>
-      get<{ items: AgentAccount[]; can_manage?: boolean; shared?: boolean; claude_personal_only?: boolean }>(
-        base + '/agent-accounts',
-        signal,
-      ),
-    claudePolicy: (personal_only: boolean) => post<void>(claude + '/policy', { personal_only }),
+      get<{
+        items: AgentAccount[]
+        can_manage?: boolean
+        shared?: boolean
+        claude_personal_only?: boolean
+        claude_automatic_fallback?: boolean
+      }>(base + '/agent-accounts', signal),
+    claudePolicy: (policy: ClaudePolicy) => post<void>(claude + '/policy', policy),
+    orderClaude: (ids: string[]) => post<void>(claude + '/order', { ids }),
     removeClaude: async (id: string) => (await http.delete<void>(claude + '/' + segment(id))).data,
     completeClaude: (connection: ClaudeConnection, proof: ClaudeProof) =>
       post<{ id: string }>(claude + '/complete', { ...connection, ...proof }),

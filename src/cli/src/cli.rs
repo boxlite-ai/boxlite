@@ -625,7 +625,8 @@ pub fn parse() -> Cli {
                         == Some("claude-auth") =>
                 {
                     eprintln!(
-                        "Use boxlite agent claude-auth --label NAME. Pipe setup tokens on stdin. See --help."
+                        "Use boxlite agent claude-auth --label NAME. --keep-chats requires --id UUID. \
+                         Pipe setup tokens on stdin. See --help."
                     );
                     std::process::exit(2);
                 }

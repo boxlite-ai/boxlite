@@ -68,6 +68,14 @@ async fn imports_under_selected_context_and_omits_secrets_even_when_echoed() {
         body,
         json!({"label":"Team","scope":"organization","id":id,"token":token})
     );
+    command()
+        .args(["--org", "--id", &id, "--keep-chats"])
+        .assert()
+        .success();
+    assert_eq!(
+        received.try_recv().unwrap().1,
+        json!({"label":"Team","scope":"organization","id":id,"token":token,"keep_chats":true})
+    );
     let refused = command().assert().failure().stdout("");
     let stderr = String::from_utf8_lossy(&refused.get_output().stderr);
     assert!(stderr.contains("HTTP 403"));
@@ -77,6 +85,17 @@ async fn imports_under_selected_context_and_omits_secrets_even_when_echoed() {
         json!({"label":"Team","scope":"personal","token":token})
     );
     assert_eq!(fs::read_to_string(credentials).unwrap(), profile);
+}
+
+#[test]
+fn keeping_chats_requires_a_connection_to_replace() {
+    let home = tempfile::tempdir().unwrap();
+    let output = cli(home.path())
+        .args(["agent", "claude-auth", "--label", "Account", "--keep-chats"])
+        .assert()
+        .code(2)
+        .stdout("");
+    assert!(String::from_utf8_lossy(&output.get_output().stderr).contains("--id"));
 }
 
 #[test]

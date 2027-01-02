@@ -227,10 +227,15 @@ function KeyNotice({ info, plan, children }: { info: SessionKey; plan?: boolean;
   return (
     <div role="status" className="flex-none rounded-control bg-muted px-3 py-2 text-meta [overflow-wrap:anywhere]">
       {info.switched ? 'Switched to ' : 'Using '}
-      {payer(info)}. {info.status === 'active' && usageText(info.usage)}
+      {payer(info)}. {info.status === 'active' && usageText(info.usage, info.usage_at)}
+      {info.status === 'quota' && plan && (time ? `Limit reached. Resets ${time}.` : 'Quota reached.')}
       {info.status === 'quota' &&
+        !plan &&
         (time ? `Quota reached. Continue here after ${time}.` : 'Quota reached. Continue here when the quota resets.')}
-      {plan && info.status === 'quota' && info.usage && ' ' + usageText({ ...info.usage, reset_at: undefined })}
+      {plan &&
+        info.status === 'quota' &&
+        info.usage &&
+        ' ' + usageText({ ...info.usage, reset_at: undefined }, info.usage_at)}
       {info.status === 'expired' &&
         (plan ? (
           <>
@@ -690,6 +695,9 @@ function OpenAgent({ agent }: { agent: ListedAgent }) {
                   </p>
                 ) : session.data ? (
                   <KeyNotice info={session.data} plan={plan}>
+                    {plan && active && session.data.status === 'quota' && (
+                      <p>The Box stays running while Claude waits for the reset. Choose Stop to cancel.</p>
+                    )}
                     {canSwitch && (
                       <div className="mt-2 flex flex-wrap items-center gap-2">
                         <p className="min-w-0 flex-1 basis-56">

@@ -1,9 +1,42 @@
 """A Messages stream served only on the test Box's loopback interface."""
 import http.server
 import json
+import time
+
+from pathlib import Path
 
 
 class Provider(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        assert self.path == "/v1/models"
+        assert self.headers["Authorization"] == "Bearer synthetic"
+        self.send_response(200)
+        self.send_header("x-boxlite-quota-reset", str(self.server.reset))
+        self.end_headers()
+        self.server.checked = True
+
+    def quota(self, messages):
+        # Refuse the request containing the approved Write's result. The CLI
+        # must wait, then send the same history without rerunning the Write.
+        file = Path("/workspace/test1")
+        if hasattr(self.server, "reset"):
+            if (self.server.checked and time.time() >= self.server.reset and
+                    self.server.accepted == (messages, file.stat().st_mtime_ns)):
+                return False
+            self.send_error(403)
+            return True
+        self.server.reset = int(time.time()) + 4
+        self.server.accepted = messages, file.stat().st_mtime_ns
+        self.server.checked = False
+        self.send_response(429)
+        self.send_header("content-type", "application/json")
+        self.send_header("anthropic-ratelimit-unified-status", "rejected")
+        self.send_header("anthropic-ratelimit-unified-representative-claim", "five_hour")
+        self.send_header("anthropic-ratelimit-unified-reset", str(self.server.reset))
+        self.end_headers()
+        self.wfile.write(b'{"type":"error","error":{"type":"rate_limit_error","message":"Usage limit"}}')
+        return True
+
     def do_POST(self):
         assert self.path.split("?")[0] == "/v1/messages"
         assert self.headers["Authorization"] == "Bearer synthetic"
@@ -12,6 +45,8 @@ class Provider(http.server.BaseHTTPRequestHandler):
         # Each turn includes a Write, its result, and an answer. The fifth
         # message is the second prompt only if the native session resumed.
         assert count in (1, 3, 5, 7)
+        if count == 3 and self.quota(body["messages"]):
+            return
         answer = count in (3, 7)
         if answer:
             start = dict(type="text", text="")

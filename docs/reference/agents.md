@@ -290,6 +290,21 @@ SDK → Box exec → supervisor → Claude Code → relay
 | `turn.interrupt` | Stops the active Claude process. A denied tool call can leave the turn running. |
 | `agent.events`, `turn.events` | Live only. Text deltas carry `itemId` and `delta` under `claude.text.delta`. Read state and items after a disconnect or buffer overrun. |
 
+With automatic fallback enabled, Claude Code can wait up to seven days for a
+confirmed subscription reset. The turn stays active and emits `claude.quota.wait`
+with `resetAt` in Unix seconds. Each retry pulse checks the Box grant and keeps
+the Box awake while the relay confirms the wait. Revoking the grant stops it.
+
+```text
+Write approved → Write completes → next model request refused
+                                   ↓
+                         wait for reset → retry that request
+```
+
+The completed Write and its approval stay in the same turn. Interrupt the turn
+to stop waiting. Sending a new queued message during the wait cancels the
+waiting turn and continues with the queue. Reject mode leaves the wait intact.
+
 Leaving the page keeps work running. After a supervisor restart, interrupted
 and queued turns read as cancelled. Check files before sending more work.
 The next prompt resumes the saved native session by UUID.

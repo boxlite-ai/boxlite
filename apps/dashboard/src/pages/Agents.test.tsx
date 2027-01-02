@@ -2619,6 +2619,254 @@ const plan = {
   models: { claude: ['sonnet', 'opus'] },
 }
 const claudePath = '/agent-accounts/claude-plan'
+
+it('prefers a connected personal Claude subscription to the organization default key', async () => {
+  const items = [namedKey, newPlan, plan]
+  server.use(http.get(url('/agent-accounts'), () => HttpResponse.json({ items })))
+  await open(RoutePath.AGENTS)
+  await pick('Agent: OpenCode', 'Claude Code')
+  expect(button('Account: Platform')).toBeUndefined()
+  expect(button('Account: Research')).toBeTruthy()
+})
+
+it('selects up to four compatible Claude subscriptions in scope and saved order, skipping exhausted plans', async () => {
+  const sent = interceptStarts()
+  const later = new Date(Date.now() + 3600_000).toISOString()
+  const ids = ['team', 'held', 'late', 'early', 'reset', 'other', 'fifth']
+  const items = [
+    { ...plan, id: 'team', label: 'Shared', scope: 'organization' },
+    { ...plan, id: 'held', label: 'On hold', limited_until: later },
+    { ...plan, fallback_ids_by_model: { 'claude/sonnet': ids } },
+    { ...plan, id: 'early', label: 'First' },
+    { ...plan, id: 'late', label: 'Second' },
+    { ...plan, id: 'reset', label: 'Available', limited_until: '2020-01-01T00:00:00Z' },
+    { ...plan, id: 'other', label: 'Other model', models: { claude: ['opus'] } },
+    { ...plan, id: 'fifth', label: 'Extra', scope: 'organization' },
+  ]
+  server.use(http.get(url('/agent-accounts'), () => HttpResponse.json({ items })))
+  await open(RoutePath.AGENTS)
+  await pick('Agent: OpenCode', 'Claude Code')
+  await sees('First · Personal → Second · Personal → Available · Personal → Shared · Organization')
+  expect(inputFor('On hold').checked).toBe(false)
+  expect(inputFor('Extra').checked).toBe(false)
+  expect(page()).not.toContain('Other model')
+  await type('Task', 'Review')
+  await click('Start')
+  await until(() =>
+    expect(sent).toEqual([
+      [
+        '/v1/org-1/agent-starts',
+        expect.objectContaining({
+          credential_id: plan.id,
+          fallback_ids: ['early', 'late', 'reset', 'team'],
+        }),
+        true,
+      ],
+    ]),
+  )
+})
+
+it.each(['manual', 'policy'])('keeps automatic Claude subscription fallback off after a %s opt-out', async (mode) => {
+  const sent = interceptStarts()
+  const secondary = { ...plan, id: 'two', label: 'Second' }
+  const fallback_ids_by_model = { 'claude/sonnet': ['two'], 'claude/opus': ['two'] }
+  const items = [{ ...plan, fallback_ids_by_model }, secondary]
+  server.use(
+    http.get(url('/agent-accounts'), () => HttpResponse.json({ items, claude_automatic_fallback: mode === 'manual' })),
+  )
+  await open(RoutePath.AGENTS)
+  await pick('Agent: OpenCode', 'Claude Code')
+  if (mode === 'manual') {
+    await act(async () => document.querySelector('summary')?.click())
+    await click('Turn off fallback')
+  } else expect(document.querySelector('summary')).toBeNull()
+  await pick('Model: sonnet', 'opus')
+  items.reverse()
+  await act(() => client.refetchQueries({ queryKey: ['agent-accounts'] }))
+  await type('Task', 'Review')
+  await click('Start')
+  await until(() =>
+    expect(sent).toEqual([
+      [
+        '/v1/org-1/agent-starts',
+        {
+          credential_id: plan.id,
+          agent: 'claude',
+          account: 'claude-plan',
+          task: 'Review',
+          model: 'opus',
+        },
+        true,
+      ],
+    ]),
+  )
+})
+
+it.each([
+  { automatic: false, otherLimited: false },
+  { automatic: true, otherLimited: true },
+])(
+  'keeps the first personal Claude subscription at its limit with $automatic fallback and other plans limited=$otherLimited',
+  async ({ automatic, otherLimited }) => {
+    const sent = interceptStarts()
+    const limited = new Date(Date.now() + 3600_000).toISOString()
+    const other = { ...plan, limited_until: otherLimited ? limited : undefined }
+    const items = [
+      { ...other, id: 'shared', scope: 'organization', label: 'Shared' },
+      { ...plan, limited_until: limited, fallback_ids_by_model: { 'claude/sonnet': ['shared', 'second'] } },
+      { ...other, id: 'second', label: 'Second' },
+    ]
+    server.use(
+      http.get(url('/agent-accounts'), () => HttpResponse.json({ items, claude_automatic_fallback: automatic })),
+    )
+    await open(RoutePath.AGENTS)
+    await pick('Agent: OpenCode', 'Claude Code')
+    await type('Task', 'Review')
+    await click('Start')
+    await until(() => expect(sent).toHaveLength(1))
+    expect(sent).toEqual([
+      [
+        '/v1/org-1/agent-starts',
+        {
+          credential_id: plan.id,
+          agent: 'claude',
+          account: 'claude-plan',
+          task: 'Review',
+          model: 'sonnet',
+        },
+        true,
+      ],
+    ])
+  },
+)
+
+it.each(['new limit', 'reset', 'payer change'])(
+  'retries an unanswered Claude subscription start unchanged after a %s',
+  async (change) => {
+    const sent: { key: string | null; body: unknown }[] = []
+    const limited = new Date(Date.now() + 3600_000).toISOString()
+    let refreshed = false
+    server.use(
+      http.get(url('/agent-accounts'), () => {
+        refreshed = sent.length > 0
+        return HttpResponse.json({
+          items: [
+            {
+              ...plan,
+              limited_until: refreshed && change === 'payer change' ? limited : undefined,
+              fallback_ids_by_model: { 'claude/sonnet': ['other'] },
+            },
+            {
+              ...plan,
+              id: 'other',
+              label: 'Backup',
+              limited_until: (change === 'reset' ? !refreshed : change === 'new limit' && refreshed)
+                ? limited
+                : undefined,
+            },
+          ],
+        })
+      }),
+      http.post(url('/agent-starts'), async ({ request }) => {
+        sent.push({ key: request.headers.get('Idempotency-Key'), body: await request.json() })
+        return change === 'new limit' ? HttpResponse.error() : new HttpResponse(null, { status: 504 })
+      }),
+    )
+    await open(RoutePath.AGENTS)
+    await pick('Agent: OpenCode', 'Claude Code')
+    await type('Task', 'Review')
+    await click('Start')
+    await sees('No answer from the server. Press Start again.')
+    await until(() => expect(refreshed && !client.isFetching({ queryKey: ['agent-accounts'] })).toBe(true))
+    const shown = button('Account: Research')
+    const fallback = document.querySelector('summary')?.textContent
+    await click('Start')
+    await until(() => expect(sent).toHaveLength(2))
+    expect(sent[0].key).toBeTruthy()
+    expect(sent[1]).toEqual(sent[0])
+    expect(shown).toBeTruthy()
+    expect(fallback).toContain(change === 'reset' ? 'Off' : 'Backup · Personal')
+    await sees('No answer from the server. Press Start again.')
+    await type('Task', 'Review the tests')
+    await click('Start')
+    await until(() => expect(sent).toHaveLength(3))
+    expect(sent[2].key).not.toBe(sent[0].key)
+  },
+)
+
+it('keeps a manually selected Claude subscription when a new usage report says it is exhausted', async () => {
+  const sent = interceptStarts()
+  let limited_until: string | undefined
+  server.use(
+    http.get(url('/agent-accounts'), () =>
+      HttpResponse.json({ items: [plan, { ...plan, id: 'two', label: 'Second', limited_until }] }),
+    ),
+  )
+  await open(RoutePath.AGENTS)
+  await pick('Agent: OpenCode', 'Claude Code')
+  await pick('Account: Research', 'Second · Personal · Claude')
+  limited_until = new Date(Date.now() + 60_000).toISOString()
+  await act(() => client.refetchQueries({ queryKey: ['agent-accounts'] }))
+  await sees('Limit reached · Try again')
+  await type('Task', 'Review')
+  await click('Start')
+  await until(() =>
+    expect(sent).toEqual([['/v1/org-1/agent-starts', expect.objectContaining({ credential_id: 'two' }), true]]),
+  )
+})
+
+it('reorders only the selected Claude subscription scope and keeps shared rows read-only for members', async () => {
+  const personal = [
+    plan,
+    { ...plan, id: 'second', label: 'Second' },
+    { ...plan, id: 'third', label: 'Third', status: 'expired' },
+  ]
+  const shared = personal.map((item) => ({ ...item, scope: 'organization', id: item.id + '-shared' }))
+  const changes: unknown[] = []
+  server.use(
+    http.get(url('/agent-accounts'), () =>
+      HttpResponse.json({ items: [newPlan, ...shared, ...personal], can_manage: false }),
+    ),
+    http.post(url(claudePath + '/order'), async ({ request }) => {
+      changes.push(await request.json())
+      personal.unshift(...personal.splice(1, 1))
+      return new HttpResponse(null, { status: 204 })
+    }),
+  )
+  await open(RoutePath.AGENT_ACCOUNTS)
+  await sees('Personal Claude subscriptions')
+  expect(button('Move Research · Organization down')).toBeUndefined()
+  expect(button('Move Research · Personal up')?.getAttribute('aria-disabled')).toBe('true')
+  await click('Move Second · Personal up')
+  await sees('Subscription order saved.')
+  expect(changes).toEqual([{ ids: ['second', plan.id, 'third'] }])
+  expect(document.querySelector('[aria-label="Personal Claude subscriptions"] li h3')?.textContent).toContain('Second')
+})
+
+it('lets an owner change automatic Claude subscription fallback independently of the personal plan requirement', async () => {
+  const changes: unknown[] = []
+  server.use(
+    http.get(url('/agent-accounts'), () =>
+      HttpResponse.json({
+        items: [newPlan],
+        can_manage: true,
+        claude_personal_only: true,
+        claude_automatic_fallback: !changes.length,
+      }),
+    ),
+    http.post(url(claudePath + '/policy'), async ({ request }) => {
+      changes.push(await request.json())
+      return new HttpResponse(null, { status: 204 })
+    }),
+  )
+  await open(RoutePath.AGENT_ACCOUNTS)
+  await sees('Automatically try other Claude subscriptions')
+  await act(async () => inputFor('Automatically try').click())
+  await until(() => expect(inputFor('Automatically try').checked).toBe(false))
+  expect(inputFor('Require personal').checked).toBe(true)
+  expect(changes).toEqual([{ automatic_fallback: false }])
+})
+
 const authorize = 'https://claude.ai/oauth/authorize?state=example'
 function loginStream(link = authorize) {
   let end: () => void
@@ -2632,6 +2880,38 @@ function loginStream(link = authorize) {
   })
   return { response: new HttpResponse(data, { headers: { 'Content-Type': 'application/x-ndjson' } }), end: () => end() }
 }
+
+it('requires renewal for a duplicate Claude subscription name and binds the keep chats choice to both requests', async () => {
+  const login = loginStream()
+  const bodies: unknown[] = []
+  server.use(
+    http.get(url('/agent-accounts'), () => HttpResponse.json({ items: [newPlan, plan], can_manage: false })),
+    http.post(url(claudePath + '/connect'), async ({ request }) => {
+      bodies.push(await request.json())
+      return login.response
+    }),
+    http.post(url(claudePath + '/complete'), async ({ request }) => {
+      bodies.push(await request.json())
+      login.end()
+      return HttpResponse.json({ id: plan.id })
+    }),
+  )
+  await open(RoutePath.AGENT_ACCOUNTS)
+  await click('Connect Claude subscription')
+  await enterValue('Account name', ' Research ')
+  await sees('This name is already in use.')
+  expect(button('Continue in browser')).toBeUndefined()
+  await click('Renew Research')
+  expect(inputFor('Keep existing chats').checked).toBe(false)
+  await act(async () => inputFor('Keep existing chats').click())
+  await click('Continue in browser')
+  await sees('Open Claude')
+  expect(inputFor('Keep existing chats').disabled).toBe(true)
+  await enterValue('Authorization code', 'private-code')
+  await click('Connect')
+  const binding = { scope: plan.scope, label: plan.label, id: plan.id, keep_chats: true }
+  await until(() => expect(bodies).toEqual([binding, { ...binding, attempt_id: 'attempt', code: 'private-code' }]))
+})
 
 it('connects an organization Claude subscription through the browser, preserving the chosen model and task', async () => {
   const login = loginStream()
@@ -2737,9 +3017,12 @@ it('shows each reported Claude subscription usage window and its own local reset
     seven_day: { utilization: 0, reset_at: second },
   }
   const local = (iso: string) => new Date(iso).toLocaleString(undefined, { dateStyle: 'short', timeStyle: 'short' })
-  server.use(http.get(url('/agent-accounts'), () => HttpResponse.json({ items: [{ ...plan, usage }] })))
+  server.use(
+    http.get(url('/agent-accounts'), () => HttpResponse.json({ items: [{ ...plan, usage, usage_at: first }] })),
+  )
   await open(RoutePath.AGENT_ACCOUNTS)
   await sees('5 hours · 37.5% used · Resets ' + local(first))
+  expect(page()).toContain('Last reported ' + local(first))
   expect(page()).toContain('7 days · 0% used · Resets ' + local(second))
 })
 
@@ -2757,6 +3040,31 @@ it('shows a full Claude subscription usage window in chat without guessing missi
   expect(page()).toContain('Quota reached')
   expect(page()).not.toContain('5 hours')
   expect(page()).not.toContain('Resets')
+})
+
+it('shows the Claude subscription reset, how to stop waiting, and the new payer after switching', async () => {
+  const agent = { ...TERMINAL_ENTRY, agent_id: 'claude_1', account: 'claude-plan' }
+  let switched = false
+  const reset_at = '2027-01-07T15:00:00Z'
+  server.use(
+    ...serveSaved(() => ({ turns: [{ id: 't', status: 'running', items: [said('t', 'Read this')] }] })),
+    http.get(url('/agents'), () => HttpResponse.json({ items: [agent] })),
+    http.get(url('/agent-keys/boxes/box-claude'), () =>
+      HttpResponse.json(
+        switched
+          ? { status: 'active', label: 'Backup', scope: 'organization', switched }
+          : { status: 'quota', label: 'Mine', scope: 'personal', switched, reset_at },
+      ),
+    ),
+  )
+  await open('/dashboard/agents/box-claude/claude_1')
+  await sees('Limit reached. Resets ' + new Date(reset_at).toLocaleString())
+  await sees('The Box stays running while Claude waits')
+  expect(button('Stop')).toBeTruthy()
+  switched = true
+  await act(() => client.refetchQueries({ queryKey: ['agent-session-key'] }))
+  await sees('Switched to Backup · Organization.')
+  expect(page()).not.toContain('The Box stays running')
 })
 
 it('waits for the Claude subscription payer before letting a teammate send a message', async () => {

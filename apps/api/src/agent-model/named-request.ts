@@ -62,6 +62,46 @@ function usage(headers: IncomingHttpHeaders) {
   if (limit !== undefined || remaining !== undefined || reset_at) return { limit, remaining, reset_at }
 }
 
+// A 429 also represents short-lived throttling and gateway spend caps. Only a rejected
+// subscription window can change payers or put the same Claude Code request to sleep.
+function planLimit(headers: IncomingHttpHeaders) {
+  const window = headers['anthropic-ratelimit-unified-representative-claim']
+  if (
+    headers['x-should-retry'] === 'false' ||
+    headers['anthropic-ratelimit-unified-status'] !== 'rejected' ||
+    (window !== 'five_hour' && window !== 'seven_day')
+  )
+    return
+  const value = headers['anthropic-ratelimit-unified-reset']
+  if (value === undefined) return { window: undefined, reset_at: undefined }
+  const reset = number(value)
+  if (reset === undefined) return
+  const remaining = reset * 1000 - Date.now()
+  if (remaining <= 0 || remaining > (window === 'five_hour' ? 5 : 168) * 3600000 + 60000) return
+  return { window, reset_at: new Date(reset * 1000).toISOString() }
+}
+
+/** A long wait can span several short CLI retries. Recheck the grant every time,
+ * but do not keep sending requests to the provider before the selected plan resets. */
+function waiting(grant: NamedGrant) {
+  const reset = grant.limitedUntil && Math.floor(grant.limitedUntil.getTime() / 1000)
+  const headers: IncomingHttpHeaders = { 'content-type': 'application/json' }
+  if (reset && grant.limitedWindow && grant.automaticFallback) {
+    headers['anthropic-ratelimit-unified-status'] = 'rejected'
+    headers['anthropic-ratelimit-unified-representative-claim'] = grant.limitedWindow
+    headers['anthropic-ratelimit-unified-reset'] = String(reset)
+    headers['retry-after'] = String(Math.max(1, reset - Math.floor(Date.now() / 1000)))
+  } else headers['x-should-retry'] = 'false'
+  const body = JSON.stringify({
+    type: 'error',
+    error: { type: 'rate_limit_error', message: 'Claude subscription limit reached.' },
+  })
+  return {
+    answer: Object.assign(Readable.from([Buffer.from(body)]), { statusCode: 429, headers }),
+    observer: undefined,
+  }
+}
+
 /** Only a complete JSON refusal, before any model output, can authorize a new charge. */
 async function refusal(answer: IncomingMessage, provider: string) {
   const chunks: Buffer[] = []
@@ -76,6 +116,13 @@ async function refusal(answer: IncomingMessage, provider: string) {
   try {
     const refusal = JSON.parse(Buffer.concat(chunks).toString())
     const onlyError = Object.keys(refusal).every((name) => ['error', 'type', 'request_id'].includes(name))
+    if (provider === CLAUDE_PLAN) {
+      const limit =
+        onlyError && statusCode === 429 && refusal.type === 'error' && refusal.error?.type === 'rate_limit_error'
+          ? planLimit(headers)
+          : undefined
+      return { reply, quota: !!limit, limit }
+    }
     return {
       reply,
       quota: onlyError && quotaRefusal(provider, statusCode, refusal.error?.code),
@@ -157,8 +204,13 @@ export async function namedRequest(
   const body = await checkedRequest(caller, path, headers, chunks, gone)
   // A membership change or revocation during a slow upload must take effect before dispatch.
   let grant = await keys.resolve(caller.hash)
+  if (grant?.limitedUntil) grant = await keys.recoverClaude(grant)
   if (!grant) throw new UnauthorizedException('Access to this account has ended.')
+  const tried = new Set<string>()
   for (;;) {
+    if (grant.limitedUntil) return waiting(grant)
+    if (tried.has(grant.id)) throw new HttpException('The paying account changed. Retry this message.', 409)
+    tried.add(grant.id)
     const answer = await send(grant, body)
     const status = answer.statusCode ?? 502
     const reported = grant.provider === CLAUDE_PLAN ? planUsage(answer.headers) : usage(answer.headers)
@@ -167,14 +219,21 @@ export async function namedRequest(
       /^application\/json(?:\s*;|$)/i.test(answer.headers['content-type'] ?? '') &&
       !answer.headers['content-encoding']
     ) {
-      const { reply, quota } = await refusal(answer, grant.provider)
-      if (!quota) return { answer: reply }
-      await keys.report(grant, 'quota', reported)
+      const { reply, quota, limit } = await refusal(answer, grant.provider)
+      if (!quota) {
+        if (grant.provider === CLAUDE_PLAN) reply.headers['x-should-retry'] = 'false'
+        return { answer: reply }
+      }
+      await keys.report(grant, 'quota', limit ? { ...reported, reset_at: limit.reset_at } : reported, limit?.window)
       const next = await keys.advance(grant)
-      if (!next) return { answer: reply }
+      if (!next || (next.provider === CLAUDE_PLAN && !next.limitedUntil && tried.has(next.id))) {
+        if (grant.provider === CLAUDE_PLAN) reply.headers['x-should-retry'] = 'false'
+        return { answer: reply }
+      }
       grant = next
       continue
     }
+    if (grant.provider === CLAUDE_PLAN && (status === 429 || status === 529)) answer.headers['x-should-retry'] = 'false'
     const payer = grant
     const report = async (state: 'active' | 'expired' | 'quota') => {
       try {
