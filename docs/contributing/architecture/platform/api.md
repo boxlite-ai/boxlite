@@ -2427,6 +2427,9 @@ Each process serves its last loaded set during read failures. Every API replica
 loads the Redis baseline at startup, including replicas without Commerce
 credentials. It uses ordinary admission until a baseline is available.
 
+After publishing, the collector records each organization that joined or left the
+set as a [business event](../../../../apps/api/README.md#business-events).
+
 Box, Checkpoint and Volume creation, Box start, tenant recovery, exec and Box
 file transfers use the method-level `BillingAdmissionGuard`. After authentication
 and organization permission checks, it checks the selected organization before

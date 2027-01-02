@@ -966,6 +966,43 @@ databaseSuite('Product analytics consent in PostgreSQL', () => {
     }
   })
 
+  it('sends balance changes without a person until the creator turns analytics off', async () => {
+    const sent: Record<string, any>[] = []
+    const server = createServer(async (req, res) => {
+      sent.push(...(await readPostHogRequest(req)).batch)
+      res.writeHead(200).end('{"results":{}}')
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const config: Record<string, string> = {
+      'posthog.apiKey': 'phc_test',
+      'posthog.host': 'http://127.0.0.1:' + (server.address() as AddressInfo).port,
+    }
+    const analytics = new AnalyticsService(
+      { get: (key: string) => config[key] } as TypedConfigService,
+      consent,
+      noAccountFacts,
+    )
+    const record = (name: 'org.balance_exhausted' | 'org.balance_restored') =>
+      recordBusinessEvent({ name, outcome: 'success', correlationId: org, organizationId: org })
+    try {
+      record('org.balance_exhausted')
+      await delay(50)
+      await consent.decide('creator', false)
+      await delay(5)
+      record('org.balance_restored')
+      await analytics.onApplicationShutdown()
+      expect(sent.map(({ event }) => event)).toEqual(['org.balance_exhausted'])
+      expect(sent[0]).toMatchObject({
+        distinct_id: `anonymous:${org}`,
+        options: { process_person_profile: false },
+        properties: { 'organization.id': org, activity_schema: '1' },
+      })
+    } finally {
+      await analytics.onApplicationShutdown()
+      await new Promise<void>((resolve) => server.close(() => resolve()))
+    }
+  })
+
   it('sends CI webhook usage until the creator turns analytics off', async () => {
     const jobs: string[] = []
     const server = createServer(async (req, res) => {
