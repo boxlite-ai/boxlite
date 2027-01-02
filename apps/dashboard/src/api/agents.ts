@@ -74,7 +74,7 @@ type ClaudeConnection = { id?: string; scope: KeyScope; label: string; keep_chat
 type ClaudePolicy = { personal_only: boolean } | { automatic_fallback: boolean }
 type ClaudeProof = { attempt_id: string; code: string } | { token: string }
 const claudeAttempt = z.object({
-  id: z.string().min(1),
+  id: z.uuid(),
   url: z.string().regex(/^https:\/\/claude\.ai\/oauth\/authorize\?[^\s#]+$/),
   expires_at: z.string().refine((value) => Date.parse(value) > Date.now()),
 })
@@ -215,6 +215,38 @@ export function agentsApi(http: AxiosInstance, org: string) {
   const post = async <T>(url: string, body?: object, headers?: Record<string, string>) =>
     (await http.post<T>(url, body, { headers })).data
 
+  // An intermediary may drop the response while the API still holds the original sign-in.
+  const watchClaude = async (connection: ClaudeConnection, attempt: ClaudeAttempt, signal: AbortSignal) => {
+    const expires = Date.parse(attempt.expires_at)
+    let retrying = false
+    while (!signal.aborted && Date.now() < expires) {
+      try {
+        const { data } = await http.post<{ waiting: boolean }>(
+          claude + '/attempt',
+          { ...connection, attempt_id: attempt.id, action: 'check' },
+          { signal, timeout: 10_000 },
+        )
+        if (data.waiting !== true) return
+        retrying = false
+      } catch (error) {
+        if (retrying || !(isUnanswered(error) || (error instanceof BoxliteError && error.statusCode === 503)))
+          throw error
+        retrying = true
+      }
+      if (signal.aborted) return
+      const delay = Math.min(expires - Date.now(), retrying ? 1000 : 10_000)
+      await new Promise<void>((resolve) => {
+        const done = () => {
+          clearTimeout(timer)
+          signal.removeEventListener('abort', done)
+          resolve()
+        }
+        const timer = setTimeout(done, delay)
+        signal.addEventListener('abort', done, { once: true })
+      })
+    }
+  }
+
   const state = async (boxId: string, id: string, signal?: AbortSignal): Promise<AgentState> => {
     const read = () => get<AgentState>(agent(boxId, id) + '/state', signal)
     const first = await read()
@@ -288,6 +320,8 @@ export function agentsApi(http: AxiosInstance, org: string) {
     removeClaude: async (id: string) => (await http.delete<void>(claude + '/' + segment(id))).data,
     completeClaude: (connection: ClaudeConnection, proof: ClaudeProof) =>
       post<{ id: string }>(claude + '/complete', { ...connection, ...proof }),
+    cancelClaude: (connection: ClaudeConnection, attempt_id: string) =>
+      post(claude + '/attempt', { ...connection, attempt_id, action: 'cancel' }),
     // The replica that owns the sign-in stays alive while this response is open.
     connectClaude: async (
       connection: ClaudeConnection,
@@ -301,21 +335,25 @@ export function agentsApi(http: AxiosInstance, org: string) {
         headers: { Accept: 'application/x-ndjson' },
       })
       const reader = data.pipeThrough(new TextDecoderStream()).getReader()
-      let first: string | undefined = ''
+      let first = ''
+      let attempt: ClaudeAttempt | undefined
       try {
         while (true) {
           const { done, value } = await reader.read()
           if (done) return
-          if (first === undefined) continue
+          if (attempt) continue
           first += value
           if (first.length > 16_384) throw Error('Sign-in response too large')
           if (first.includes('\n')) {
-            ready(claudeAttempt.parse(JSON.parse(first.split('\n')[0])))
-            first = undefined
+            attempt = claudeAttempt.parse(JSON.parse(first.split('\n')[0]))
+            ready(attempt)
           }
         }
+      } catch (error) {
+        if (!attempt || signal.aborted) throw error
+        await watchClaude(connection, attempt, signal)
       } finally {
-        await reader.cancel()
+        await reader.cancel().catch(() => undefined)
       }
     },
     addKey: (input: NamedKey) => post(base + '/agent-keys', input),

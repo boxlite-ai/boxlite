@@ -121,6 +121,15 @@ export class ClaudeLogin {
     }
   }
 
+  // A proxy can keep the upstream request open after the browser loses its stream.
+  async attempt(who: Person, binding: string, id: string, action: 'check' | 'cancel') {
+    const box = mailbox(who, binding, id)
+    if (action === 'check') return { waiting: (await this.redis.get(box.key)) === box.waiting }
+    // A late cancellation must never interrupt a submitted code or another sign-in.
+    await this.redis.eval(SWAP, 1, box.key, box.waiting, '')
+    return { waiting: false }
+  }
+
   async complete<T>(
     who: Person,
     binding: string,

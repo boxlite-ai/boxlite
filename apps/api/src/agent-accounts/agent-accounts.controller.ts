@@ -41,7 +41,7 @@ import { OrganizationResourceActionGuard } from '../organization/guards/organiza
 import { AgentAccountsService, isProvider, type KeyAccount, type Provider } from './agent-accounts.service'
 import { AgentKeysService } from './agent-keys.service'
 import { ClaudeLogin } from './claude-login.service'
-import { planBinding, planCompletion, planInput } from './claude-plan'
+import { planAttempt, planBinding, planCompletion, planInput } from './claude-plan'
 
 // Codes, states and keys are printable ASCII without spaces.
 const TOKEN = /^[\x21-\x7e]+$/
@@ -159,6 +159,15 @@ export class AgentAccountsController {
     await this.keys.authorizeClaude(who, target)
     res.setHeader('Cache-Control', 'no-store')
     return this.claude.stream(who, planBinding(target), res)
+  }
+
+  @Post('claude-plan/attempt')
+  @HttpCode(200)
+  async claudeAttempt(@AuthContext() who: OrganizationAuthContext, @Body() body: unknown) {
+    requireSignedIn(who)
+    const input = planAttempt(body)
+    await this.keys.authorizeClaude(who, input)
+    return this.claude.attempt(who, planBinding(input), input.attempt_id, input.action)
   }
 
   @Post('claude-plan/complete')

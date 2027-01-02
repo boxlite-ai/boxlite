@@ -28,6 +28,7 @@ const completion = z.union([
   target.safeExtend({ token: printable.regex(/^sk-ant-oat\d+-[\w-]+$/) }),
   target.safeExtend({ attempt_id: printable, code: printable }),
 ])
+const attempt = target.safeExtend({ attempt_id: z.uuid(), action: z.enum(['check', 'cancel']) })
 
 export type PlanTarget = z.infer<typeof target>
 export const planBinding = ({ scope, label, id, keep_chats = false }: PlanTarget) =>
@@ -42,6 +43,12 @@ export function planInput(body: unknown) {
 export function planCompletion(body: unknown) {
   const value = completion.safeParse(body)
   if (!value.success) throw new BadRequestException('Enter a Claude sign-in code or setup token.')
+  return value.data
+}
+
+export function planAttempt(body: unknown) {
+  const value = attempt.safeParse(body)
+  if (!value.success) throw new BadRequestException('Choose a Claude sign-in to check or cancel.')
   return value.data
 }
 

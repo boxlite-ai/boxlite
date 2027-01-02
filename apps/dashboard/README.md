@@ -3001,7 +3001,9 @@ When the operator enables Claude subscriptions for chat, connect once without op
 2. A personal plan follows you across organizations. Only you can select it. Owners can choose
    **Share with the organization** to let members start agents with the plan.
 3. Choose **Continue in browser**, then **Open Claude**. Approve in the new tab and paste the
-   authorization code into the original dialog. Closing the dialog cancels sign-in.
+   authorization code into the original dialog within five minutes. If the network drops,
+   the dialog checks whether Claude is still waiting. You can use the same code while
+   the field stays open. Closing the dialog cancels the pending sign-in.
    If you already have a Claude Code setup token, choose **Use a setup token** and paste it instead.
 4. Choose **Connect**. In **Agents**, select **Claude Code**, the saved account and a model.
    Check who pays, enter the task and choose **Start**.
@@ -3121,6 +3123,7 @@ The page reads the hosted agent routes above and these. [Agent accounts](../api/
 | `POST /agent-accounts/{provider}/connect` | Saves the `key` it is given, or answers with a sign-in address and, for a one-time code, the `code` |
 | `POST /agent-accounts/chatgpt/complete` | Finishes the sign-in when ChatGPT sends the person back to **Agent accounts** |
 | `POST /agent-accounts/claude-plan/connect` | Starts an NDJSON stream for the name and scope. Keep it open after receiving the attempt ID, Claude URL and expiry. Include the account ID to renew. |
+| `POST /agent-accounts/claude-plan/attempt` | Send the same account details with `attempt_id` and `action` set to `check` or `cancel`. Only an attempt still waiting for a code can return `waiting: true` or be cancelled. |
 | `POST /agent-accounts/claude-plan/complete` | Submit the same account details with the attempt ID and code, or a setup token. For renewal, send the same `keep_chats` choice on both requests. Returns the saved account ID. |
 | `POST /agent-accounts/claude-plan/usage` | Send the ID of a subscription with `auto_renew: true` as `{ "id": "…" }`. Read the account list again after the 204 response. |
 | `DELETE /agent-accounts/claude-plan/{id}` | Remove one Claude subscription |

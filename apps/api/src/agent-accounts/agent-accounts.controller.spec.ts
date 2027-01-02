@@ -18,7 +18,7 @@ import { AgentKeysService } from './agent-keys.service'
 
 describe('agent account routes', () => {
   const target = { scope: 'personal', label: 'Work' }
-  const login = { stream: jest.fn(), complete: jest.fn() }
+  const login = { stream: jest.fn(), complete: jest.fn(), attempt: jest.fn() }
   const plans = {
     refreshUsage: jest.fn(),
     setClaudePolicy: jest.fn(),
@@ -153,6 +153,28 @@ describe('agent account routes', () => {
       expect((await call('POST', complete, imported)).status).toBe(200)
       expect(plans.saveClaude).toHaveBeenLastCalledWith(who, imported, token)
     }
+  })
+
+  it('accepts only signed-in checks and cancellations bound to the original Claude sign-in', async () => {
+    const path = '/claude-plan/attempt'
+    const attempt_id = 'cafeface-cafe-41fe-86ff-111111111111'
+    const check = { ...target, attempt_id, action: 'check' }
+    for (const invalid of [{ action: 'extend' }, { code: 'private' }, { attempt_id: '' }, { keep_chats: true }]) {
+      expect((await call('POST', path, { ...check, ...invalid })).status).toBe(400)
+    }
+    expect(login.attempt).not.toHaveBeenCalled()
+    for (const action of ['check', 'cancel']) {
+      login.attempt.mockResolvedValueOnce({ waiting: action === 'check' })
+      expect(await call('POST', path, { ...check, action })).toEqual({
+        status: 200,
+        body: { waiting: action === 'check' },
+      })
+      expect(login.attempt).toHaveBeenLastCalledWith(who, '["personal","Work",null,false]', attempt_id, action)
+    }
+    apiKey = { permissions: ['write:boxes'] }
+    expect((await call('POST', path, check)).status).toBe(403)
+    expect((await call('POST', path, { ...check, action: 'cancel' })).status).toBe(403)
+    expect(login.attempt).toHaveBeenCalledTimes(2)
   })
 
   it('only refreshes usage for a signed-in caller and a single subscription ID', async () => {

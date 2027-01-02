@@ -752,8 +752,11 @@ For example, use the connection ID and a model returned by `GET /v1/{org}/agent-
 }
 ```
 
-Sign-in holds an NDJSON stream open while the CLI waits for the code.
-Closing that stream cancels the attempt. Another replica can complete the same attempt through Redis.
+Sign-in holds an NDJSON stream open while the CLI waits up to five minutes for the code.
+The API cancels sign-in when it sees a disconnect. A proxy can keep the request open after the browser loses the stream.
+In that case, the Dashboard posts the same connection details and `attempt_id` to `/claude-plan/attempt`
+with `action: "check"` to see whether the CLI is still waiting. Closing the dialog sends `action: "cancel"`.
+Neither action extends the deadline or affects a submitted code. Another replica can complete the same attempt through Redis.
 Only the same user in the same organization can complete the attempt, once.
 The label, scope, replacement ID and `keep_chats` choice must match on `/connect` and `/complete`.
 Browser sign-in runs the pinned `claude auth login --claudeai` in a private, temporary home.

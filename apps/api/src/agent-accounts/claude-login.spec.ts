@@ -124,6 +124,7 @@ describe('Claude login across two API instances', () => {
     const result = receiver.complete(who, binding, id, code, save)
     await expect(receiver.complete(who, binding, id, code, save)).rejects.toThrow('ended')
     expect((await input)[0].toString()).toBe(code + '\r')
+    await expect(receiver.attempt(who, binding, id, 'cancel')).resolves.toEqual({ waiting: false })
     const mailbox = await redis.get((await redis.keys('*'))[0])
     expect(mailbox).not.toContain(code)
     const operations = jest.spyOn(redis, 'eval')
@@ -181,6 +182,29 @@ describe('Claude login across two API instances', () => {
     await held
     expect(child.kill).toHaveBeenCalled()
     expect(save).not.toHaveBeenCalled()
+  })
+
+  it('checks and releases only the matching waiting attempt across replicas without extending its expiry', async () => {
+    const { id } = await start()
+    const key = (await redis.keys('*'))[0]
+    await redis.pexpire(key, 60_000)
+    for (const [person, scope, attempt] of [
+      [{ ...who, userId: 'other' }, binding, id],
+      [{ ...who, organizationId: 'other' }, binding, id],
+      [who, 'another target', id],
+      [who, binding, id + '0'],
+    ] as const) {
+      for (const action of ['check', 'cancel'] as const) {
+        await expect(receiver.attempt(person, scope, attempt, action)).resolves.toEqual({ waiting: false })
+      }
+    }
+    await expect(receiver.attempt(who, binding, id, 'check')).resolves.toEqual({ waiting: true })
+    expect(await redis.pttl(key)).toBeLessThanOrEqual(60_000)
+    await expect(receiver.attempt(who, binding, id, 'cancel')).resolves.toEqual({ waiting: false })
+    await expect(receiver.attempt(who, binding, id, 'check')).resolves.toEqual({ waiting: false })
+    await held
+    expect(child.kill).toHaveBeenCalled()
+    await expect(receiver.complete(who, binding, id, code, jest.fn())).rejects.toThrow('ended')
   })
 
   it('stops on disconnect and drops a late response', async () => {

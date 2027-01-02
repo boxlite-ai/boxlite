@@ -3086,17 +3086,24 @@ it('lets an owner change automatic Claude subscription fallback independently of
 })
 
 const authorize = 'https://claude.ai/oauth/authorize?state=example'
+const loginId = 'cafeface-cafe-41fe-86ff-111111111111'
 function loginStream(link = authorize) {
   let end: () => void
+  let drop: () => void
   const data = new ReadableStream({
     start(controller) {
-      const message = JSON.stringify({ id: 'attempt', url: link, expires_at: new Date(Date.now() + 60_000) })
+      const message = JSON.stringify({ id: loginId, url: link, expires_at: new Date(Date.now() + 60_000) })
       controller.enqueue(new TextEncoder().encode(message.slice(0, 12)))
       controller.enqueue(new TextEncoder().encode(message.slice(12) + '\n'))
       end = () => controller.close()
+      drop = () => controller.error(new TypeError('Connection interrupted'))
     },
   })
-  return { response: new HttpResponse(data, { headers: { 'Content-Type': 'application/x-ndjson' } }), end: () => end() }
+  return {
+    response: new HttpResponse(data, { headers: { 'Content-Type': 'application/x-ndjson' } }),
+    end: () => end(),
+    drop: () => drop(),
+  }
 }
 
 it('requires renewal for a duplicate Claude subscription name and binds the keep chats choice to both requests', async () => {
@@ -3128,7 +3135,7 @@ it('requires renewal for a duplicate Claude subscription name and binds the keep
   await enterValue('Authorization code', 'private-code')
   await click('Connect')
   const binding = { scope: plan.scope, label: plan.label, id: plan.id, keep_chats: true }
-  await until(() => expect(bodies).toEqual([binding, { ...binding, attempt_id: 'attempt', code: 'private-code' }]))
+  await until(() => expect(bodies).toEqual([binding, { ...binding, attempt_id: loginId, code: 'private-code' }]))
 })
 
 it('connects an organization Claude subscription through the browser, preserving the chosen model and task', async () => {
@@ -3166,7 +3173,7 @@ it('connects an organization Claude subscription through the browser, preserving
   await pick('Model: sonnet', 'opus')
   await click('Start')
   const target = { scope: 'organization', label: 'Research' }
-  expect(bodies).toEqual([target, { ...target, attempt_id: 'attempt', code: 'private-code' }])
+  expect(bodies).toEqual([target, { ...target, attempt_id: loginId, code: 'private-code' }])
   await until(() =>
     expect(sent).toEqual([
       [
@@ -3207,14 +3214,64 @@ it.each([authorize, 'https://claude.ai.example/oauth/authorize?state=test'])(
   },
 )
 
+it.each([
+  { waiting: true, retry: false },
+  { waiting: true, retry: true },
+  { waiting: false, retry: false },
+])(
+  'checks a dropped Claude sign-in stream before discarding the code field, waiting=$waiting retry=$retry',
+  async ({ waiting, retry }) => {
+    const login = loginStream()
+    const checks: unknown[] = []
+    const complete = vi.fn()
+    server.use(
+      http.get(url('/agent-accounts'), () => HttpResponse.json({ items: [newPlan] })),
+      http.post(url(claudePath + '/connect'), () => login.response),
+      http.post(url(claudePath + '/attempt'), async ({ request }) => {
+        checks.push(await request.json())
+        if (retry && checks.length === 1) return new HttpResponse(null, { status: 503 })
+        return HttpResponse.json({ waiting })
+      }),
+      http.post(url(claudePath + '/complete'), async ({ request }) => {
+        complete(await request.json())
+        return HttpResponse.json({ id: plan.id })
+      }),
+    )
+    await open(RoutePath.AGENT_ACCOUNTS)
+    await click('Connect Claude subscription')
+    await enterValue('Account name', 'Mine')
+    await click('Continue in browser')
+    await sees('Open Claude')
+    await enterValue('Authorization code', 'private-code')
+    await act(async () => login.drop())
+    const target = { scope: 'personal', label: 'Mine', attempt_id: loginId }
+    if (waiting) {
+      expect(button('Open Claude')?.getAttribute('href')).toBe(authorize)
+      const check = { ...target, action: 'check' }
+      await until(() => expect(checks).toEqual(retry ? [check, check] : [check]))
+      await click('Connect')
+      await until(() => expect(complete).toHaveBeenCalledWith({ ...target, code: 'private-code' }))
+    } else {
+      await sees('Sign-in closed.')
+      expect(button('Open Claude')).toBeUndefined()
+      expect(complete).not.toHaveBeenCalled()
+    }
+  },
+)
+
 it('cancels the Claude subscription sign-in stream when the dialog closes', async () => {
   const login = loginStream()
   const aborted = vi.fn()
+  const cancelled = vi.fn()
   server.use(
     http.get(url('/agent-accounts'), () => HttpResponse.json({ items: [newPlan] })),
     http.post(url(claudePath + '/connect'), ({ request }) => {
       request.signal.addEventListener('abort', aborted)
       return login.response
+    }),
+    http.post(url(claudePath + '/attempt'), async ({ request }) => {
+      cancelled(await request.json())
+      return HttpResponse.json({ waiting: false })
     }),
   )
   await open(RoutePath.AGENT_ACCOUNTS)
@@ -3225,6 +3282,14 @@ it('cancels the Claude subscription sign-in stream when the dialog closes', asyn
   expect(aborted).not.toHaveBeenCalled()
   await click('Close')
   await until(() => expect(aborted).toHaveBeenCalledOnce())
+  await until(() =>
+    expect(cancelled).toHaveBeenCalledWith({
+      scope: 'personal',
+      label: 'Mine',
+      attempt_id: loginId,
+      action: 'cancel',
+    }),
+  )
 })
 
 it('shows each reported Claude subscription usage window and its own local reset time', async () => {

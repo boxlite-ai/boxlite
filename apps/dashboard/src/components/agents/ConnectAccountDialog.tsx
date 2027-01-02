@@ -183,6 +183,13 @@ export function ClaudePlanDialog({
     try {
       await api.connectClaude(connection, controller.signal, (ready) => {
         if (controller.signal.aborted) return
+        controller.signal.addEventListener(
+          'abort',
+          () => {
+            if (!submitted.current) void api.cancelClaude(connection, ready.id).catch(() => undefined)
+          },
+          { once: true },
+        )
         setPreparing(false)
         setAttempt(ready)
       })
@@ -190,9 +197,10 @@ export function ClaudePlanDialog({
       setError('Sign-in closed. Start again to get a new code.')
     } catch {
       if (controller.signal.aborted || submitted.current) return
+      controller.abort()
       setError('Could not open Claude. Try again or use a setup token.')
     }
-    controller.abort()
+    stream.current = null
     setAttempt(undefined)
     setPreparing(false)
   }
@@ -216,6 +224,7 @@ export function ClaudePlanDialog({
       connected?.(id)
       close()
     } catch {
+      submitted.current = false
       setAttempt(undefined)
       setError(token ? 'Check the setup token and try again.' : 'Could not connect. Start again with a new code.')
     } finally {
