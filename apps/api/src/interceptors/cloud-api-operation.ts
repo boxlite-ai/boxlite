@@ -5,7 +5,12 @@ import type { AnalyticsService } from '../analytics/services/analytics.service'
 import { delegatedSource } from '../auth/mcp-delegation'
 import { VOLUME_STORAGE_BACKENDS } from '../box/dto/create-volume.dto'
 import { CustomHeaders } from '../common/constants/header.constants'
-import { AuthContextType, isOrganizationAuthContext } from '../common/interfaces/auth-context.interface'
+import {
+  AuthContext,
+  AuthContextType,
+  isAuthContext,
+  isOrganizationAuthContext,
+} from '../common/interfaces/auth-context.interface'
 import { SystemRole } from '../user/enums/system-role.enum'
 import { clientFamily } from './client-family'
 
@@ -66,7 +71,20 @@ const operations = new Map(
     'POST /api/box/:boxIdOrName/attach-tickets': 'box.attach_ticket.create',
     'POST /api/api-keys': 'api_key.create',
     'DELETE /api/api-keys/:name': 'api_key.delete',
+    'POST /api/organizations': 'org.create',
+    'POST /api/organizations/:organizationId/leave': 'org.leave',
     'PATCH /api/organizations/:organizationId/name': 'org.rename',
+    'PATCH /api/organizations/:organizationId/default-region': 'org.default_region.update',
+    'PUT /api/organizations/:organizationId/experimental-config': 'org.experimental_config.update',
+    'POST /api/organizations/:organizationId/invitations': 'org.invitation.create',
+    'PUT /api/organizations/:organizationId/invitations/:invitationId': 'org.invitation.update',
+    'POST /api/organizations/:organizationId/invitations/:invitationId/cancel': 'org.invitation.cancel',
+    'POST /api/organizations/invitations/:invitationId/accept': 'org.invitation.accept',
+    'POST /api/organizations/:organizationId/users/:userId/access': 'org.member.update',
+    'DELETE /api/organizations/:organizationId/users/:userId': 'org.member.remove',
+    'POST /api/organizations/:organizationId/roles': 'org.role.create',
+    'PUT /api/organizations/:organizationId/roles/:roleId': 'org.role.update',
+    'DELETE /api/organizations/:organizationId/roles/:roleId': 'org.role.delete',
     'PUT /api/organizations/:organizationId/onboarding': 'onboarding.save',
     'POST /api/organizations/:organizationId/quickstart/handoffs': 'quickstart.handoff.create',
     'PATCH /api/organizations/:organizationId/quickstart/handoffs/:requestId/copied': 'quickstart.handoff.copy',
@@ -75,28 +93,31 @@ const operations = new Map(
     'POST /api/webhooks/organizations/:organizationId/app-portal-access': 'webhook.portal.open',
   }),
 )
+// These requests run before the person is a member, so only a successful answer can name the organization.
+// The organization on their auth context comes from a header that no guard has checked.
+const organizationFromAnswer: Record<string, (answer: any) => string | undefined> = {
+  'org.create': (answer) => answer?.id,
+  'org.invitation.accept': (answer) => answer?.organizationId,
+}
 const logger = new Logger('CloudApiOperation')
 
+/** Measures the request when its response finishes. Pass the handler's answer to the returned function. */
 export function observeCloudApiOperation(
   request: Request & { user?: AuthContextType },
   response: Response,
   analytics: AnalyticsService,
   startedAt: number,
-): void {
+): ((answer: unknown) => void) | undefined {
   const path = request.route?.path
   if (typeof path !== 'string') return
   let operation = operations.get(request.method + ' ' + path.replace('/api/v1/:prefix/', '/api/v1/'))
   if (!operation) return
   const user = request.user
-  if (!user || user.role !== SystemRole.USER || !isOrganizationAuthContext(user)) return
-  const { userId, organizationId, organizationUser } = user
-  if (
-    !userId ||
-    !organizationId ||
-    organizationUser?.userId !== userId ||
-    organizationUser.organizationId !== organizationId
-  )
-    return
+  if (!user || user.role !== SystemRole.USER || !isAuthContext(user) || !user.userId) return
+  const { userId } = user
+  const readOrganization = organizationFromAnswer[operation]
+  let organizationId = readOrganization ? undefined : verifiedOrganizationId(user)
+  if (!readOrganization && !organizationId) return
 
   if (operation === 'box.create' && request.body?.checkpoint_id !== undefined) operation = 'checkpoint.restore'
   const label = request.get(CustomHeaders.SOURCE.name)
@@ -124,11 +145,11 @@ export function observeCloudApiOperation(
         {
           event: 'cloud.api.operation',
           distinctId: userId,
-          groups: { organization: organizationId },
+          groups: organizationId ? { organization: organizationId } : undefined,
           timestamp: new Date(startedAt),
           properties,
         },
-        { users: [userId], organizations: [organizationId] },
+        { users: [userId], organizations: organizationId ? [organizationId] : [] },
       )
     } catch {
       logger.warn('Cloud API operation capture failed')
@@ -137,4 +158,14 @@ export function observeCloudApiOperation(
   const close = () => response.off('finish', finish)
   response.once('finish', finish)
   response.once('close', close)
+  return (answer) => {
+    if (readOrganization) organizationId = readOrganization(answer)
+  }
+}
+
+/** The organization whose membership the guards have verified for this person. */
+function verifiedOrganizationId(user: AuthContext): string | undefined {
+  if (!isOrganizationAuthContext(user)) return
+  const { userId, organizationId, organizationUser } = user
+  if (organizationUser?.userId === userId && organizationUser.organizationId === organizationId) return organizationId
 }
