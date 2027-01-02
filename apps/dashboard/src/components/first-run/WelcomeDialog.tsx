@@ -53,7 +53,7 @@ export function WelcomeDialog() {
   const [useCase, setUseCase] = useState<FirstRunUseCase | null>(null)
   const upgrade = useUpgradePlanMutation()
   const [submission, setSubmission] = useState<'idle' | 'submitting' | 'redirecting'>('idle')
-  const useCaseSaved = useRef(false)
+  const savedUseCase = useRef<FirstRunUseCase | null>(null)
   const trialTermsId = useId()
 
   const userId = user?.profile.sub
@@ -100,7 +100,7 @@ export function WelcomeDialog() {
     startCheckout()
     setClosed(true)
     if (!firstVisit) return
-    if (!useCase || useCaseSaved.current || saveUseCase.isError) {
+    if (!useCase || savedUseCase.current === useCase || saveUseCase.isError) {
       complete()
       return
     }
@@ -109,14 +109,14 @@ export function WelcomeDialog() {
     if (!saveUseCase.isPending)
       saveUseCase.mutate(useCase, {
         onSuccess: () => {
-          useCaseSaved.current = true
+          savedUseCase.current = useCase
           complete()
         },
       })
   }
   const withSavedAnswer = async (proceed: (isCurrent: () => boolean) => void) => {
     const isCurrent = startCheckout()
-    if (firstVisit && useCase && !useCaseSaved.current) {
+    if (firstVisit && useCase && savedUseCase.current !== useCase) {
       try {
         await saveUseCase.mutateAsync(useCase)
       } catch {
@@ -127,7 +127,7 @@ export function WelcomeDialog() {
         complete()
         return
       }
-      useCaseSaved.current = true
+      savedUseCase.current = useCase
     }
     proceed(isCurrent)
   }
