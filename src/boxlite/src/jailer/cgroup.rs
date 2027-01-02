@@ -476,14 +476,17 @@ pub(crate) async fn setup_cgroup_for_sandbox_async(
     box_id: &str,
     config: &CgroupConfig,
 ) -> Result<PathBuf, CgroupSetupError> {
-    let _lifecycle = CGROUP_LIFECYCLE.lock();
     let (boxlite_cgroup, box_cgroup) = prepare_cgroup_setup(box_id)?;
-    let mut generation = Some(ensure_delegation_for_setup(
-        &DELEGATION,
-        &boxlite_cgroup,
-        &box_cgroup,
-    )?);
+    let mut generation = {
+        let _lifecycle = CGROUP_LIFECYCLE.lock();
+        Some(ensure_delegation_for_setup(
+            &DELEGATION,
+            &boxlite_cgroup,
+            &box_cgroup,
+        )?)
+    };
     recreate_box_cgroup_async(&DELEGATION, &boxlite_cgroup, &box_cgroup, &mut generation).await?;
+    let _lifecycle = CGROUP_LIFECYCLE.lock();
     finish_cgroup_setup(box_id, &boxlite_cgroup, &box_cgroup, generation, config)
 }
 
@@ -789,19 +792,36 @@ async fn recreate_box_cgroup_async(
     let mut replacing = false;
     let mut refreshed = false;
     loop {
-        let err = match try_create_box_cgroup(box_cgroup, |p| fs::create_dir(p), Path::is_dir) {
-            CreateStep::Done => return Ok(()),
-            CreateStep::NeedRemove => {
-                replacing = true;
+        let err = {
+            // The lifecycle guard protects each filesystem mutation. It must be
+            // dropped before the async EBUSY backoff so a cancelled setup never
+            // leaves a non-Send parking_lot guard in its future.
+            let _lifecycle = CGROUP_LIFECYCLE.lock();
+            match try_create_box_cgroup(box_cgroup, |p| fs::create_dir(p), Path::is_dir) {
+                CreateStep::Done => return Ok(()),
+                CreateStep::NeedRemove => {
+                    replacing = true;
+                    None
+                }
+                CreateStep::Error(e) => Some(e),
+            }
+        };
+
+        let err = match err {
+            Some(err) => err,
+            None => {
                 if let Err(e) = remove_dir_retrying_busy_async(box_cgroup).await {
                     return Err(dir_setup_error(box_cgroup, replacing, e));
                 }
+                // Reacquire the guard for the create attempt. The next loop
+                // iteration also rechecks the directory, so a delayed reap or
+                // concurrent setup cannot act on a replacement unnoticed.
+                let _lifecycle = CGROUP_LIFECYCLE.lock();
                 match fs::create_dir(box_cgroup) {
                     Ok(()) => return Ok(()),
                     Err(e) => e,
                 }
             }
-            CreateStep::Error(e) => e,
         };
         match classify_create_failure(
             cache,
@@ -878,7 +898,11 @@ fn remove_dir_retrying_busy_with(
 async fn remove_dir_retrying_busy_async(path: &Path) -> io::Result<()> {
     let mut backoff = BusyBackoff::new(CGROUP_REMOVE_MAX_WAIT);
     loop {
-        match fs::remove_dir(path) {
+        let result = {
+            let _lifecycle = CGROUP_LIFECYCLE.lock();
+            fs::remove_dir(path)
+        };
+        match result {
             Ok(()) => return Ok(()),
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
             Err(e) => tokio::time::sleep(backoff.next_wait(e)?).await,
@@ -1198,6 +1222,15 @@ pub fn build_cgroup_procs_path(box_id: &str) -> Option<std::ffi::CString> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn async_cgroup_setup_future_is_send() {
+        fn assert_send<T: Send>(_: T) {}
+
+        let config = CgroupConfig::default();
+        assert_send(setup_cgroup_for_sandbox_async("box-1", &config));
+    }
 
     #[test]
     fn fractional_cpus_quota_respects_precision_and_legacy_budget() {
