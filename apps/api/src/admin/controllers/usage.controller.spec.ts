@@ -38,7 +38,7 @@ describe('AdminUsageController HTTP contract', () => {
     app = module.createNestApplication()
     app.setGlobalPrefix('api')
     app.useGlobalFilters(new AllExceptionsFilter({ incrementFailedAuth: jest.fn() } as never))
-    await app.listen(0)
+    await app.listen(0, '127.0.0.1')
     base = `http://127.0.0.1:${(app.getHttpServer().address() as AddressInfo).port}/api/admin/usage`
   })
   afterAll(async () => app.close())

@@ -42,7 +42,7 @@ describe('Admin organization nesting HTTP boundary', () => {
       .compile()
     app = module.createNestApplication()
     app.setGlobalPrefix('api')
-    await app.listen(0)
+    await app.listen(0, '127.0.0.1')
     base = `http://127.0.0.1:${(app.getHttpServer().address() as AddressInfo).port}/api/admin/organizations`
   })
   afterAll(async () => app?.close())

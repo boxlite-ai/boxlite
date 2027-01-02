@@ -55,6 +55,11 @@ The PostgreSQL worker takeover test expires the stored lease at the pre-persiste
 hook, then acquires a replacement through the real lease store. Preparation keeps
 the normal lease duration, so CI scheduling cannot expire it before the tested boundary.
 
+HTTP specs that fetch a Nest test app over `127.0.0.1` must listen on `127.0.0.1`
+explicitly. A hostless `listen(0)` binds `::` on macOS, where another local listener
+can claim `127.0.0.1` on the same numeric port and receive the test's IPv4 requests,
+turning expected statuses such as 400 into the other listener's response.
+
 ### Listener configuration tests
 
 `BOXLITE_LISTEN_HOST` selects the API listener address; unset or empty retains

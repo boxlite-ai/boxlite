@@ -154,7 +154,7 @@ describe('MetricsInterceptor', () => {
     app.setGlobalPrefix('api')
     app.useGlobalPipes(new ValidationPipe({ transform: true }))
     app.useGlobalInterceptors(new MetricsInterceptor(configService, moduleRef.get(AnalyticsService)))
-    await app.listen(0)
+    await app.listen(0, '127.0.0.1')
   })
 
   afterEach(async () => {

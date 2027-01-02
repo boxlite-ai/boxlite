@@ -117,7 +117,7 @@ describe('Admin API HTTP contract', () => {
     app.setGlobalPrefix('api')
     app.useGlobalPipes(new ValidationPipe({ transform: true }))
     app.useGlobalFilters(new AllExceptionsFilter({ incrementFailedAuth: jest.fn() } as never))
-    await app.listen(0)
+    await app.listen(0, '127.0.0.1')
   })
   afterAll(async () => {
     await app?.close()

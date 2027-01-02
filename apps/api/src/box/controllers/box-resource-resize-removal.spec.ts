@@ -85,7 +85,7 @@ describe('Box resource resize removal', () => {
 
     app = moduleRef.createNestApplication()
     app.setGlobalPrefix('api')
-    await app.listen(0)
+    await app.listen(0, '127.0.0.1')
 
     const address = app.getHttpServer().address() as AddressInfo
     const response = await fetch(`http://127.0.0.1:${address.port}/api/box/box-1/resize`, {
