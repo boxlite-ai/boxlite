@@ -5,7 +5,7 @@ import { AppDownload } from '@/lib/apps/download'
  * SPDX-License-Identifier: AGPL-3.0
  */
 
-import { Dialog, DialogContent, DialogHeader, DialogTitle } from '@/components/ui/dialog'
+import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogTrigger } from '@/components/ui/dialog'
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from '@/components/ui/dropdown-menu'
 import { ArrowUpRight, Settings } from '@/components/ui/icon'
 import { Spinner } from '@/components/ui/spinner'
@@ -72,17 +72,15 @@ const addMethodPrompt = (app: AppDetail, status: AppAuthStatus, provider: string
     `In boxlite.toml set [auth] providers = [${[...status.providers, provider].map((p) => `"${p}"`).join(', ')}], then run \`boxlite app deploy\`.`,
   ].join('\n')
 
-function GearButton({ onClick }: { onClick: () => void }) {
+function GearButton() {
   return (
-    <button
-      type="button"
-      onClick={onClick}
+    <DialogTrigger
       title="Auth settings"
       aria-label="Auth settings"
       className="inline-flex size-[28px] items-center justify-center border border-border text-muted-foreground transition-colors hover:border-brand hover:text-foreground"
     >
       <Settings className="size-[13px]" />
-    </button>
+    </DialogTrigger>
   )
 }
 
@@ -164,14 +162,12 @@ function Users({
   users,
   loading,
   error,
-  onSettings,
   onOpenLog,
 }: {
   app: AppDetail
   users: AppEndUser[]
   loading: boolean
   error: unknown
-  onSettings: () => void
   onOpenLog: () => void
 }) {
   const [search, setSearch] = useState('')
@@ -195,7 +191,7 @@ function Users({
           ) : (
             <ToolButton disabled>Export CSV</ToolButton>
           )}
-          <GearButton onClick={onSettings} />
+          <GearButton />
         </>
       }
     >
@@ -431,7 +427,7 @@ function SignInOff() {
   )
 }
 
-function Methods({ app, status, onSettings }: { app: AppDetail; status: AppAuthStatus; onSettings: () => void }) {
+function Methods({ app, status }: { app: AppDetail; status: AppAuthStatus }) {
   const [editing, setEditing] = useState<AppSignInMethod | null>(null)
   const [editingEmail, setEditingEmail] = useState(false)
   // Working methods first, then ones BoxLite runs that this app does not use, then the unconfigured ones.
@@ -447,7 +443,7 @@ function Methods({ app, status, onSettings }: { app: AppDetail; status: AppAuthS
               Test login <ArrowUpRight className="size-3.5" />
             </a>
           )}
-          <GearButton onClick={onSettings} />
+          <GearButton />
         </>
       }
     >
@@ -486,12 +482,15 @@ function SettingRow({ label, hint, children }: { label: string; hint?: ReactNode
 }
 
 /** What applies to every method. Only what the control plane runs; it is all read-only here. */
-function AuthSettingsDialog({ app, status, onClose }: { app: AppDetail; status: AppAuthStatus; onClose: () => void }) {
+function AuthSettingsDialog({ app, status, children }: { app: AppDetail; status: AppAuthStatus; children: ReactNode }) {
   return (
-    <Dialog open onOpenChange={(open) => !open && onClose()}>
+    <Dialog>
+      {children}
       <DialogContent
-        onOpenAutoFocus={(e) => e.preventDefault()}
         className={cn(DIALOG_FRAME, 'max-w-[600px] font-sans text-body')}
+        onCloseAutoFocus={(event) => {
+          if (document.activeElement !== document.body) event.preventDefault()
+        }}
       >
         <DialogHeader>
           <DialogTitle className="font-display text-section font-semibold">Auth settings</DialogTitle>
@@ -526,7 +525,6 @@ function AuthSettingsDialog({ app, status, onClose }: { app: AppDetail; status: 
 export function AuthTab({ app }: { app: AppDetail }) {
   const { data, isLoading, error } = useAppAuth(app.id)
   const [searchParams, setSearchParams] = useSearchParams()
-  const [settingsOpen, setSettingsOpen] = useState(false)
   const status = data?.status ?? app.auth
   const users = data?.users ?? []
   const off = !status.declared
@@ -545,9 +543,8 @@ export function AuthTab({ app }: { app: AppDetail }) {
     for (const [key, value] of Object.entries(params)) next.set(key, value)
     setSearchParams(next)
   }
-  const openSettings = () => setSettingsOpen(true)
 
-  return (
+  const sections = (
     <Workbench<Section>
       items={[
         { id: 'users', label: 'Users', count: userCount, disabled: off && userCount === 0 },
@@ -562,13 +559,17 @@ export function AuthTab({ app }: { app: AppDetail }) {
           users={users}
           loading={isLoading}
           error={error}
-          onSettings={openSettings}
           onOpenLog={() => go({ tab: 'logs', section: 'runtime', source: 'auth' })}
         />
       ) : (
-        <Methods app={app} status={status} onSettings={openSettings} />
+        <Methods app={app} status={status} />
       )}
-      {settingsOpen && <AuthSettingsDialog app={app} status={status} onClose={() => setSettingsOpen(false)} />}
     </Workbench>
+  )
+  // The default section can change when the user list arrives. Keep the dialog mounted across that switch.
+  return (
+    <AuthSettingsDialog app={app} status={status}>
+      {sections}
+    </AuthSettingsDialog>
   )
 }

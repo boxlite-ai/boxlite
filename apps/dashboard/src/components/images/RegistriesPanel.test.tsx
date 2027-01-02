@@ -535,6 +535,17 @@ describe('connecting a registry', () => {
 
   // A box whose private pull was refused links here with the registry named,
   // so the form opens on it with that registry's instructions.
+  it('focuses the unavailable state when a pull link reaches a deployment without registries', async () => {
+    state.listError = new BoxliteError('Private registries are not enabled in this deployment', {
+      code: 'unsupported',
+      statusCode: 501,
+    })
+    await renderPanel('/dashboard/images/registries?connect=quay.io')
+    expect(document.querySelector('[role="dialog"]')).toBeNull()
+    expect(document.activeElement).not.toBe(document.body)
+    expect(document.activeElement?.textContent).toContain('Private registries unavailable')
+  })
+
   it('opens on the registry a link names, with that registry’s instructions', async () => {
     await renderPanel('/dashboard/images/registries?connect=gcr.io')
 

@@ -87,12 +87,7 @@ const Dashboard: React.FC = () => {
   )
 
   return (
-    <div
-      className={cn(
-        'relative w-full [--app-banner-height:0px]',
-        isBannerVisible && 'pt-16 [--app-banner-height:4rem] md:pt-12 md:[--app-banner-height:3rem]',
-      )}
-    >
+    <div className={cn('relative w-full', isBannerVisible && 'workspace-with-banner pt-[var(--app-banner-height)]')}>
       {isBannerVisible && bannerText && (
         <AnnouncementBanner text={bannerText} onDismiss={handleDismissBanner} learnMoreUrl={bannerLearnMoreUrl} />
       )}
