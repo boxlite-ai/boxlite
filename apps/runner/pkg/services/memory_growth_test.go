@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net"
 	"strings"
 	"syscall"
@@ -434,6 +435,73 @@ func TestGuestVSOCKRejectsDuplicateRequestID(t *testing.T) {
 	duplicate := readGuestMessage(t, guest)
 	if duplicate.ErrorCode != "DUPLICATE_REQUEST" || duplicate.RequestID != request.RequestID {
 		t.Fatalf("duplicate response = %#v", duplicate)
+	}
+	_ = guest.Close()
+	<-done
+}
+
+func TestGuestVSOCKRoutesShrinkFrame(t *testing.T) {
+	runtime := &memoryGrowthRuntimeStub{totalMiB: 4096, info: sdkboxlite.BoxInfo{MemoryMiB: 2048}}
+	server := NewMemoryGrowthServer(MemoryGrowthServerConfig{Boxlite: runtime})
+	host, guest := net.Pipe()
+	defer guest.Close()
+	decoder := json.NewDecoder(bufio.NewReader(guest))
+	done := make(chan struct{})
+	go func() {
+		server.serveGuest(context.Background(), host, "box-1")
+		close(done)
+	}()
+	encoder := json.NewEncoder(guest)
+	if err := encoder.Encode(guestMessage{Type: "hello"}); err != nil {
+		t.Fatal(err)
+	}
+	var ack guestResponse
+	if err := decoder.Decode(&ack); err != nil || !ack.OK {
+		t.Fatalf("hello response = %#v, err=%v", ack, err)
+	}
+	if err := encoder.Encode(guestMessage{
+		Type: "shrink", RequestID: 1, BaseMemoryMiB: 4096, TargetMemoryMiB: 2048,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var accepted, result guestResponse
+	if err := decoder.Decode(&accepted); err != nil || accepted.Type != "accepted" || !accepted.OK {
+		t.Fatalf("shrink accepted response = %#v, err=%v", accepted, err)
+	}
+	if err := decoder.Decode(&result); err != nil || result.Type != "result" || !result.OK {
+		t.Fatalf("shrink result = %#v, err=%v", result, err)
+	}
+	if runtime.target != 2048 {
+		t.Fatalf("shrink target = %d MiB, want 2048 MiB", runtime.target)
+	}
+	_ = guest.Close()
+	<-done
+}
+
+func TestGuestVSOCKReportsMalformedResizeFrame(t *testing.T) {
+	server := NewMemoryGrowthServer(MemoryGrowthServerConfig{Boxlite: &memoryGrowthRuntimeStub{}})
+	host, guest := net.Pipe()
+	defer guest.Close()
+	decoder := json.NewDecoder(bufio.NewReader(guest))
+	done := make(chan struct{})
+	go func() {
+		server.serveGuest(context.Background(), host, "box-1")
+		close(done)
+	}()
+	encoder := json.NewEncoder(guest)
+	if err := encoder.Encode(guestMessage{Type: "hello"}); err != nil {
+		t.Fatal(err)
+	}
+	var ack guestResponse
+	if err := decoder.Decode(&ack); err != nil || !ack.OK {
+		t.Fatalf("hello response = %#v, err=%v", ack, err)
+	}
+	if _, err := io.WriteString(guest, "{\"type\":\"expand\",\"request_id\":1,}\n"); err != nil {
+		t.Fatal(err)
+	}
+	response := readGuestMessage(t, guest)
+	if response.ErrorCode != "INVALID_REQUEST" {
+		t.Fatalf("malformed frame response = %#v", response)
 	}
 	_ = guest.Close()
 	<-done
