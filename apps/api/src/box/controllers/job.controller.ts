@@ -246,7 +246,13 @@ export class JobController {
       throw new NotFoundException(`Job ${jobId} not found`)
     }
 
-    return new JobDto(job)
+    const response = new JobDto(job)
+    if (declared.includes('migration-start')) {
+      const migrationKey = await this.jobService.supersededExport(job, runnerContext.runnerId)
+      if (!migrationKey) throw new NotFoundException(`Job ${jobId} not found`)
+      response.payload = JSON.stringify({ migrationKey })
+    }
+    return response
   }
 
   @Post(':jobId/status')

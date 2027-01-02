@@ -1972,6 +1972,7 @@ impl BoxImpl {
         op_lock: OwnedLockGuard,
         boot: Option<Box<super::init::ProxyBoot>>,
     ) -> BoxliteResult<(&LiveState, bool, Option<OwnedLockGuard>)> {
+        self.ensure_start_allowed()?;
         if self.live.initialized() && self.state.read().status != BoxStatus::Running {
             return Err(BoxliteError::Stopped(format!(
                 "Box {} is no longer running and this handle is spent — it still holds the \

@@ -2,9 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0
 
 import { Column, Entity, Index, JoinColumn, OneToOne, PrimaryColumn } from 'typeorm'
-import { BoxDesiredState } from '../enums/box-desired-state.enum'
 import { BoxMigrationState } from '../enums/box-migration-state.enum'
-import { BoxState } from '../enums/box-state.enum'
 import { Box } from './box.entity'
 import type { CheckpointArchive } from './checkpoint.entity'
 import type { MigrationBindings } from '../utils/migration-bindings'
@@ -38,14 +36,4 @@ export class BoxMigration {
   @OneToOne(() => Box, { onDelete: 'CASCADE' })
   @JoinColumn({ name: 'boxId' })
   box?: Box
-
-  isUndisturbedBy(box: Box): boolean {
-    return (
-      box.runnerId === this.sourceRunnerId &&
-      !box.pending &&
-      box.state === BoxState.STOPPED &&
-      box.desiredState === BoxDesiredState.STOPPED &&
-      this.updatedAt?.getTime() === box.updatedAt?.getTime()
-    )
-  }
 }

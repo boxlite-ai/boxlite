@@ -56,7 +56,8 @@ type CheckpointRestorer interface {
 
 type MigrationCleaner interface {
 	CancelMigration(context.Context, checkpoint.RestoreRequest) error
-	DiscardMigrationSource(context.Context, string, string) error
+	ReleaseMigrationSource(context.Context, checkpoint.Reference) error
+	DiscardMigrationSource(context.Context, checkpoint.Reference, string) error
 }
 
 type BoxResizer interface {

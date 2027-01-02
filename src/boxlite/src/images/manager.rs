@@ -137,8 +137,21 @@ impl ImageManager {
         self.store
             .cached_restart(image_ref)
             .await?
+            .and_then(|(pin, manifest)| Some((pin, manifest.verified_config?)))
             .map(|(pin, config)| Ok((pin, super::ContainerImageConfig::from_oci_config(&config)?)))
             .transpose()
+    }
+
+    /// The source disk and restart defaults must be checked against the same
+    /// locally verified manifest, even when the Box only recorded a tag.
+    pub(crate) async fn cached_restart_image(
+        &self,
+        image_ref: &str,
+    ) -> BoxliteResult<Option<ImageObject>> {
+        let Some((pin, manifest)) = self.store.cached_restart(image_ref).await? else {
+            return Ok(None);
+        };
+        Ok(Some(self.image_object(&pin, manifest).await))
     }
 
     /// Resolve an image reference against its registry, even when it is cached.

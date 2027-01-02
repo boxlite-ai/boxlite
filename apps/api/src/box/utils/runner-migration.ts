@@ -13,6 +13,7 @@ import { Runner } from '../entities/runner.entity'
 import { JobType } from '../enums/job-type.enum'
 import { RunnerState } from '../enums/runner-state.enum'
 import { memoryGiBOf } from './memory-allocation'
+import { MIGRATION_CURRENT } from './migration-eligibility'
 import { outboundJobFields, requiresExtendedOutbound, supportsExtendedOutbound } from './extended-outbound'
 import { checkpointPlatformEnv } from './checkpoint-archive'
 import type { MigrationBindings } from './migration-bindings'
@@ -280,13 +281,11 @@ export async function lockMigration(manager: EntityManager, boxId: string, onLoc
   if (!box) return null
   const migration = await manager.findOne(BoxMigration, { where: { boxId }, lock, loadEagerRelations: false })
   if (!migration) return null
-  const undisturbed =
-    migration.isUndisturbedBy(box) &&
-    (await manager
-      .createQueryBuilder(Box, 'b')
-      .innerJoin(BoxMigration, 'm', 'm.boxId = b.id AND m.updatedAt = b.updatedAt')
-      .where('b.id = :boxId', { boxId })
-      .getExists())
+  const undisturbed = await manager
+    .createQueryBuilder(Box, 'b')
+    .innerJoin(BoxMigration, 'm', 'm.boxId = b.id')
+    .where(`b.id = :boxId AND ${MIGRATION_CURRENT}`, { boxId })
+    .getExists()
   return { box, migration, undisturbed }
 }
 

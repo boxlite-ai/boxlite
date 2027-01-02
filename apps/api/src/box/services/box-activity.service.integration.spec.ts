@@ -313,6 +313,7 @@ describeIfDatabase('BoxActivityService.flushActivityToDb (integration, real Post
   // thing between the box and a permanently ERROR row over a running VM.
   it('recovers a create-timeout ERROR box to STARTED with activity and events', async () => {
     const target = box('create-timeout-recovery')
+    target.runnerId = '00000000-0000-4000-8000-000000000001'
     target.pending = true
     await boxes.insert(target)
     await boxes.update(
@@ -332,7 +333,7 @@ describeIfDatabase('BoxActivityService.flushActivityToDb (integration, real Post
       { get: () => true } as any,
     )
 
-    const recovered = await repository.recoverFromCreateTimeout(target.id, 'daemon-9')
+    const recovered = await repository.recoverFromCreateTimeout(target.id, target.runnerId, 'daemon-9')
 
     expect(recovered).toMatchObject({
       state: BoxState.STARTED,
@@ -358,6 +359,7 @@ describeIfDatabase('BoxActivityService.flushActivityToDb (integration, real Post
     ['a box whose error reason is not the create timeout', BoxDesiredState.STARTED, 'Failed to create box'],
   ])('does not recover %s', async (_label, desiredState, errorReason) => {
     const target = box('create-timeout-ineligible')
+    target.runnerId = '00000000-0000-4000-8000-000000000001'
     target.pending = true
     target.desiredState = desiredState
     await boxes.insert(target)
@@ -375,7 +377,7 @@ describeIfDatabase('BoxActivityService.flushActivityToDb (integration, real Post
       { get: () => true } as any,
     )
 
-    await expect(repository.recoverFromCreateTimeout(target.id, 'daemon-9')).resolves.toBeNull()
+    await expect(repository.recoverFromCreateTimeout(target.id, target.runnerId, 'daemon-9')).resolves.toBeNull()
 
     const row = await boxes.findOneByOrFail({ id: target.id })
     expect(row.state).toBe(BoxState.ERROR)

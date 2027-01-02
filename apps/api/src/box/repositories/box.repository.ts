@@ -11,6 +11,7 @@ import { Box } from '../entities/box.entity'
 import { BoxLastActivity } from '../entities/box-last-activity.entity'
 import { Runner } from '../entities/runner.entity'
 import { BoxMigration } from '../entities/box-migration.entity'
+import { MIGRATION_ELIGIBLE } from '../utils/migration-eligibility'
 import { Checkpoint } from '../entities/checkpoint.entity'
 import { CheckpointOperation } from '../entities/checkpoint-operation.entity'
 import { BoxCheckpointState } from '../entities/box-checkpoint-state.entity'
@@ -100,12 +101,6 @@ export const BOX_CREATION_LIMIT_EXCLUDED_STATES = [
   BoxState.ARCHIVING,
   BoxState.ARCHIVED,
 ]
-
-class DrainStartConflict extends ConflictException {
-  constructor() {
-    super('Box is on a draining runner. Retry after migration or drain cancellation.')
-  }
-}
 
 // A box the migration marker may claim, with the stamp its claim copies.
 type ParkedBox = { id: string }
@@ -795,6 +790,8 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
               ),
             }),
           })
+        if (previousBox.state === BoxState.ERROR)
+          update.andWhere('"runnerId" IS NOT DISTINCT FROM :owner', { owner: previousBox.runnerId ?? null })
         if (whereOrganizationId === BOX_WARM_POOL_UNASSIGNED_ORGANIZATION) {
           update.andWhere(
             '"runnerId" = :poolRunner AND EXISTS (SELECT 1 FROM runner WHERE id = :poolRunner AND NOT draining AND NOT unschedulable)',
@@ -1178,12 +1175,6 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
         throw new BoxConflictError()
       }
 
-      if (
-        box.state === BoxState.STOPPED &&
-        updateData.desiredState === BoxDesiredState.STARTED &&
-        (await this.isDraining(entityManager, box.runnerId))
-      )
-        throw new DrainStartConflict()
       if (box.desiredState !== BoxDesiredState.STARTED && updateData.desiredState === BoxDesiredState.STARTED)
         await requireMayRun(entityManager, box)
       await params.onLocked?.(entityManager, box)
@@ -1281,9 +1272,6 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
 
         const raw = (result.raw as Box[])[0]
         if (!raw) return null
-        // Check the owner returned by the locked write, including a concurrent
-        // switch to B. Throwing rolls back the proxy intent and its timestamp.
-        if (await this.isDraining(entityManager, raw.runnerId)) throw new DrainStartConflict()
         await requireMayRun(entityManager, raw)
 
         // RETURNING * yields a plain pg row; hydrate it into a real Box so the
@@ -1305,7 +1293,7 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
       // Lock wait exceeded lock_timeout: the row is being started/stopped
       // concurrently, so we lost the race. No-op — same semantics as a zero-row
       // match. Any other DB error propagates for the caller to handle.
-      if (err instanceof DrainStartConflict || (err as { code?: string }).code === PG_LOCK_TIMEOUT_CODE) {
+      if ((err as { code?: string }).code === PG_LOCK_TIMEOUT_CODE) {
         return null
       }
       throw err
@@ -1316,10 +1304,9 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
    * Opens a migration on every parked box currently owned by one of `runnerIds`,
    * as a `box_migration` row the later steps drive forward.
    *
-   * A box is parked when it is stopped and wants to stay stopped, which is the
-   * only shape a migration can move. Boxes already part-way through one are left
-   * alone; the row a COMPLETED migration left behind is taken over, so a runner
-   * that drains a second time re-migrates what it took back.
+   * A stopped Box must still want to stay stopped. An idle error Box can
+   * request a capture, but needs a verified stopped source disk to import.
+   * Only a completed migration can be replaced by another drain.
    *
    * The lock the select takes has to still be held when the insert copies the
    * stamp it read, so both steps share one transaction.
@@ -1363,27 +1350,24 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
       .subQuery()
       .select('1')
       .from(BoxMigration, 'migration')
-      .where('migration.boxId = box.id')
+      .where('migration.boxId = b.id')
       .andWhere('migration.state <> :claimable')
     const capableSource = entityManager
       .createQueryBuilder()
       .subQuery()
       .select('1')
       .from(Runner, 'source')
-      .where('source.id = box."runnerId"')
+      .where('source.id = b."runnerId"')
       .andWhere('source.apiVersion = :apiVersion')
       .andWhere('source.capabilities @> :capabilities')
 
     return entityManager
-      .createQueryBuilder(Box, 'box')
-      .select('box.id', 'id')
-      .where('box.runnerId IN (:...runnerIds)', { runnerIds })
-      .andWhere({ organizationId: Not(BOX_WARM_POOL_UNASSIGNED_ORGANIZATION) })
-      .andWhere('box.state = :state', { state: BoxState.STOPPED })
-      .andWhere('box.desiredState = :desiredState', { desiredState: BoxDesiredState.STOPPED })
-      .andWhere('box.pending = false')
+      .createQueryBuilder(Box, 'b')
+      .select('b.id', 'id')
+      .where('b.runnerId IN (:...runnerIds)', { runnerIds })
+      .andWhere(MIGRATION_ELIGIBLE)
       .andWhere(
-        `((box."outboundDenyNet" IS NULL AND COALESCE(cardinality(box."outboundAllowNet"),0) <= 10)
+        `((b."outboundDenyNet" IS NULL AND COALESCE(cardinality(b."outboundAllowNet"),0) <= 10)
           OR EXISTS ${capableSource.getQuery()})`,
         { apiVersion: '2', capabilities: JSON.stringify([EXTENDED_OUTBOUND]) },
       )
@@ -1547,8 +1531,13 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
    * Starts a box that a startup timeout marked ERROR while its CREATE_BOX job
    * went on to finish on the runner.
    */
-  async recoverFromCreateTimeout(boxId: string, daemonVersion?: string): Promise<Box | null> {
-    return this.recoverErroredCreatedBox(boxId, { errorReason: BOX_CREATE_TIMEOUT_ERROR_REASON }, daemonVersion)
+  async recoverFromCreateTimeout(boxId: string, runnerId: string, daemonVersion?: string): Promise<Box | null> {
+    return this.recoverErroredCreatedBox(
+      boxId,
+      runnerId,
+      { errorReason: BOX_CREATE_TIMEOUT_ERROR_REASON },
+      daemonVersion,
+    )
   }
 
   /**
@@ -1559,8 +1548,8 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
    * not the runner's own report of a failed create) — so a create the runner
    * really failed matches nothing and answers null, whatever it claimed.
    */
-  async recoverFromReconciliationError(boxId: string, daemonVersion?: string): Promise<Box | null> {
-    return this.recoverErroredCreatedBox(boxId, { runnerReported: false }, daemonVersion)
+  async recoverFromReconciliationError(boxId: string, runnerId: string, daemonVersion?: string): Promise<Box | null> {
+    return this.recoverErroredCreatedBox(boxId, runnerId, { runnerReported: false }, daemonVersion)
   }
 
   /**
@@ -1572,6 +1561,7 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
    */
   private async recoverErroredCreatedBox(
     boxId: string,
+    runnerId: string,
     errorGuard: { errorReason?: string; runnerReported?: boolean },
     daemonVersion?: string,
   ): Promise<Box | null> {
@@ -1596,6 +1586,7 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
       } as never)
       .where({
         id: boxId,
+        runnerId,
         state: BoxState.ERROR,
         desiredState: BoxDesiredState.STARTED,
         // A commercially rejected Box never held a quota slot, and starting it
@@ -1729,7 +1720,8 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
       box.state === BoxState.STOPPED &&
       box.desiredState === BoxDesiredState.STOPPED &&
       !box.pending
-    if (stopped) update.andWhere('"runnerId" IS NOT DISTINCT FROM :source', { source: previousBox.runnerId ?? null })
+    if (stopped || previousBox.state === BoxState.ERROR)
+      update.andWhere('"runnerId" IS NOT DISTINCT FROM :source', { source: previousBox.runnerId ?? null })
     const [updateStatement, parameters] = update.getQueryAndParameters()
     const checkDrain = stopped && previousBox.runnerId && box.organizationId !== BOX_WARM_POOL_UNASSIGNED_ORGANIZATION
     // Read the new stamp from RETURNING. A drain begun after the statement

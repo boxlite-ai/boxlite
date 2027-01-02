@@ -1670,6 +1670,50 @@ A running Box first receives an `EXPORT_BOX` check with `checkImageAt`.
 The eventual drain stop rechecks the native disk ID, pin, mounts and target
 check expiry. Stopped Boxes go directly to export.
 
+When the [API reports an error](../../docs/contributing/architecture/platform/api.md#moving-a-box-in-error),
+the Runner checks the same native ID before and after capture. Drain
+reports the native state and the blocking condition separately from the
+API diagnosis. A missing disk blocks the move. A live guest stays up.
+
+- Accept `Stopped` or an offline `Failed` Box with no recorded PID or pending
+  memory or App Snapshot restore. For `Failed`, require an absent `shim.pid` and an empty
+  jailed cgroup where available.
+- A failed Box needs an initialized root filesystem. Reject an explicit
+  incomplete marker. If the marker is absent, check the recorded start
+  time or resolved image.
+- If all three are absent, match the local image cache to the direct
+  ext4 backing. Recreate an empty overlay of the expected capacity in
+  temporary storage. An unwritten disk must match it byte for byte.
+- For a larger overlay, verify the BoxLite qcow2 v3 header, mapping and
+  reference counts read-only. This check supports 64 KiB clusters, one
+  L1 cluster and one 16-bit refcount block. Cluster zero of the guest
+  must map to the overlay. Require valid ext4 superblock checksums,
+  matching nonzero UUIDs, a later mount time, a higher mount count
+  and growth from the backing size to the expected capacity.
+
+Keep the source when evidence is missing, the layout is unsupported or
+the checks fail. Never boot or repair a disk to establish eligibility.
+These checks establish prior initialization. They cannot certify every
+guest file or predict whether the application will start.
+
+The runtime refreshes local state before reading the disk. It saves the
+migration and export job IDs in that native Box's state before releasing
+lifecycle admission. This blocks both delayed starts and implicit boots,
+including after a Runner restart. Upload checks the same IDs even when
+reusing an archive.
+
+Only an explicit START_BOX that encounters this restriction can supersede
+the capture. The Runner rechecks that job with the `migration-start`
+capability on GetJob. The API verifies the source owner, live job and newer
+start intent against the original migration version. It returns the transfer
+identity for that request only. The Runner must match both IDs before
+releasing the restriction. Implicit boots and stale jobs cannot release it.
+
+Rollback releases only the matching source after retiring the export.
+After handoff, the source stays offline until the Runner verifies shutdown
+again and removes that native ID. Retry interrupted cleanup on a Runner
+that enforces this restriction. Public checkpoints keep their state rules.
+
 | Source evidence | Runner action |
 | --- | --- |
 | Pending App Snapshot restore | Keep the source even if its disk is marked initialized. Complete recovery before retrying migration |
@@ -1810,6 +1854,9 @@ records Alpine on first use.
 The tests boot guests in separate Runner homes.
 They use temporary directories and mount probes in place of live cloud storage
 to check subpath isolation, read-only access and persistent writes.
+`TestMigrationWrittenLegacy` needs the `sqlite3` CLI with `json_remove`.
+It clears initialization history in a closed test runtime, checks damaged
+overlays for refusal and migrates the original twice without registry access.
 
 Checkpoint downloads stay under the fixed
 `<BOXLITE_HOME_DIR>/work/checkpoints/<checkpoint-id>/` root, in a private

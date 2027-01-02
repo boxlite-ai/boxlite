@@ -84,7 +84,11 @@ func TestBoxliteAdapterMigrationCleanupRespectsCancellation(t *testing.T) {
 	if err := cleaner.CancelMigration(ctx, checkpoint.RestoreRequest{Target: "candidate"}); !errors.Is(err, context.Canceled) {
 		t.Fatalf("rollback started after cancellation: %v", err)
 	}
-	if err := cleaner.DiscardMigrationSource(ctx, "source", "captured"); !errors.Is(err, context.Canceled) {
+	ref := checkpoint.Reference{SourceBoxID: "source"}
+	if err := cleaner.ReleaseMigrationSource(ctx, ref); !errors.Is(err, context.Canceled) {
+		t.Fatalf("source release started after cancellation: %v", err)
+	}
+	if err := cleaner.DiscardMigrationSource(ctx, ref, "captured"); !errors.Is(err, context.Canceled) {
 		t.Fatalf("discard started after cancellation: %v", err)
 	}
 }

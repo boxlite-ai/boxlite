@@ -85,6 +85,7 @@ type Client struct {
 	testLocalBoxes       func(ctx context.Context) (map[string]bool, error)
 	prepareRunner        func(dataDir string) error
 	clearPublishedRunner func() error
+	testCheckStart       func() error
 	volumeMutexes        map[string]*sync.Mutex
 	volumePending        map[string]int
 	volumeMutexesMutex   sync.Mutex
@@ -644,6 +645,9 @@ func (c *Client) createWithMounts(ctx context.Context, boxDto dto.CreateBoxDTO, 
 	if err := operation.CheckIdle(); err != nil {
 		return "", "", err
 	}
+	if err := c.checkMigrationStart(ctx, boxDto.Id, nil); err != nil {
+		return "", "", err
+	}
 	if err := c.checkPublicName(ctx, operation, boxDto.Id); err != nil {
 		return "", "", err
 	}
@@ -1023,6 +1027,50 @@ func bootReservation(limits dto.BootLimits) (uint8, uint32) {
 	return uint8(min(limits.CPUs, math.MaxUint8)), uint32(min(limits.MemoryMiB, math.MaxUint32))
 }
 
+// Check under the target lease before replay can change the journal or mounts.
+// Native boot checks again to cover implicit starts outside this lease.
+func (c *Client) checkMigrationStart(ctx context.Context, target string, start *dto.StartBoxOptions) error {
+	if c.testCheckStart != nil {
+		return c.testCheckStart()
+	}
+	nativeCtx := ctx
+	if start != nil {
+		nativeCtx = context.WithoutCancel(ctx)
+	}
+	bx, err := c.publishedBox(nativeCtx, target)
+	if boxlite.IsNotFound(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer bx.Close()
+	err = bx.RunnerCheckStart(nativeCtx)
+	if err == nil || start == nil || start.AuthorizeMigrationStart == nil || !boxlite.IsInvalidState(err) {
+		return err
+	}
+	// This lease already excludes capture and cleanup. Re-entering it via
+	// ReleaseMigrationSource would deadlock. Keep authorization cancelable
+	// until the native release is submitted, then wait for its outcome.
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	key, err := start.AuthorizeMigrationStart(ctx)
+	if err != nil {
+		return err
+	}
+	if err := bx.RunnerCheckMigration(ctx, key); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := bx.RunnerReleaseMigration(nativeCtx, key); err != nil {
+		return err
+	}
+	return bx.RunnerCheckStart(nativeCtx)
+}
+
 // Start starts a stopped box and returns the runtime version.
 func (c *Client) Start(ctx context.Context, boxId string, opts dto.StartBoxOptions) (string, error) {
 	// Same boundary check as Create: Start replays the volume mount record
@@ -1037,6 +1085,9 @@ func (c *Client) Start(ctx context.Context, boxId string, opts dto.StartBoxOptio
 		return "", err
 	}
 	defer operation.Close()
+	if err := c.checkMigrationStart(ctx, boxId, &opts); err != nil {
+		return "", err
+	}
 	ctx = context.WithoutCancel(ctx)
 	migration, err := operation.PublishedMigration()
 	if err != nil {

@@ -9,6 +9,8 @@ import { CustomNamingStrategy } from '../../common/utils/naming-strategy.util'
 import { Box } from '../entities/box.entity'
 import { BoxLastActivity } from '../entities/box-last-activity.entity'
 import { BoxMigration } from '../entities/box-migration.entity'
+import { BoxCheckpointState } from '../entities/box-checkpoint-state.entity'
+import { Job } from '../entities/job.entity'
 import { Runner } from '../entities/runner.entity'
 import { BoxDesiredState } from '../enums/box-desired-state.enum'
 import { BoxMigrationState } from '../enums/box-migration-state.enum'
@@ -52,7 +54,7 @@ describeIfDatabase('BoxRepository.markParkedBoxesForExport (integration, real Po
       password: process.env.DB_PASSWORD,
       database: process.env.DB_DATABASE,
       schema: schemaName,
-      entities: [Box, BoxLastActivity, BoxMigration, Runner],
+      entities: [Box, BoxLastActivity, BoxMigration, Runner, BoxCheckpointState, Job],
       namingStrategy: new CustomNamingStrategy(),
       entitySkipConstructor: true,
       synchronize: false,

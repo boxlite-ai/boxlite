@@ -377,6 +377,27 @@ export class JobService implements OnModuleDestroy {
     return job && isProxyJob(job) ? null : job
   }
 
+  // A protected source can accept a new START only when its committed intent
+  // has already invalidated this export. Check both owners and the job in one snapshot.
+  async supersededExport(job: Job, runnerId: string): Promise<string | undefined> {
+    if (job.type !== JobType.START_BOX || job.runnerId !== runnerId || job.status !== JobStatus.IN_PROGRESS)
+      return undefined
+    const [row] = await this.jobRepository.query<{ key: string | null }[]>(
+      `SELECT m."operationId"::text || ':' || m."exportJobId"::text AS key
+       FROM job j
+       JOIN box b ON b.id = j."resourceId" AND b."runnerId"::text = j."runnerId"
+       JOIN box_migration m ON m."boxId" = b.id AND m."sourceRunnerId" = b."runnerId"
+       WHERE j.id = $1 AND j."runnerId" = $2 AND j."resourceId" = $3
+         AND j.type = 'START_BOX' AND j."resourceType" = 'BOX'
+         AND j.status = 'IN_PROGRESS' AND j."completedAt" IS NULL
+         AND b."creationAdmission" = 'admitted' AND b.pending AND b."desiredState" = 'started'
+         AND b.state IN ('stopped', 'starting') AND b."updatedAt" > m."updatedAt"
+         AND m."arcPath" <> '' AND m.state IN ('pending_export', 'pending_import', 'pending_rollback')`,
+      [job.id, runnerId, job.resourceId],
+    )
+    return row?.key ?? undefined
+  }
+
   async ownsStartup(job: Job): Promise<boolean> {
     if (job.status !== JobStatus.IN_PROGRESS || (job.type !== JobType.START_BOX && job.type !== JobType.CREATE_BOX))
       return true

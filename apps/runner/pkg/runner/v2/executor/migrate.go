@@ -60,13 +60,14 @@ func (e *Executor) exportBox(ctx context.Context, job *apiclient.Job) (any, erro
 		return nil, err
 	}
 	exporter, ok := e.backend.(interface {
-		ExportMigration(context.Context, string, string, *checkpoint.MigrationBindings) (checkpoint.CaptureResult, error)
+		ExportMigration(context.Context, checkpoint.Reference, string, *checkpoint.MigrationBindings) (checkpoint.CaptureResult, error)
+		CheckMigrationSource(context.Context, checkpoint.Artifact) error
 	})
 	if !ok {
 		return nil, fmt.Errorf("backend cannot capture a migration")
 	}
 	archive, err := artifacts.Export(ctx, ref, func(ctx context.Context, directory string) (checkpoint.CaptureResult, error) {
-		capture, err := exporter.ExportMigration(ctx, ref.SourceBoxID, directory, check.Bindings)
+		capture, err := exporter.ExportMigration(ctx, ref, directory, check.Bindings)
 		if err == nil && capture.SourceNativeID == "" {
 			return capture, fmt.Errorf("migration requires the captured native box ID")
 		}
@@ -83,6 +84,10 @@ func (e *Executor) exportBox(ctx context.Context, job *apiclient.Job) (any, erro
 			return nil, err
 		}
 		return map[string]string{"operationId": ref.CheckpointID, "sourceBlock": block}, err
+	}
+	// A replay can reuse the archive without invoking the capture callback.
+	if err := exporter.CheckMigrationSource(ctx, archive); err != nil {
+		return nil, err
 	}
 	return artifacts.Upload(ctx, archive, e.archiveStore)
 }
@@ -231,12 +236,15 @@ func (e *Executor) retireMigration(ctx context.Context, job *apiclient.Job, disc
 		return err
 	}
 	nativeID, err := artifacts.RetireMigration(ctx, ref, e.archiveStore, discard)
-	if err != nil || !discard {
+	if err != nil {
 		return err
 	}
 	cleaner, ok := e.backend.(backend.MigrationCleaner)
 	if !ok {
 		return fmt.Errorf("backend cannot discard a migrated disk")
 	}
-	return cleaner.DiscardMigrationSource(ctx, job.ResourceId, nativeID)
+	if !discard {
+		return cleaner.ReleaseMigrationSource(ctx, ref)
+	}
+	return cleaner.DiscardMigrationSource(ctx, ref, nativeID)
 }

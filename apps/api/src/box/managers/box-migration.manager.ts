@@ -31,6 +31,7 @@ import { BoxCheckpointState } from '../entities/box-checkpoint-state.entity'
 import { Job } from '../entities/job.entity'
 import { Runner } from '../entities/runner.entity'
 import { BoxMigrationState as State } from '../enums/box-migration-state.enum'
+import { BoxState } from '../enums/box-state.enum'
 import { JobStatus } from '../enums/job-status.enum'
 import { JobType } from '../enums/job-type.enum'
 import { ResourceType } from '../enums/resource-type.enum'
@@ -186,7 +187,7 @@ export class BoxMigrationManager implements TrackableJobExecutions, OnApplicatio
     return !!result.affected
   }
 
-  private async releaseUnclaimed(em: EntityManager, m: BoxMigration, box: Box, job: Job) {
+  private async releaseUnclaimed(em: EntityManager, m: BoxMigration, box: Box, job: Job, undisturbed: boolean) {
     if (job.status !== JobStatus.PENDING || job.startedAt) return false
     if (job.type === JobType.EXPORT_BOX) {
       if (
@@ -197,11 +198,12 @@ export class BoxMigrationManager implements TrackableJobExecutions, OnApplicatio
       )
         return false
       const source = await em.findOneBy(Runner, { id: m.sourceRunnerId })
-      if (source?.draining) {
+      if (undisturbed && source?.draining) {
         if (!supportsMigration(source)) m.blockReason = CAPTURE_BLOCK
         return false
       }
-      if (!(await this.failUnclaimed(em, job.id, 'Drain canceled before export was claimed'))) return false
+      const reason = undisturbed ? 'Drain canceled before export was claimed' : 'Box changed before export was claimed'
+      if (!(await this.failUnclaimed(em, job.id, reason))) return false
       // The source never received this capture. There is no archive to roll back.
       await em.delete(BoxMigration, m.boxId)
       return true
@@ -216,7 +218,7 @@ export class BoxMigrationManager implements TrackableJobExecutions, OnApplicatio
     )
       return false
     const target = await em.findOneBy(Runner, { id: job.runnerId })
-    if (canReceive(box, target)) return false
+    if (undisturbed && canReceive(box, target)) return false
 
     const prior = await em.existsBy(Job, {
       id: Not(job.id),
@@ -228,7 +230,9 @@ export class BoxMigrationManager implements TrackableJobExecutions, OnApplicatio
     })
     if (prior) return false
 
-    const reason = 'Target became ineligible before the first import was claimed'
+    const reason = undisturbed
+      ? 'Target became ineligible before the first import was claimed'
+      : 'Box changed before the first import was claimed'
     if (!(await this.failUnclaimed(em, job.id, reason))) return false
     m.runnerId = null
     m.activeJobId = null
@@ -276,7 +280,7 @@ export class BoxMigrationManager implements TrackableJobExecutions, OnApplicatio
         // A pending capture can become claimable again, or be claimed
         // between scans. Only clear the temporary capability warning.
         if (m.state === State.PENDING_EXPORT && m.blockReason === CAPTURE_BLOCK) m.blockReason = null
-        if (await this.releaseUnclaimed(em, m, box, receipt)) return
+        if (await this.releaseUnclaimed(em, m, box, receipt, undisturbed)) return
         await em.update(BoxMigration, m.boxId, { checkedAt: m.checkedAt, blockReason: m.blockReason })
         return { receipt }
       }
@@ -355,14 +359,16 @@ export class BoxMigrationManager implements TrackableJobExecutions, OnApplicatio
       if (m.exportJobId && !m.arcPath) {
         const prior = await em.findOneBy(Job, { id: m.exportJobId })
         if (!supportsMigration(source)) return null
+        const refusal = prior?.getResultMetadata()
+        const block =
+          refusal?.operationId === m.operationId && prior?.status === JobStatus.FAILED ? refusal.sourceBlock : undefined
+        const retryable = block === 'image' || (box.state === BoxState.ERROR && block !== 'mounts')
         if (
           prior?.getPayload()?.capability === MIGRATION_CAPABILITY &&
-          (prior.getResultMetadata()?.sourceBlock !== 'image' ||
-            !prior.completedAt ||
-            Date.now() < prior.completedAt.getTime() + PROBE_RETRY_MS)
+          (!retryable || !prior.completedAt || Date.now() < prior.completedAt.getTime() + PROBE_RETRY_MS)
         )
           return null
-        // Upgrades and a repaired image cache can make the disk eligible.
+        // Start a fresh capture after cleanup, even when the disk was repaired in place.
         m.operationId = randomUUID()
         m.exportJobId = null
       }

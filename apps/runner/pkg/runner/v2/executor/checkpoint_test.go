@@ -27,6 +27,7 @@ import (
 type checkpointBackend struct {
 	*fakeBackend
 	retireErr error
+	guardErr  error
 	capture   func(context.Context, string, string, string) (checkpoint.CaptureResult, error)
 	restore   func(context.Context, checkpoint.RestoreRequest, string, checkpoint.Artifacts, storage.ArchiveStore) (checkpoint.RestoreResult, error)
 	start     func()

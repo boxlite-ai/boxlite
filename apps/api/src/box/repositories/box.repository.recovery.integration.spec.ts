@@ -21,15 +21,14 @@ const describeIfDatabase = process.env.DB_HOST ? describe : describe.skip
 const schemaName = `box_recovery_${process.pid}_${randomUUID().replaceAll('-', '')}`
 const organizationId = '00000000-0000-4000-8000-0000000000ff'
 
-function erroredBox(name: string, overrides: Partial<Box> = {}): Box {
+function erroredBox(name: string, overrides: Partial<Box> & { runnerId: string }) {
   const box = new Box('us', name)
   box.organizationId = organizationId
   box.osUser = 'boxlite'
   box.state = BoxState.ERROR
   box.desiredState = BoxDesiredState.STARTED
   box.pending = false
-  Object.assign(box, overrides)
-  return box
+  return Object.assign(box, overrides)
 }
 
 describeIfDatabase('BoxRepository create recovery (integration, real Postgres)', () => {
@@ -119,7 +118,7 @@ describeIfDatabase('BoxRepository create recovery (integration, real Postgres)',
     })
     await boxes.insert(box)
 
-    const recovered = await repository.recoverFromCreateTimeout(box.id, '2.4.1')
+    const recovered = await repository.recoverFromCreateTimeout(box.id, box.runnerId, '2.4.1')
 
     expect(recovered).toMatchObject({ id: box.id, state: BoxState.STARTED, pending: false, errorReason: null })
     const persisted = await boxes.findOneByOrFail({ id: box.id })
@@ -143,7 +142,7 @@ describeIfDatabase('BoxRepository create recovery (integration, real Postgres)',
     })
     await boxes.insert(box)
 
-    await expect(repository.recoverFromCreateTimeout(box.id)).resolves.toBeNull()
+    await expect(repository.recoverFromCreateTimeout(box.id, box.runnerId)).resolves.toBeNull()
     expect((await boxes.findOneByOrFail({ id: box.id })).state).toBe(BoxState.ERROR)
   })
 
@@ -158,8 +157,8 @@ describeIfDatabase('BoxRepository create recovery (integration, real Postgres)',
     })
     await boxes.insert(box)
 
-    await expect(repository.recoverFromCreateTimeout(box.id)).resolves.toBeNull()
-    await expect(repository.recoverFromReconciliationError(box.id)).resolves.toBeNull()
+    await expect(repository.recoverFromCreateTimeout(box.id, box.runnerId)).resolves.toBeNull()
+    await expect(repository.recoverFromReconciliationError(box.id, box.runnerId)).resolves.toBeNull()
 
     const persisted = await boxes.findOneByOrFail({ id: box.id })
     expect(persisted.state).toBe(BoxState.ERROR)
@@ -178,7 +177,7 @@ describeIfDatabase('BoxRepository create recovery (integration, real Postgres)',
     })
     await boxes.insert(box)
 
-    const recovered = await repository.recoverFromReconciliationError(box.id)
+    const recovered = await repository.recoverFromReconciliationError(box.id, box.runnerId)
 
     expect(recovered).toMatchObject({ id: box.id, state: BoxState.STARTED, pending: false, errorReason: null })
     expect(await boxes.findOneByOrFail({ id: box.id })).toMatchObject({
@@ -201,7 +200,7 @@ describeIfDatabase('BoxRepository create recovery (integration, real Postgres)',
     })
     await boxes.insert(box)
 
-    await expect(repository.recoverFromReconciliationError(box.id)).resolves.toBeNull()
+    await expect(repository.recoverFromReconciliationError(box.id, box.runnerId)).resolves.toBeNull()
     expect((await boxes.findOneByOrFail({ id: box.id })).state).toBe(BoxState.ERROR)
   })
 
@@ -218,7 +217,9 @@ describeIfDatabase('BoxRepository create recovery (integration, real Postgres)',
     })
     await boxes.insert(box)
 
-    expect(await repository.recoverFromReconciliationError(box.id)).toMatchObject({ state: BoxState.STARTED })
+    expect(await repository.recoverFromReconciliationError(box.id, box.runnerId)).toMatchObject({
+      state: BoxState.STARTED,
+    })
   })
 
   it('answers null for a reconciliation rescue when the intent moved to destroy', async () => {
@@ -230,7 +231,7 @@ describeIfDatabase('BoxRepository create recovery (integration, real Postgres)',
     })
     await boxes.insert(box)
 
-    await expect(repository.recoverFromReconciliationError(box.id)).resolves.toBeNull()
+    await expect(repository.recoverFromReconciliationError(box.id, box.runnerId)).resolves.toBeNull()
     expect((await boxes.findOneByOrFail({ id: box.id })).state).toBe(BoxState.ERROR)
   })
 

@@ -292,8 +292,19 @@ func (b *checkpointBackend) CancelMigration(_ context.Context, req checkpoint.Re
 	b.calls.record("cancel:%s", req.OperationID)
 	return nil
 }
-func (b *checkpointBackend) DiscardMigrationSource(_ context.Context, target, native string) error {
-	b.calls.record("discard:%s:%s", target, native)
+
+func (b *checkpointBackend) ReleaseMigrationSource(_ context.Context, ref checkpoint.Reference) error {
+	b.calls.record("release:%s:%s:%s", ref.SourceBoxID, ref.CheckpointID, ref.ExportJobID)
+	return nil
+}
+
+func (b *checkpointBackend) CheckMigrationSource(_ context.Context, archive checkpoint.Artifact) error {
+	b.calls.record("check:%s:%s:%s", archive.SourceNativeID, archive.CheckpointID, archive.ExportJobID)
+	return b.guardErr
+}
+
+func (b *checkpointBackend) DiscardMigrationSource(_ context.Context, ref checkpoint.Reference, native string) error {
+	b.calls.record("discard:%s:%s:%s", ref.SourceBoxID, native, ref.MigrationKey())
 	return nil
 }
 
@@ -308,8 +319,8 @@ func migrationJob(t *testing.T, typ apiclient.JobType, payload any) *apiclient.J
 	return job
 }
 
-func (b *checkpointBackend) ExportMigration(ctx context.Context, id, dir string, _ *checkpoint.MigrationBindings) (checkpoint.CaptureResult, error) {
-	return b.ExportCheckpoint(ctx, id, dir, checkpoint.KindDisk)
+func (b *checkpointBackend) ExportMigration(ctx context.Context, ref checkpoint.Reference, dir string, _ *checkpoint.MigrationBindings) (checkpoint.CaptureResult, error) {
+	return b.ExportCheckpoint(ctx, ref.SourceBoxID, dir, checkpoint.KindDisk)
 }
 
 func TestMigrationReportRequiresMatchingJob(t *testing.T) {
@@ -370,7 +381,7 @@ func TestMigrationJobsUseOneSealedCaptureAndDiscardItsNativeDisk(t *testing.T) {
 	if _, err := h.executor.discardExportedBox(t.Context(), discard); err != nil {
 		t.Fatal(err)
 	}
-	if got := h.calls.snapshot(); got[len(got)-1] != "discard:"+testBoxId+":source-native" {
+	if got := h.calls.snapshot(); got[len(got)-1] != "discard:"+testBoxId+":source-native:"+ref.CheckpointID+":"+export.Id {
 		t.Fatal(got)
 	}
 	if _, err := h.executor.exportBox(t.Context(), export); err == nil {
@@ -533,6 +544,49 @@ func TestMigrationRollbackFencesExportThatHasNotArrived(t *testing.T) {
 	}
 	if _, err := h.executor.exportBox(t.Context(), job); err == nil {
 		t.Fatal("delayed export recreated the archive")
+	}
+}
+
+func TestMigrationRollbackReleasesSourceAfterArchiveCleanupWithoutReceipt(t *testing.T) {
+	h, _, _ := checkpointHarness(t)
+	ref := checkpoint.Reference{CheckpointID: uuid.NewString(), ExportJobID: uuid.NewString(), SourceBoxID: testBoxId, ArcPath: "gs://bucket/migrations/interrupted.boxlite"}
+	rollback := migrationJob(t, apiclient.JOBTYPE_ROLLBACK_EXPORT_BOX, ref)
+	h.store.removeErr = errors.New("cleanup interrupted")
+	if _, err := h.executor.rollbackExportBox(t.Context(), rollback); !errors.Is(err, h.store.removeErr) {
+		t.Fatalf("unexpected rollback result: %v", err)
+	}
+	h.store.removeErr = nil
+	if _, err := h.executor.rollbackExportBox(t.Context(), rollback); err != nil {
+		t.Fatal(err)
+	}
+	remove := "remove:" + ref.ArcPath
+	release := "release:" + testBoxId + ":" + ref.CheckpointID + ":" + ref.ExportJobID
+	if got := h.calls.snapshot(); !equalCalls(got, []string{remove, remove, release}) {
+		t.Fatalf("expected release for the matching operation only after cleanup, got %v", got)
+	}
+}
+
+func TestMigrationReplayRejectsUnprotectedSourceBeforeUpload(t *testing.T) {
+	h, b, _ := checkpointHarness(t)
+	ref := checkpoint.Reference{CheckpointID: uuid.NewString(), SourceBoxID: testBoxId, ArcPath: "gs://bucket/migrations/replayed.boxlite"}
+	job := migrationJob(t, apiclient.JOBTYPE_EXPORT_BOX, ref)
+	ref.ExportJobID = job.Id
+	artifacts := checkpoint.Artifacts{Root: h.executor.checkpointWorkDir}
+	_, err := artifacts.Export(t.Context(), ref, func(ctx context.Context, dir string) (checkpoint.CaptureResult, error) {
+		capture, err := b.ExportCheckpoint(ctx, testBoxId, dir, checkpoint.KindDisk)
+		capture.SourceNativeID = "original"
+		return capture, err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.guardErr = errors.New("source protection missing")
+	if _, err := h.executor.exportBox(t.Context(), job); !errors.Is(err, b.guardErr) || h.store.uploadedKey != "" {
+		t.Fatalf("unprotected replay reached upload: key=%q err=%v", h.store.uploadedKey, err)
+	}
+	want := "check:original:" + ref.CheckpointID + ":" + job.Id
+	if got := h.calls.snapshot(); !equalCalls(got, []string{"export:" + testBoxId, want}) {
+		t.Fatalf("wrong captured identity on replay: %v", got)
 	}
 }
 
