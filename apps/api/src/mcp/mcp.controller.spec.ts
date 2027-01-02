@@ -211,7 +211,8 @@ async function boot(): Promise<INestApplication> {
 
 async function rpc(app: INestApplication, body: object, headers: Record<string, string> = {}) {
   const server = app.getHttpServer()
-  const { port } = server.address() ?? (await new Promise((r) => server.listen(0, () => r(server.address()))))
+  const { port } =
+    server.address() ?? (await new Promise((r) => server.listen(0, '127.0.0.1', () => r(server.address()))))
   const response = await fetch(`http://127.0.0.1:${port}/mcp`, {
     method: 'POST',
     headers: {
@@ -252,7 +253,8 @@ function expectBoxToolHints(tools: { name: string; title?: string; annotations?:
 /** POSTs a raw body with the given headers. */
 async function post(app: INestApplication, path: string, body: string, headers: Record<string, string>) {
   const server = app.getHttpServer()
-  const { port } = server.address() ?? (await new Promise((r) => server.listen(0, () => r(server.address()))))
+  const { port } =
+    server.address() ?? (await new Promise((r) => server.listen(0, '127.0.0.1', () => r(server.address()))))
   const response = await fetch(`http://127.0.0.1:${port}${path}`, {
     method: 'POST',
     headers: { accept: 'application/json, text/event-stream', 'mcp-protocol-version': '2025-06-18', ...headers },
@@ -267,9 +269,11 @@ async function post(app: INestApplication, path: string, body: string, headers: 
  */
 async function postChunked(app: INestApplication, path: string, megabytes: number, headers: Record<string, string>) {
   const server = app.getHttpServer()
-  const { port } = server.address() ?? (await new Promise((r) => server.listen(0, () => r(server.address()))))
+  const { port } =
+    server.address() ?? (await new Promise((r) => server.listen(0, '127.0.0.1', () => r(server.address()))))
   return new Promise<number>((resolve, reject) => {
     const request = http.request({
+      host: '127.0.0.1',
       port,
       method: 'POST',
       path,
