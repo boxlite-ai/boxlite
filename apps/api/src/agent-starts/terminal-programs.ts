@@ -10,6 +10,9 @@ const muse = (cpu: string) =>
 const antigravity = (cpu: string) =>
   `https://storage.googleapis.com/antigravity-public/antigravity-cli/1.6.4-4620199824064512/linux-${cpu}/cli_linux_${cpu === 'arm' ? 'arm64' : 'x64'}.tar.gz`
 
+const copilot = (cpu: string) =>
+  `https://github.com/github/copilot-cli/releases/download/v1.0.129/copilot-linux-${cpu}.tar.gz`
+
 const DOWNLOADS = {
   claude: {
     account: 'claude',
@@ -46,6 +49,16 @@ const DOWNLOADS = {
       aarch64: [muse('aarch64'), 'ca1f71034563d1542d8a0d3a78cf1f2ecc1aa9342fa2976de66de3f04e102a13'],
     },
     file: 'raw',
+  },
+  copilot: {
+    name: 'GitHub Copilot',
+    account: 'copilot',
+    // The checksum of each archive in that release's SHA256SUMS.txt.
+    builds: {
+      x86_64: [copilot('x64'), 'b505a3226876543e5f24a20fe00916b80ece8d349a78e7ab6d37dcb368bddf87'],
+      aarch64: [copilot('arm64'), 'cf54443fc1a324fa72eb1a5a94f22f622252b54bf43af7c9d8e892f155ea6701'],
+    },
+    file: 'copilot',
   },
 } as const
 
@@ -96,7 +109,7 @@ fi
 case "$2" in
   package/*) tar -xzOf "$1.tgz" "$2" > "$1.part"; checksum=$(sha256sum < "$1.part") ;;
   antigravity) checksum=$(sha512sum < "$1.tgz") ;;
-  raw|pi) checksum=$(sha256sum < "$1.tgz") ;;
+  raw|pi|copilot) checksum=$(sha256sum < "$1.tgz") ;;
   *) exit 1 ;;
 esac
 [ "\${checksum%% *}" = "$sum" ] || { rm -f "$1.tgz" "$1.part"; echo "wrong checksum" >&2; exit 1; }
@@ -108,7 +121,7 @@ case "$2" in
     test -x "$1/pi"
     rm "$1.tgz"
     exit 0 ;;
-  antigravity) tar -xzOf "$1.tgz" antigravity > "$1.part" ;;
+  antigravity|copilot) tar -xzOf "$1.tgz" "$2" > "$1.part" ;;
   raw) mv "$1.tgz" "$1.part" ;;
 esac
 chmod 755 "$1.part"

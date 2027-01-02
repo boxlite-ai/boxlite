@@ -60,6 +60,7 @@ function makeWorker(boxIds = ['box-1']) {
     nextPollAt: async () => 0,
     publish: async (_lease: unknown, value: StopBatch) => {
       batch = value
+      return { exhausted: [], restored: [] }
     },
     pendingBatch: async () => batch,
     currentBatchId: async () => batch?.id,

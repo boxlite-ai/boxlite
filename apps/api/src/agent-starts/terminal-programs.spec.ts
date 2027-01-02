@@ -46,13 +46,13 @@ describe('the script that installs a terminal agent', () => {
   }
   const wrong = '0'.repeat(64)
 
-  it.each(['muse', 'gemini', 'pi'] as const)('checks %s before installing the native distribution', (agent) => {
+  it.each(['muse', 'gemini', 'copilot', 'pi'] as const)('checks %s before installing it', (agent) => {
     const [, file, x86, x86Sum, arm, armSum] = programArgs(agent)
     const algorithm = agent === 'gemini' ? 'sha512' : 'sha256'
     const archive = join(dir, 'build.tgz')
     if (agent === 'muse') writeFileSync(archive, PROGRAM)
     else {
-      const entry = agent === 'gemini' ? 'antigravity' : 'pi'
+      const entry = agent === 'gemini' ? 'antigravity' : agent
       if (agent === 'pi') {
         mkdirSync(join(dir, 'pi'))
         writeFileSync(join(dir, 'pi', 'helper'), 'bundled')

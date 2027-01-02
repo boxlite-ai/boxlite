@@ -136,6 +136,25 @@ probe covers `renameat2` and `mknodat`; ARM64 hardware coverage is unverified.
 ARM64 profiles omit `syncfs`: native virtio-fs is x86_64-only, and libkrun does
 not dispatch SYNCFS.
 
+##### Checking the bundled Bubblewrap
+
+BoxLite prefers a working `bwrap --version` on `PATH`. To test the bundled
+binary directly, run `make test:integration:bwrap` on Linux with the
+Bubblewrap submodule initialized, Meson, Ninja, libcap headers, `jq`,
+`util-linux` and `strace` with syscall injection support. The host must
+allow nested user namespaces, private proc mounts and tracing child
+processes. The test needs neither KVM nor a guest image.
+
+When a writable host directory contains `current -> real`, mounting that
+directory first exposes the link in the sandbox. Bubblewrap 0.12+ rejects
+a second mount onto `current` itself. Use the real child directory as the
+read-only source in this layout. A symlink used only as a source can still
+work when the sandbox destination is absent.
+
+The bundled build can fall back to remounting via `/proc/self/mountinfo`
+when `mount_setattr` returns `ENOSYS`. An outer policy returning `EPERM`
+instead causes the jailer's user namespace probe to fail before shim startup.
+
 ##### No-fork Linux spawn and atomic cgroup placement
 
 On Linux (`x86_64` and `aarch64`) with a Bubblewrap-only sandbox (or

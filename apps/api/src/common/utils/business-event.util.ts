@@ -12,6 +12,8 @@ export type BusinessEventName =
   | 'user.registration'
   | 'user.login'
   | 'org.active'
+  | 'org.balance_exhausted'
+  | 'org.balance_restored'
   | 'box.create'
   | 'box.start'
   | 'box.stop'

@@ -25,6 +25,7 @@ PHONY_TARGETS += test\:apps\:infra\:mdeploy test\:apps\:infra\:mstage
 PHONY_TARGETS += test\:integration\:c\:agents
 PHONY_TARGETS += test\:integration\:agent-sdk-parity
 PHONY_TARGETS += test\:integration\:lifecycle-race
+PHONY_TARGETS += test\:integration\:bwrap
 
 # Mirrors GitHub Actions strategy.fail-fast. Default false: aggregator
 # targets run every sub-suite even if an earlier one fails, then exit
@@ -135,6 +136,9 @@ test:
 
 test\:setup\:submodules:
 	@bash $(SCRIPT_DIR)/test/test-setup-submodules.sh
+
+test\:integration\:bwrap:
+	@bash "$(SCRIPT_DIR)/test/test-bwrap.sh"
 
 # Pinned BoxLite diagram skill validator. This suite is deterministic: it uses
 # local stand-ins for gh and Mermaid CLI while exercising the real parser,

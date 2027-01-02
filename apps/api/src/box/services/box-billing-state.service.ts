@@ -10,6 +10,7 @@ import { randomUUID } from 'node:crypto'
 import { QueryFailedError } from 'typeorm'
 import { Context } from '../../common/context/context'
 import { PlatformReason } from '../../common/context/platform-reason.enum'
+import { recordBusinessEvent } from '../../common/utils/business-event.util'
 import { TypedConfigService } from '../../config/typed-config.service'
 import { RedisLockLease, RedisLockProvider, withRedisLockLease } from '../common/redis-lock.provider'
 import { BOX_WARM_POOL_UNASSIGNED_ORGANIZATION } from '../constants/box.constants'
@@ -208,7 +209,15 @@ export class BoxBillingStateService implements BeforeApplicationShutdown, OnAppl
           else recovered.push(row.organizationId)
         }
       }
-      await this.snapshots.publish(lease, batch, recovered, this.nextPollAt)
+      const changes = await this.snapshots.publish(lease, batch, recovered, this.nextPollAt)
+      for (const [name, organizationIds] of [
+        ['org.balance_exhausted', changes.exhausted],
+        ['org.balance_restored', changes.restored],
+      ] as const) {
+        for (const organizationId of organizationIds) {
+          recordBusinessEvent({ name, outcome: 'success', correlationId: organizationId, organizationId })
+        }
+      }
       this.logger.log({
         event: 'billing_poll_completed',
         durationMs: this.nextPollAt - POLL_DELAY_MS - startedAt,
