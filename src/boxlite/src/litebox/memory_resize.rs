@@ -22,6 +22,7 @@ const RESIZE_TIMEOUT: Duration = Duration::from_secs(60);
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 struct MemorySample {
+    boot_mib: u32,
     requested_mib: u32,
     plugged_hotplug_mib: u32,
     retained_empty_mib: u32,
@@ -115,6 +116,7 @@ impl<'a> MemoryResize<'a> {
     ) -> BoxliteResult<MemorySample> {
         let (requested_mib, plugged_hotplug_mib, retained_empty_mib) = self.observe_vmm().await?;
         Ok(MemorySample {
+            boot_mib: self.boot_mib,
             requested_mib,
             plugged_hotplug_mib,
             retained_empty_mib,
@@ -125,6 +127,7 @@ impl<'a> MemoryResize<'a> {
     async fn observe(&self) -> BoxliteResult<MemorySample> {
         let (requested_mib, plugged_hotplug_mib, retained_empty_mib) = self.observe_vmm().await?;
         Ok(MemorySample {
+            boot_mib: self.boot_mib,
             requested_mib,
             plugged_hotplug_mib,
             retained_empty_mib,

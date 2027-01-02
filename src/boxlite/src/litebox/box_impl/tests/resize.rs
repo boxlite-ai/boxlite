@@ -1506,6 +1506,7 @@ async fn memory_resize_retries_without_double_publishing_and_rejects_unconverged
             "memory_mib": BOOT_MEMORY,
             "requested_memory_mib": BOOT_MEMORY,
             "plugged_hotplug_memory_mib": 0,
+            "boot_memory_mib": BOOT_MEMORY,
             "pending_memory_mib": 1024,
         })
     );
@@ -1532,10 +1533,8 @@ async fn memory_resize_retries_without_double_publishing_and_rejects_unconverged
     memory
         .managed_bytes
         .store(GUEST_BASELINE + (256 << 20), Ordering::SeqCst);
-    assert!(matches!(
-        fixture.bx.resize(grow).await,
-        Err(BoxliteError::InvalidState(_))
-    ));
+    let resumed = fixture.bx.resize(grow).await.unwrap();
+    assert_eq!(resumed.memory_mib, Some(1024));
     memory.status.lock().unwrap().retained_empty_mib = 0;
     memory
         .managed_bytes

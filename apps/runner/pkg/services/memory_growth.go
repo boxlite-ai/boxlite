@@ -4,6 +4,8 @@
 package services
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -28,12 +30,14 @@ const (
 	maxResizeBusyRetries   = 7
 	resizeHelloTimeout     = 5 * time.Second
 	resizeWriteTimeout     = 3 * time.Second
+	maxGuestFrameBytes     = 1 << 20
 )
 
 const resizeDatabaseBusyMessage = "SQLite connection is busy; retry the same target"
 
 var errDuplicateResizeRequest = errors.New("resize request_id is not strictly increasing")
 var errResizeQueueFull = errors.New("automatic memory resize queue is full")
+var errGuestFrameTooLarge = errors.New("guest memory resize frame exceeds the maximum size")
 
 type MemoryGrowthServerConfig struct {
 	Logger  *slog.Logger
@@ -197,12 +201,18 @@ func recoverableAcceptError(err error) bool {
 
 func (s *MemoryGrowthServer) serveGuest(ctx context.Context, conn net.Conn, boxID string) {
 	defer conn.Close()
-	decoder := json.NewDecoder(conn)
+	reader := bufio.NewReaderSize(conn, maxGuestFrameBytes+1)
 	if err := conn.SetReadDeadline(time.Now().Add(resizeHelloTimeout)); err != nil {
 		return
 	}
 	var hello guestMessage
-	if err := decoder.Decode(&hello); err != nil || hello.Type != "hello" {
+	if err := decodeGuestFrame(reader, &hello); err != nil {
+		if errors.Is(err, errGuestFrameTooLarge) {
+			s.log.WarnContext(ctx, "Guest memory resize hello frame exceeds size limit", "boxId", boxID)
+		}
+		return
+	}
+	if hello.Type != "hello" {
 		_ = writeGuestResponse(conn, nil, guestResponse{Type: "hello_ack", ErrorCode: "INVALID_HELLO", Error: "first message must be hello"})
 		return
 	}
@@ -237,9 +247,13 @@ func (s *MemoryGrowthServer) serveGuest(ctx context.Context, conn net.Conn, boxI
 
 	for {
 		var request guestMessage
-		if err := decoder.Decode(&request); err != nil {
+		if err := decodeGuestFrame(reader, &request); err != nil {
 			if errors.Is(err, io.EOF) || ctx.Err() != nil {
 				break
+			}
+			if errors.Is(err, errGuestFrameTooLarge) {
+				s.log.WarnContext(ctx, "Guest memory resize frame exceeds size limit", "boxId", session.boxID, "slotId", session.slotID)
+				return
 			}
 			s.log.WarnContext(ctx, "Guest memory growth session ended", "boxId", boxID, "error", err)
 			_ = writeGuestResponse(conn, session, guestResponse{Type: "result", ErrorCode: "INVALID_REQUEST", Error: "expected a valid expand or shrink request"})
@@ -279,6 +293,31 @@ func (s *MemoryGrowthServer) serveGuest(ctx context.Context, conn net.Conn, boxI
 			return
 		}
 	}
+}
+
+// decodeGuestFrame reads one newline-delimited JSON frame without allowing an
+// attacker to make the decoder buffer an unbounded value. The limit resets for
+// every frame, so a long-lived session can continue sending normal messages.
+func decodeGuestFrame(reader *bufio.Reader, value any) error {
+	var frame []byte
+	for {
+		chunk, err := reader.ReadSlice('\n')
+		frame = append(frame, chunk...)
+		if len(frame) > maxGuestFrameBytes {
+			return errGuestFrameTooLarge
+		}
+		if err == nil {
+			break
+		}
+		if errors.Is(err, bufio.ErrBufferFull) {
+			continue
+		}
+		if errors.Is(err, io.EOF) && len(bytes.TrimSpace(frame)) > 0 {
+			break
+		}
+		return err
+	}
+	return json.Unmarshal(bytes.TrimSpace(frame), value)
 }
 
 // Keep the Box slot until every accepted resize has finished, even on EOF.

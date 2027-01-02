@@ -218,7 +218,9 @@ func effectiveHostMemoryMiB(completedMiB int, resources boxlite.BoxResources) in
 	// Prefer boot plus the live plugged amount because MemoryMiB can remain at a
 	// larger completed value while a shrink is still converging.
 	if resources.BootMemoryMiB != nil && resources.PluggedHotplugMemoryMiB != nil {
-		return int(*resources.BootMemoryMiB) + int(*resources.PluggedHotplugMemoryMiB)
+		plugged := int(*resources.PluggedHotplugMemoryMiB)
+		plugged = ((plugged + memoryAlignmentMiB - 1) / memoryAlignmentMiB) * memoryAlignmentMiB
+		return int(*resources.BootMemoryMiB) + plugged
 	}
 	for _, value := range []*uint32{resources.MemoryMiB, resources.PluggedHotplugMemoryMiB} {
 		if value != nil && int(*value) > completedMiB {

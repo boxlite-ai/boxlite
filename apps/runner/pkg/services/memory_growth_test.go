@@ -399,6 +399,22 @@ func TestGuestVSOCKAcceptsFramesLargerThanSixteenKiB(t *testing.T) {
 	<-done
 }
 
+func TestGuestFrameLimitRejectsOversizedHello(t *testing.T) {
+	frame := `{"type":"hello","padding":"` + strings.Repeat("x", maxGuestFrameBytes) + `"}`
+	var hello guestMessage
+	if err := decodeGuestFrame(bufio.NewReader(strings.NewReader(frame)), &hello); !errors.Is(err, errGuestFrameTooLarge) {
+		t.Fatalf("oversized hello error = %v, want %v", err, errGuestFrameTooLarge)
+	}
+}
+
+func TestGuestFrameLimitRejectsOversizedResizeRequest(t *testing.T) {
+	frame := `{"type":"expand","request_id":1,"base_memory_mib":1024,"target_memory_mib":2048,"padding":"` + strings.Repeat("x", maxGuestFrameBytes) + `"}`
+	var request guestMessage
+	if err := decodeGuestFrame(bufio.NewReader(strings.NewReader(frame)), &request); !errors.Is(err, errGuestFrameTooLarge) {
+		t.Fatalf("oversized resize error = %v, want %v", err, errGuestFrameTooLarge)
+	}
+}
+
 func TestGuestVSOCKRejectsDuplicateRequestID(t *testing.T) {
 	runtime := &memoryGrowthRuntimeStub{info: sdkboxlite.BoxInfo{MemoryMiB: 2048}}
 	server := NewMemoryGrowthServer(MemoryGrowthServerConfig{Boxlite: runtime})
