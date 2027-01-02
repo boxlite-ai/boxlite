@@ -122,6 +122,7 @@ struct ResizeRequests {
     superseded_through: u64,
     waiting_for_shrink_ack: Option<u64>,
     shrink_targets: HashMap<u64, u64>,
+    shrink_bases: HashMap<u64, u64>,
     growth_targets: HashMap<u64, u64>,
     growth_timing: HashMap<u64, PendingExpansionTiming>,
 }
@@ -163,6 +164,7 @@ impl ResizeRequests {
         let current = id > self.superseded_through;
         if response.r#type == "result" {
             if let Some(target_mib) = self.shrink_targets.remove(&id) {
+                let base_mib = self.shrink_bases.remove(&id).unwrap_or_default();
                 if current && matches!(demand.timer, ResizeTimer::Shrinking(_)) {
                     if !response.ok {
                         if is_guest_side_error(&response.error_code) {
@@ -185,6 +187,21 @@ impl ResizeRequests {
                                 "runner memory shrink failed; retaining accumulated target"
                             );
                         }
+                    } else if base_mib > 0 && response.memory_mib >= base_mib {
+                        // A successful result can still make no progress when
+                        // the target is below the next removable hotplug block.
+                        // Stop this shrink target instead of sending it again
+                        // on every 5 ms tick.
+                        demand.shrink_target = None;
+                        demand.timer = ResizeTimer::Idle;
+                        demand.retry = ResizeRetry::default();
+                        warn!(
+                            request_id = id,
+                            target_mib,
+                            base_mib,
+                            returned_memory_mib = response.memory_mib,
+                            "runner shrink completed without reclaiming memory"
+                        );
                     } else if target_mib == demand.min_memory_mib
                         && response.memory_mib > 0
                         && response.memory_mib <= target_mib
@@ -666,6 +683,7 @@ async fn run_session(demand: &mut ResizeDemand) -> Result<(), String> {
                         }
                         requests.waiting_for_shrink_ack = Some(id);
                         requests.shrink_targets.insert(id, target_mib);
+                        requests.shrink_bases.insert(id, current_mib);
                         debug!(
                             request_id = id,
                             current_mib,
@@ -1260,6 +1278,29 @@ mod tests {
         result.memory_mib = 3942;
         requests.handle_response(&mut demand, &result);
         assert!(matches!(demand.timer, ResizeTimer::Idle));
+    }
+
+    #[tokio::test]
+    async fn successful_shrink_without_capacity_progress_stops_the_timer() {
+        let mut demand = ResizeDemand {
+            min_memory_mib: 2048,
+            timer: ResizeTimer::Shrinking(resize_interval(SHRINK_SAMPLE_INTERVAL)),
+            shrink_target: Some(2560),
+            ..Default::default()
+        };
+        let mut requests = ResizeRequests::default();
+        let id = requests.next_id();
+        requests.shrink_targets.insert(id, 2560);
+        requests.shrink_bases.insert(id, 3008);
+        requests.waiting_for_shrink_ack = Some(id);
+        let mut result = response("result", id, true);
+        result.memory_mib = 3008;
+
+        requests.handle_response(&mut demand, &result);
+
+        assert!(matches!(demand.timer, ResizeTimer::Idle));
+        assert_eq!(demand.shrink_target, None);
+        assert!(requests.shrink_bases.is_empty());
     }
 
     #[tokio::test]

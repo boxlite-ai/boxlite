@@ -162,10 +162,11 @@ func matchesMemoryResizePeer(ctx context.Context, info *boxlite.BoxInfo) bool {
 // The SDK reports configured RAM in Info and usable RAM in guest metrics.
 // Never use a guest total as the base of the VMM's hotplug grid.
 type memorySnapshot struct {
-	box     *boxlite.Box
-	hostMiB int
-	guest   boxlite.BoxInfo
-	metrics *boxlite.BoxMetrics
+	box            *boxlite.Box
+	hostMiB        int
+	pendingHostMiB int
+	guest          boxlite.BoxInfo
+	metrics        *boxlite.BoxMetrics
 }
 
 func (c *Client) memorySnapshot(ctx context.Context, boxID string) (memorySnapshot, error) {
@@ -201,23 +202,34 @@ func (c *Client) memorySnapshot(ctx context.Context, boxID string) (memorySnapsh
 		return memorySnapshot{}, fmt.Errorf("read Box %s live resize state: %w", boxID, err)
 	}
 	hostMiB = effectiveHostMemoryMiB(hostMiB, resources)
-	snapshot := memorySnapshot{box: bx, hostMiB: hostMiB, guest: *info, metrics: metrics}
+	snapshot := memorySnapshot{
+		box:            bx,
+		hostMiB:        hostMiB,
+		pendingHostMiB: pendingHostMemoryMiB(resources),
+		guest:          *info,
+		metrics:        metrics,
+	}
 	snapshot.guest.MemoryMiB = int((metrics.MemoryTotalBytes + mib - 1) / mib)
 	return snapshot, nil
 }
 
 func effectiveHostMemoryMiB(completedMiB int, resources boxlite.BoxResources) int {
-	for _, value := range []*uint32{
-		resources.MemoryMiB,
-		resources.RequestedMemoryMiB,
-		resources.PluggedHotplugMemoryMiB,
-		resources.PendingMemoryMiB,
-	} {
+	for _, value := range []*uint32{resources.MemoryMiB, resources.PluggedHotplugMemoryMiB} {
 		if value != nil && int(*value) > completedMiB {
 			completedMiB = int(*value)
 		}
 	}
 	return completedMiB
+}
+
+func pendingHostMemoryMiB(resources boxlite.BoxResources) int {
+	pendingMiB := 0
+	for _, value := range []*uint32{resources.RequestedMemoryMiB, resources.PendingMemoryMiB} {
+		if value != nil && int(*value) > pendingMiB {
+			pendingMiB = int(*value)
+		}
+	}
+	return pendingMiB
 }
 
 // MemoryGrowthResult carries the live guest baseline for post-resize state
@@ -244,7 +256,13 @@ func (c *Client) GrowMemoryTo(ctx context.Context, boxID string, targetMiB, retr
 	result := MemoryGrowthResult{BeforeMiB: before.guest.MemoryMiB, MemoryMiB: before.guest.MemoryMiB}
 	target := retryHostMiB
 	if target == 0 {
-		if targetMiB <= before.guest.MemoryMiB {
+		target = growthAllocationMiB(before.hostMiB, before.guest.MemoryMiB, targetMiB)
+		// A requested or pending VMM target is already in flight. Reconcile it
+		// instead of adding the same guest delta on top of that target.
+		if before.pendingHostMiB > target {
+			target = before.pendingHostMiB
+		}
+		if target <= before.hostMiB {
 			// An equal-or-smaller Guest target can still have a pending native
 			// operation from an earlier request. Reconcile the current host target
 			// so a completion-save failure does not leave native work outstanding.
@@ -254,10 +272,6 @@ func (c *Client) GrowMemoryTo(ctx context.Context, boxID string, targetMiB, retr
 				result.RetryHostMiB = before.hostMiB
 			}
 			return result, resizeErr
-		}
-		target = growthAllocationMiB(before.hostMiB, before.guest.MemoryMiB, targetMiB)
-		if target <= before.hostMiB {
-			return result, ErrMemoryCapacityReached
 		}
 	} else if target < before.hostMiB {
 		// Another resize has already exceeded our pending target.

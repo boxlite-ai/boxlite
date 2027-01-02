@@ -91,6 +91,33 @@ func TestEffectiveHostMemoryKeepsLiveResizeTargetAfterSaveRetry(t *testing.T) {
 	}
 }
 
+func TestPendingHostMemoryIsNotAddedTwiceToGrowthTarget(t *testing.T) {
+	requested := uint32(6272)
+	pending := uint32(6272)
+	completed := uint32(4096)
+	resources := sdk.BoxResources{
+		MemoryMiB:          &completed,
+		RequestedMemoryMiB: &requested,
+		PendingMemoryMiB:   &pending,
+	}
+	actual := effectiveHostMemoryMiB(int(completed), resources)
+	if actual != int(completed) {
+		t.Fatalf("actual host memory = %d MiB, want completed allocation %d MiB", actual, completed)
+	}
+	if got := pendingHostMemoryMiB(resources); got != int(pending) {
+		t.Fatalf("pending host memory = %d MiB, want %d MiB", got, pending)
+	}
+	desired := growthAllocationMiB(actual, 3989, 6144)
+	if desired != int(pending) {
+		t.Fatalf("desired host target = %d MiB, want pending target %d MiB", desired, pending)
+	}
+	// A retry must keep the existing pending target instead of adding the
+	// guest-side gap to it a second time.
+	if got := growthAllocationMiB(int(pending), 3989, 6144); got == int(pending) {
+		t.Fatal("growth calculation alone must not be used with a pending baseline")
+	}
+}
+
 func TestMemoryResizePeerRejectsReplacementOrRestart(t *testing.T) {
 	info := sdk.BoxInfo{ID: "native-id", Name: "box-1", Running: true, PID: 42, StartedAt: time.Now()}
 	ctx := WithMemoryResizePeer(t.Context(), info)
