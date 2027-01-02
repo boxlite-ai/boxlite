@@ -144,6 +144,12 @@ pub fn cgroup_path(box_id: &str) -> PathBuf {
     get_cgroup_base().join(BOXLITE_CGROUP).join(box_id)
 }
 
+// Serialize cgroup replacement and reap. A stopped async operation can be
+// cancelled after its blocking worker is spawned, so a later start must not
+// recreate the same Box path between the worker's identity check and kill.
+static CGROUP_LIFECYCLE: LazyLock<parking_lot::Mutex<()>> =
+    LazyLock::new(|| parking_lot::Mutex::new(()));
+
 #[cfg(unix)]
 type CgroupIdentity = (u64, u64);
 
@@ -224,6 +230,7 @@ fn try_kill_cgroup_file(kill_file: &Path) -> io::Result<bool> {
 /// the jailer's [`super::try_reap_box`] facade. Layers above the jailer (box,
 /// runtime) reap by box semantics and never name cgroups.
 pub(super) fn try_kill_cgroup(box_id: &BoxID) -> io::Result<bool> {
+    let _lifecycle = CGROUP_LIFECYCLE.lock();
     try_kill_cgroup_with_timeout(box_id, CGROUP_REAP_MAX_WAIT)
 }
 
@@ -320,6 +327,10 @@ pub(super) async fn kill_cgroup_async(box_id: &BoxID, timeout: std::time::Durati
     };
     match tokio::task::spawn_blocking(move || match cgroup_identity(&cgroup_dir) {
         Ok(identity) if identity == expected => {
+            let _lifecycle = CGROUP_LIFECYCLE.lock();
+            if cgroup_identity(&cgroup_dir).ok() != Some(expected) {
+                return false;
+            }
             try_kill_cgroup_path_with_timeout(&cgroup_dir, timeout).unwrap_or(false)
         }
         Ok(_) => {
@@ -447,6 +458,7 @@ pub(crate) fn setup_cgroup_for_sandbox(
     box_id: &str,
     config: &CgroupConfig,
 ) -> Result<PathBuf, CgroupSetupError> {
+    let _lifecycle = CGROUP_LIFECYCLE.lock();
     let (boxlite_cgroup, box_cgroup) = prepare_cgroup_setup(box_id)?;
     let mut generation = Some(ensure_delegation_for_setup(
         &DELEGATION,
@@ -464,6 +476,7 @@ pub(crate) async fn setup_cgroup_for_sandbox_async(
     box_id: &str,
     config: &CgroupConfig,
 ) -> Result<PathBuf, CgroupSetupError> {
+    let _lifecycle = CGROUP_LIFECYCLE.lock();
     let (boxlite_cgroup, box_cgroup) = prepare_cgroup_setup(box_id)?;
     let mut generation = Some(ensure_delegation_for_setup(
         &DELEGATION,
