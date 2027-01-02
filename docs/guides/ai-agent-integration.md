@@ -454,6 +454,8 @@ options = boxlite.BoxOptions(
 | `exec` + base64 | Either | Small inline data | ~1 MB (shell limit) |
 | Volume mounts | Both | Shared datasets, config | No limit |
 
+On Linux x86_64, the [number of volumes per box](./volumes.md#volume-limit-on-linux-x86_64) is limited.
+
 ### copy_in / copy_out
 
 ```python

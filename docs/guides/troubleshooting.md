@@ -111,6 +111,9 @@ RUST_LOG=debug python script.py
    sudo usermod -aG kvm $USER
    ```
 
+6. **Check the number of volumes:** on Linux x86_64, `IrqsExhausted` in the shim's stderr means the
+   box has too many. See [Volume limit on Linux x86_64](./volumes.md#volume-limit-on-linux-x86_64).
+
 ## Ubuntu 24.04: "Timeout waiting for guest ready" / box only starts with sudo
 
 **Symptom:** Box creation fails with "Timeout waiting for guest ready (30s)"
