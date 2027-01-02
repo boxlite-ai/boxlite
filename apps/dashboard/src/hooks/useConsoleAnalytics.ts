@@ -102,11 +102,10 @@ export function useConsoleAnalytics(organizationId: string, enabledFrom: string 
         target instanceof HTMLAnchorElement && target.origin === window.location.origin
           ? consolePage(target.pathname)
           : undefined
-      send('console_control_click', new Date(), {
-        control,
-        ...(action && consoleActions.includes(action) && { action }),
-        destination,
-      })
+      const named = action && consoleActions.includes(action)
+      // A control type alone cannot answer a question about the product.
+      if (!named && !destination) return
+      send('console_control_click', new Date(), { control, ...(named && { action }), destination })
     }
     const record = (event: Event) => {
       const { detail } = event as CustomEvent<ExplicitInteraction>

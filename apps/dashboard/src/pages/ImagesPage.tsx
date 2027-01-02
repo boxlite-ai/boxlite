@@ -6,11 +6,11 @@
 import { TabIcon } from '@/components/ui/TabIcon'
 import { ImageCatalog } from '@/components/images/ImageCatalog'
 import { RegistriesPanel } from '@/components/images/RegistriesPanel'
-import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
+import { TabsNav, TabsNavLink } from '@/components/ui/tabs'
 import { RoutePath } from '@/enums/RoutePath'
 import { BOXLITE_CUSTOM_IMAGE_DOCS_URL } from '@/constants/ExternalLinks'
 import React, { useState } from 'react'
-import { Link, useLocation, useNavigate } from 'react-router-dom'
+import { Link, useLocation } from 'react-router-dom'
 import { usePageTitle } from '@/hooks/usePageTitle'
 
 export type ImagesTab = 'images' | 'registries'
@@ -20,22 +20,16 @@ export type ImagesTab = 'images' | 'registries'
  *
  * The two are one page with two tabs: a reader who needs a private image is
  * already here, and the API nests registries under images the same way. Each
- * tab is a route, so a box's pull error can link straight to the second one.
+ * tab links to its own route, so it opens in a new browser tab and a box's pull
+ * error can point straight to the second one.
  */
 const Images: React.FC<{ tab: ImagesTab }> = ({ tab }) => {
   usePageTitle(tab === 'registries' ? 'Private registries' : 'Images')
-  const navigate = useNavigate()
   const { search } = useLocation()
   const [showImageHelp, setShowImageHelp] = useState(false)
 
   return (
-    <Tabs
-      className="page-container resource-inventory gap-0"
-      value={tab}
-      onValueChange={(value) =>
-        navigate(value === 'registries' ? `${RoutePath.IMAGE_REGISTRIES}${search}` : RoutePath.IMAGES)
-      }
-    >
+    <div className="page-container resource-inventory">
       <header className="resource-page-header">
         <h1 className="resource-title">Images</h1>
         {tab === 'images' && (
@@ -49,16 +43,20 @@ const Images: React.FC<{ tab: ImagesTab }> = ({ tab }) => {
             How to add an image {showImageHelp ? '−' : '+'}
           </button>
         )}
-        <TabsList variant="underline" aria-label="Image views" className="w-full">
-          <TabsTrigger value="images">
-            <TabIcon name="images" />
-            Images
-          </TabsTrigger>
-          <TabsTrigger value="registries">
-            <TabIcon name="registries" />
-            Private registries
-          </TabsTrigger>
-        </TabsList>
+        <TabsNav aria-label="Image views">
+          <TabsNavLink active={tab === 'images'} asChild>
+            <Link to={RoutePath.IMAGES}>
+              <TabIcon name="images" />
+              Images
+            </Link>
+          </TabsNavLink>
+          <TabsNavLink active={tab === 'registries'} asChild>
+            <Link to={`${RoutePath.IMAGE_REGISTRIES}${search}`}>
+              <TabIcon name="registries" />
+              Private registries
+            </Link>
+          </TabsNavLink>
+        </TabsNav>
       </header>
 
       {tab === 'images' && (
@@ -95,10 +93,8 @@ const Images: React.FC<{ tab: ImagesTab }> = ({ tab }) => {
         </div>
       )}
 
-      <TabsContent value={tab} className="flex min-h-0 flex-col" tabIndex={-1}>
-        {tab === 'images' ? <ImageCatalog /> : <RegistriesPanel />}
-      </TabsContent>
-    </Tabs>
+      <div className="flex min-h-0 flex-1 flex-col">{tab === 'images' ? <ImageCatalog /> : <RegistriesPanel />}</div>
+    </div>
   )
 }
 

@@ -64,7 +64,7 @@ databaseSuite('Account facts on delivered analytics events', () => {
     await db.query(`CREATE TABLE "user" (id varchar PRIMARY KEY, email varchar DEFAULT '', name varchar DEFAULT '',
       "emailVerified" boolean DEFAULT false, "createdAt" timestamptz DEFAULT now())`)
     await db.query(`CREATE TABLE organization (id uuid PRIMARY KEY, "createdBy" varchar, name varchar DEFAULT 'Acme',
-      "createdAt" timestamptz DEFAULT '2026-01-01T00:00:00Z')`)
+      "createdAt" timestamptz DEFAULT '2026-01-01T00:00:00Z', onboarding jsonb)`)
     await db.query(`CREATE TABLE organization_user ("organizationId" uuid, "userId" varchar,
       role varchar DEFAULT 'member', "isDefaultForUser" boolean DEFAULT false)`)
     const runner = db.createQueryRunner()
@@ -218,6 +218,38 @@ databaseSuite('Account facts on delivered analytics events', () => {
     await redis.del(organizationFactsKey(org))
     await active()
     expect(organizationFacts()).toEqual([facts, { ...facts, name: 'Acme Labs', is_default_for_creator: true }])
+  })
+
+  it('sends a saved use case without its note, and omits the property when none is saved', async () => {
+    await active()
+    expect(organizationFacts()[0]).not.toHaveProperty('use_case')
+    await redis.del(organizationFactsKey(org))
+    const answer = { useCase: 'coding-agent', note: 'private-note', submittedBy: 'creator', submittedAt: 'now' }
+    await db.query('UPDATE organization SET onboarding = $2 WHERE id = $1', [org, answer])
+    try {
+      await active()
+      expect(organizationFacts()[1]).toMatchObject({ use_case: 'coding-agent' })
+      expect(JSON.stringify(received)).not.toContain('private-note')
+    } finally {
+      await db.query('UPDATE organization SET onboarding = NULL WHERE id = $1', [org])
+    }
+  })
+
+  it.each([ana, 'creator'])('sends no saved use case while %s has usage analytics off', async (person) => {
+    await consent.setPreference(person, 'usage', false)
+    analytics.groupIdentify({ groupType: 'organization', groupKey: org, properties: { use_case: 'coding-agent' } }, [
+      ana,
+    ])
+    await Promise.all(analytics['pending'])
+    expect(received).toHaveLength(0)
+  })
+
+  it('sends nothing for an organization that no longer exists, and does not use up its window', async () => {
+    const deleted = randomUUID()
+    const deliver = jest.fn(async () => true)
+    await new AccountFactsService(db, redis, consent).identifyOrganization(deleted, deliver)
+    expect(deliver).not.toHaveBeenCalled()
+    expect(await redis.exists(organizationFactsKey(deleted))).toBe(0)
   })
 
   it('names the organization again after PostHog refuses it', async () => {

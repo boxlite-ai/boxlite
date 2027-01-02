@@ -7,6 +7,7 @@ import { StopBatch, COLLECTION_LOCK, STOP_LOCK } from './billing-snapshots'
 import { SCHEDULE_CRON_OPTIONS } from '@nestjs/schedule/dist/schedule.constants'
 import { QueryFailedError } from 'typeorm'
 import { Context } from '../../common/context/context'
+import { subscribeBusinessEvents } from '../../common/utils/business-event.util'
 import { PlatformReason } from '../../common/context/platform-reason.enum'
 import { BOX_WARM_POOL_UNASSIGNED_ORGANIZATION } from '../constants/box.constants'
 import { RedisLockProvider } from '../common/redis-lock.provider'
@@ -58,6 +59,7 @@ function makeService(
     admission: jest.fn().mockResolvedValue(null),
     publish: jest.fn(async (_lease, published: StopBatch) => {
       batch = published
+      return { exhausted: [] as string[], restored: [] as string[] }
     }),
     pendingBatch: jest.fn(async () => (batch?.id === completed ? null : batch)),
     currentBatchId: jest.fn(async () => batch?.id),
@@ -126,6 +128,26 @@ describe('BoxBillingStateService', () => {
     )
     expect(harness.boxes.findRunningForStop).toHaveBeenCalledTimes(1)
     expect(harness.boxService.stop).toHaveBeenCalledTimes(2)
+  })
+
+  it('records balance changes only after they are published', async () => {
+    const harness = makeService([])
+    const events: Readonly<Record<string, string>>[] = []
+    const dispose = subscribeBusinessEvents((event) => events.push(event))
+    try {
+      harness.snapshots.publish.mockRejectedValueOnce(new Error('lock lost'))
+      await harness.cycle()
+      expect(events).toEqual([])
+      harness.snapshots.publish.mockResolvedValueOnce({ exhausted: ['org-1'], restored: ['org-2'] })
+      await harness.cycle()
+      expect(events.map((event) => [event['event.name'], event['event.outcome'], event['organization.id']])).toEqual([
+        ['org.balance_exhausted', 'success', 'org-1'],
+        ['org.balance_restored', 'success', 'org-2'],
+      ])
+      expect(JSON.stringify(events)).not.toContain('NEGATIVE')
+    } finally {
+      dispose()
+    }
   })
 
   it('does no work without a configured URL', async () => {

@@ -28,6 +28,11 @@ export interface StopBatch {
   negative: [organizationId: string, evaluatedAt: string][]
 }
 
+export interface BalanceChanges {
+  exhausted: string[]
+  restored: string[]
+}
+
 @Injectable()
 export class BillingSnapshots {
   constructor(@InjectRedis() private readonly redis: Redis) {}
@@ -56,7 +61,13 @@ export class BillingSnapshots {
     return { version: actualVersion, publishedAt, negativeOrganizationIds: ids }
   }
 
-  async publish(lease: RedisLockLease, batch: StopBatch, recovered: string[], nextPollAt: number): Promise<void> {
+  /** The first snapshot has nothing to compare with, so it reports no change. */
+  async publish(
+    lease: RedisLockLease,
+    batch: StopBatch,
+    recovered: string[],
+    nextPollAt: number,
+  ): Promise<BalanceChanges> {
     const previous = await this.admission()
     const oldIds = previous && previous !== 'unchanged' ? previous.negativeOrganizationIds : []
     const ids = new Set(oldIds)
@@ -68,12 +79,16 @@ export class BillingSnapshots {
       batchId: batch.id,
       batch: JSON.stringify(batch),
     }
-    if (!previous || ids.size !== oldIds.length || oldIds.some((id) => !ids.has(id))) {
+    const known = new Set(oldIds)
+    const exhausted = [...ids].filter((id) => !known.has(id))
+    const restored = oldIds.filter((id) => !ids.has(id))
+    if (!previous || exhausted.length || restored.length) {
       fields.version = randomUUID()
       fields.publishedAt = new Date().toISOString()
       fields.negativeOrganizationIds = JSON.stringify([...ids])
     }
     await lease.publish(fields)
+    return previous ? { exhausted, restored } : { exhausted: [], restored: [] }
   }
 
   async pendingBatch(): Promise<StopBatch | null> {

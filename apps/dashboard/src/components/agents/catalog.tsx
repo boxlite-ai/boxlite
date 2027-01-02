@@ -6,6 +6,7 @@ import {
   BedrockMark,
   ClaudeMark,
   CodexMark,
+  CopilotMark,
   FoundryMark,
   GoogleMark,
   GrokMark,
@@ -14,7 +15,7 @@ import {
   OpenRouterMark,
   PiMark,
 } from '@/assets/AgentLogos'
-import { Cpu, Github, Globe } from '@/components/ui/icon'
+import { Cpu, Globe } from '@/components/ui/icon'
 
 export type Mark = ComponentType<{ className?: string; 'aria-hidden'?: true }>
 const OpenCodeMark: Mark = ({ className }) => (
@@ -165,7 +166,7 @@ const PROVIDERS: Record<string, Provider> = {
   claude: { name: 'Claude subscription', short: 'Claude', Mark: ClaudeMark, use: 'Claude Code' },
   google: { name: 'Google subscription', short: 'Google', Mark: GoogleMark, use: 'Antigravity' },
   'muse-plan': { name: 'Muse subscription', short: 'Muse', Mark: MetaMark, use: 'Muse Code' },
-  copilot: { name: 'GitHub Copilot subscription', short: 'GitHub Copilot', Mark: Github, use: 'OpenCode' },
+  copilot: { name: 'GitHub Copilot subscription', short: 'GitHub Copilot', Mark: CopilotMark, use: 'GitHub Copilot' },
 }
 export const provider = (id: string, name = id): Provider =>
   PROVIDERS[id] ?? { name, short: name, Mark: Cpu, use: 'OpenCode' }
@@ -183,7 +184,7 @@ export const HARNESSES: Record<string, Harness> = {
   opencode: {
     name: 'OpenCode',
     Mark: OpenCodeMark,
-    accounts: ['chatgpt', 'openai', ...Object.keys(KEYS).filter((id) => id !== 'grok-build'), 'copilot', 'local'],
+    accounts: ['chatgpt', 'openai', ...Object.keys(KEYS).filter((id) => id !== 'grok-build'), 'local'],
     queues: true,
   },
   codex: {
@@ -201,6 +202,7 @@ export const HARNESSES: Record<string, Harness> = {
   pi: { name: 'Pi', Mark: PiMark, accounts: [], queues: false },
   gemini: { name: 'Gemini', Mark: GoogleMark, accounts: ['google'], queues: false },
   muse: { name: 'Muse Code', Mark: MetaMark, accounts: ['muse-plan'], queues: false },
+  copilot: { name: 'GitHub Copilot', Mark: CopilotMark, accounts: ['copilot'], queues: false },
   'grok-build': { name: 'Grok Build', Mark: GrokMark, accounts: ['grok-build'], queues: false },
 }
 export const harness = (id: string): Harness => HARNESSES[id] ?? { name: id, Mark: Cpu, accounts: [], queues: false }

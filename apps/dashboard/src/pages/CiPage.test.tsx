@@ -127,9 +127,12 @@ describe('CI page', () => {
       await screen.findByRole('button', { name: action })
     })
   }
+  const tab = (name: string) => screen.getByRole('link', { name })
+  const openTab = () => document.querySelector('nav[aria-label="CI views"] a[aria-current="page"]')
+  const panel = () => document.querySelector('nav[aria-label="CI views"]')!.nextElementSibling!
   async function expectRunnerPanel(message: string) {
     await act(async () => {
-      await vi.waitFor(() => expect(screen.getByRole('tabpanel').textContent).toContain(message))
+      await vi.waitFor(() => expect(panel().textContent).toContain(message))
     })
   }
   async function openEmptyRunners(message: string) {
@@ -172,7 +175,7 @@ describe('CI page', () => {
         unavailable: 'Hosted CI is unavailable',
       }
       await openEmptyRunners(messages[state as keyof typeof messages])
-      const body = screen.getByRole('tabpanel')
+      const body = panel()
       expect(body.querySelectorAll('h2, h3')).toHaveLength(state === 'disconnected' ? 2 : 1)
       expect(body.textContent).not.toContain('removed after completion')
       expect(body.textContent).not.toContain('Set up a job')
@@ -239,18 +242,18 @@ describe('CI page', () => {
     expect(mocks.api.getCiRunners).toHaveBeenCalledTimes(attempts + 1)
     expect(document.querySelector('tbody')?.textContent).toContain(runner.name)
   })
-  it('keeps both CI tabs visible and associates the selected tab with its panel', async () => {
+  it('links both CI tabs and marks the open one as the current page', async () => {
     await render()
-    const tabs = [...document.querySelectorAll('[role="tab"]')]
-    expect(tabs.map((tab) => tab.textContent)).toEqual(['Runners', 'GitHub connections'])
-    const selected = document.querySelector('[role="tab"][aria-selected="true"]')!
-    expect(document.getElementById(selected.getAttribute('aria-controls')!)?.textContent).toContain(runner.name)
+    expect(tab('Runners').getAttribute('href')).toBe('/dashboard/ci')
+    expect(tab('GitHub connections').getAttribute('href')).toBe('/dashboard/ci/connects')
+    expect(openTab()?.textContent).toBe('Runners')
+    expect(panel().textContent).toContain(runner.name)
     expect(document.querySelector('h1')?.textContent).toBe('CI')
   })
   it('omits table headings for a confirmed empty runner inventory', async () => {
     await openEmptyRunners('Configure a workflow')
     expect(document.body.textContent).toContain('No active runners')
-    expect(document.querySelector('[role="tabpanel"][data-state="active"]')?.querySelectorAll('h2, h3')).toHaveLength(1)
+    expect(panel().querySelectorAll('h2, h3')).toHaveLength(1)
     expect(
       [...document.querySelectorAll('button')].filter((button) => button.textContent === 'Copy runs-on'),
     ).toHaveLength(1)
@@ -467,19 +470,17 @@ describe('CI page', () => {
     expect(document.body.textContent).toContain('CI slots 2 / 5')
     expect(mocks.api.getCiRunners).toHaveBeenCalledWith('account-a', 1, 25, undefined, expect.any(AbortSignal))
     expect([...document.querySelectorAll('button')].some((button) => button.textContent === 'Refresh')).toBe(false)
-    const tab = [...document.querySelectorAll('[role="tab"]')].find(
-      (item) => item.textContent === 'GitHub connections',
-    )!
-    await act(async () => tab.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, button: 0 })))
+    await act(async () => tab('GitHub connections').click())
     await act(async () => {
       await new Promise((resolve) => setTimeout(resolve, 20))
     })
     expect(document.querySelector('output')?.textContent).toBe('/dashboard/ci/connects')
     expect(document.querySelector('tbody')?.textContent).toContain('alice')
     expect([...document.querySelectorAll('button')].some((button) => button.textContent === 'Refresh')).toBe(false)
-    expect(document.querySelector('[role="tab"][aria-selected="true"]')?.textContent).toBe('GitHub connections')
-    const runnersTab = document.querySelector('[role="tab"][data-state="inactive"]')!
-    await act(async () => runnersTab.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, button: 0 })))
+    expect(openTab()?.textContent).toBe('GitHub connections')
+    await act(async () => tab('Runners').click())
+    expect(document.querySelector('output')?.textContent).toBe('/dashboard/ci')
+    expect(openTab()?.textContent).toBe('Runners')
     expect(document.querySelector('h1')?.textContent).toBe('CI')
   })
   it('lets organization members inspect runners without connection-management actions', async () => {
@@ -524,10 +525,7 @@ describe('CI page', () => {
     })
     expect(document.body.textContent).toContain('No active runners')
     emit('box.desired-state.updated')
-    const tab = [...document.querySelectorAll('[role="tab"]')].find(
-      (item) => item.textContent === 'GitHub connections',
-    )!
-    await act(async () => tab.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, button: 0 })))
+    await act(async () => tab('GitHub connections').click())
     expect(mocks.events.size).toBe(0)
     await act(async () => {
       await vi.advanceTimersByTimeAsync(500)
@@ -541,9 +539,8 @@ describe('CI page', () => {
       await render()
       vi.useFakeTimers()
       const switchTab = async () => {
-        const tab = document.querySelector('[role="tab"][data-state="inactive"]')
-        if (!tab) throw Error('Missing inactive CI tab')
-        await act(async () => tab.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, button: 0 })))
+        const other = openTab()?.textContent === 'Runners' ? 'GitHub connections' : 'Runners'
+        await act(async () => tab(other).click())
       }
       await switchTab()
       await switchTab()

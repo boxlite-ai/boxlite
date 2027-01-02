@@ -11,6 +11,7 @@ import { tap } from 'rxjs/operators'
 import { AnalyticsService } from '../analytics/services/analytics.service'
 import { Request } from 'express'
 import { CreateOrganizationDto } from '../organization/dto/create-organization.dto'
+import { OnboardingDto } from '../organization/dto/onboarding.dto'
 import { OrganizationDto } from '../organization/dto/organization.dto'
 import { UpdateOrganizationMemberAccessDto } from '../organization/dto/update-organization-member-access.dto'
 import { CreateOrganizationRoleDto } from '../organization/dto/create-organization-role.dto'
@@ -18,10 +19,6 @@ import { UpdateOrganizationRoleDto } from '../organization/dto/update-organizati
 import { CreateOrganizationInvitationDto } from '../organization/dto/create-organization-invitation.dto'
 import { UpdateOrganizationInvitationDto } from '../organization/dto/update-organization-invitation.dto'
 import { CustomHeaders } from '../common/constants/header.constants'
-import { CreateVolumeDto } from '../box/dto/create-volume.dto'
-import { VolumeDto } from '../box/dto/volume.dto'
-import { CreateBoxDto as RestCreateBoxDto } from '../boxlite-rest/dto/create-box.dto'
-import { BoxResponseDto } from '../boxlite-rest/dto/box-response.dto'
 import { TypedConfigService } from '../config/typed-config.service'
 import { UpdateOrganizationDefaultRegionDto } from '../organization/dto/update-organization-default-region.dto'
 
@@ -102,25 +99,6 @@ export class MetricsInterceptor implements NestInterceptor {
     switch (request.method) {
       case 'POST':
         switch (request.route.path) {
-          case '/api/api-keys':
-            this.captureCreateApiKey(props)
-            break
-          case '/api/v1/boxes':
-          case '/api/v1/:prefix/boxes':
-            this.captureCreateBox(props, request.body, response)
-            break
-          case '/api/v1/boxes/:boxId/start':
-          case '/api/v1/:prefix/boxes/:boxId/start':
-            this.captureStartBox(props, request.params.boxIdOrName || request.params.boxId)
-            break
-          case '/api/v1/boxes/:boxId/stop':
-          case '/api/v1/:prefix/boxes/:boxId/stop':
-            this.captureStopBox(
-              props,
-              request.params.boxIdOrName || request.params.boxId,
-              request.query?.force === 'true',
-            )
-            break
           case '/api/organizations/invitations/:invitationId/accept':
             if (response.organizationId)
               this.captureAcceptInvitation(
@@ -151,17 +129,10 @@ export class MetricsInterceptor implements NestInterceptor {
           case '/api/organizations/:organizationId/invitations/:invitationId/cancel':
             this.captureCancelOrganizationInvitation(props, request.params.organizationId, request.params.invitationId)
             break
-          case '/api/volumes':
-            this.captureCreateVolume(props, request.body, response)
-            break
         }
         break
       case 'DELETE':
         switch (request.route.path) {
-          case '/api/v1/boxes/:boxId':
-          case '/api/v1/:prefix/boxes/:boxId':
-            this.captureDeleteBox(props, request.params.boxIdOrName || request.params.boxId)
-            break
           case '/api/organizations/:organizationId':
             this.captureDeleteOrganization(props, request.params.organizationId)
             break
@@ -171,19 +142,12 @@ export class MetricsInterceptor implements NestInterceptor {
           case '/api/organizations/:organizationId/roles/:roleId':
             this.captureDeleteOrganizationRole(props, request.params.organizationId, request.params.roleId)
             break
-          case '/api/volumes/:volumeId':
-            this.captureDeleteVolume(props, request.params.volumeId)
-            break
-          case '/api/images/:idOrRef':
-            this.captureDeleteImage(props, request.params.idOrRef)
-            break
         }
         break
       case 'PUT':
         switch (request.route.path) {
-          case '/api/v1/boxes/:boxId/network/inbound':
-          case '/api/v1/:prefix/boxes/:boxId/network/inbound':
-            this.captureUpdateInboundMode(props, request.params.boxId, request.body?.mode)
+          case '/api/organizations/:organizationId/onboarding':
+            if (!error) this.identifyUseCase(props, request.params.organizationId, response)
             break
           case '/api/organizations/:organizationId/roles/:roleId':
             this.captureUpdateOrganizationRole(
@@ -216,55 +180,6 @@ export class MetricsInterceptor implements NestInterceptor {
     }
   }
 
-  private captureCreateApiKey(props: CommonCaptureProps) {
-    this.capture('api_api_key_created', props, 'api_api_key_creation_failed')
-  }
-
-  private captureCreateBox(props: CommonCaptureProps, request: RestCreateBoxDto, response: BoxResponseDto) {
-    const envVarsLength = request.env ? Object.keys(request.env).length : 0
-
-    const records = {
-      box_id: response.box_id,
-      box_name_request: request.name,
-      box_name: response.name,
-      box_user_request: request.user,
-      box_cpu_request: request.cpus,
-      box_cpu: response.cpus,
-      box_memory_mb_request: request.memory_mib,
-      box_memory_mb: response.memory_mib,
-      box_disk_gb_request: request.disk_size_gb,
-      box_env_vars_length_request: envVarsLength,
-    }
-
-    this.capture('api_box_created', props, 'api_box_creation_failed', records)
-  }
-
-  private captureDeleteBox(props: CommonCaptureProps, boxId: string) {
-    this.capture('api_box_deleted', props, 'api_box_deletion_failed', {
-      box_id: boxId,
-    })
-  }
-
-  private captureStartBox(props: CommonCaptureProps, boxId: string) {
-    this.capture('api_box_started', props, 'api_box_start_failed', {
-      box_id: boxId,
-    })
-  }
-
-  private captureStopBox(props: CommonCaptureProps, boxId: string, force: boolean) {
-    this.capture('api_box_stopped', props, 'api_box_stop_failed', {
-      box_id: boxId,
-      force,
-    })
-  }
-
-  private captureUpdateInboundMode(props: CommonCaptureProps, boxId: string, mode: string | undefined) {
-    this.capture('api_box_inbound_mode_updated', props, 'api_box_inbound_mode_update_failed', {
-      box_id: boxId,
-      box_inbound_mode: mode,
-    })
-  }
-
   private captureAcceptInvitation(props: CommonCaptureProps, invitationId: string) {
     this.capture('api_invitation_accepted', props, 'api_invitation_accept_failed', {
       invitation_id: invitationId,
@@ -295,6 +210,18 @@ export class MetricsInterceptor implements NestInterceptor {
       organization_name: request.name,
       organization_default_region_id: request.defaultRegionId,
     })
+  }
+
+  /** The free-text note in the same answer stays in PostgreSQL. */
+  private identifyUseCase(props: CommonCaptureProps, organizationId: string, { useCase }: OnboardingDto) {
+    this.analytics.groupIdentify(
+      {
+        groupType: 'organization',
+        groupKey: organizationId,
+        properties: { use_case: useCase, environment: this.configService.get('posthog.environment') },
+      },
+      [props.distinctId],
+    )
   }
 
   private captureLeaveOrganization(props: CommonCaptureProps, organizationId: string) {
@@ -408,25 +335,6 @@ export class MetricsInterceptor implements NestInterceptor {
     this.capture('api_organization_invitation_canceled', props, 'api_organization_invitation_cancel_failed', {
       organization_id: organizationId,
       organization_invitation_id: invitationId,
-    })
-  }
-
-  private captureCreateVolume(props: CommonCaptureProps, request: CreateVolumeDto, response: VolumeDto) {
-    this.capture('api_volume_created', props, 'api_volume_creation_failed', {
-      volume_id: response.id,
-      volume_name_request_set: !!request.name,
-    })
-  }
-
-  private captureDeleteVolume(props: CommonCaptureProps, volumeId: string) {
-    this.capture('api_volume_deleted', props, 'api_volume_deletion_failed', {
-      volume_id: volumeId,
-    })
-  }
-
-  private captureDeleteImage(props: CommonCaptureProps, idOrRef: string) {
-    this.capture('api_image_deleted', props, 'api_image_deletion_failed', {
-      image_id_or_ref: idOrRef,
     })
   }
 

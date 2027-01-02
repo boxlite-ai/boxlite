@@ -30,6 +30,8 @@ credential-bearing agent prompt. Unknown DTO properties are rejected and these r
 log bodies or add text to audit/analytics payloads. This does not detect arbitrary secrets a
 user types into their own request. Onboarding notes are limited to 2,000 characters.
 
+A saved `useCase` also goes to PostHog as an [organization property](README.md#console-onboarding-analytics). The note does not.
+
 Run the additive pre-deploy migration before deploying the API. Both prompt tables reference
 the organization with ON DELETE CASCADE; leaving an organization removes API access through
 membership checks, but does not erase historical submissions. Rollback drops these new tables

@@ -983,11 +983,13 @@ describeIfDatabase('agent accounts (real PostgreSQL, an OpenAI on localhost)', (
     })
 
     it('offers personal Go keys in teams and explains the sign-in boundary', async () => {
-      service = instance({ 'agentAccounts.types': ['opencode-go', 'claude', 'google', 'muse-plan'] as never })
+      service = instance({
+        'agentAccounts.types': ['opencode-go', 'claude', 'google', 'muse-plan', 'copilot'] as never,
+      })
       await db.query(`INSERT INTO organization_user VALUES ($1,'ben')`, [org])
       await connect('opencode-go')
       const listed = await service.list(ana)
-      for (const type of ['chatgpt', 'claude', 'google', 'muse-plan'])
+      for (const type of ['chatgpt', 'claude', 'google', 'muse-plan', 'copilot'])
         expect(listed.find((a) => a.provider === type)).toMatchObject({
           status: 'unavailable',
           message: expect.stringMatching(/only member/),
@@ -1353,9 +1355,12 @@ describe('which accounts are offered', () => {
     })
   })
 
-  it.each(['claude', 'google', 'muse-plan'])('offers %s in the Box once the operator allows it', async (type) => {
-    expect((await offered({ types: [type] } as never))[type]).toBe('in_box')
-  })
+  it.each(['claude', 'google', 'muse-plan', 'copilot'])(
+    'offers %s in the Box once the operator allows it',
+    async (type) => {
+      expect((await offered({ types: [type] } as never))[type]).toBe('in_box')
+    },
+  )
 
   it('sends a ChatGPT token to OpenAI only, and a key to the server the operator chose', () => {
     const read = () => 'http://127.0.0.1:11434/v1'
