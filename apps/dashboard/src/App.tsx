@@ -211,6 +211,7 @@ function App() {
         >
           <Route path={getRouteSubPath(RoutePath.BOX_TERMINAL)} element={<BoxDetails page="terminal" />} />
           <Route path={getRouteSubPath(RoutePath.BOX_METRICS)} element={<BoxDetails page="metrics" />} />
+          <Route path={getRouteSubPath(RoutePath.BOX_LOGS)} element={<BoxDetails page="logs" />} />
           <Route path={getRouteSubPath(RoutePath.BOX_AUDIT)} element={<BoxDetails page="audit" />} />
           <Route path={getRouteSubPath(RoutePath.BOX_DETAILS)} element={<BoxDetails />} />
         </Route>

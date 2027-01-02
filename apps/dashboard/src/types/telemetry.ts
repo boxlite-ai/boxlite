@@ -4,18 +4,6 @@
  */
 
 // Normalized Analytics responses used by the telemetry views.
-export interface LogEntry {
-  timestamp: string
-  body: string
-  severityText: string
-  severityNumber?: number
-  serviceName: string
-  resourceAttributes: Record<string, string>
-  logAttributes: Record<string, string>
-  traceId?: string
-  spanId?: string
-}
-
 export interface TraceSummary {
   traceId: string
   rootSpanName: string
@@ -52,13 +40,6 @@ export interface MetricSeries {
 
 export interface MetricsResponse {
   series: MetricSeries[]
-}
-
-export interface PaginatedLogs {
-  items: LogEntry[]
-  total: number
-  page: number
-  totalPages: number
 }
 
 export interface PaginatedTraces {

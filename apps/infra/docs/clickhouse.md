@@ -180,6 +180,14 @@ Box runtime logs (`main` and non-TTY `exec` / SSH command output) are stored in
   bypass the warm pool so log subscriptions arm before VM boot (including post-restore
   reattachment on memory checkpoint restores); boxes already running when the flag is
   enabled begin collecting on their next restart or restore.
+- **Query API**: `GET /api/box/:boxIdOrName/logs` ([box-log.controller.ts](../../api/src/box/controllers/box-log.controller.ts),
+  [box-runtime-logs.sql](../../api/src/assets/box-runtime-logs.sql)) serves the Dashboard
+  **Logs** tab. It authenticates the organization member, checks ClickHouse availability
+  (`503` if disabled) and organization allowlist (`403` if not enabled), resolves the
+  canonical Box ID within the caller's organization, validates query parameters
+  (`from`/`to` epoch ms up to 3 days, optional `source` `main|exec`, `stream`
+  `stdout|stderr`, `executionId` ≤ 128 chars, `limit` `1..500`), and returns up to `limit`
+  newest matching lines in chronological order with `{ items, hasMore }`.
 
 Sources: [shared contract](../mdeploy/stack/clickhouse.ts), [schema renderer](../mdeploy/stack/clickhouse-host.ts), [collector](../../otel-collector/config.yaml).
 
