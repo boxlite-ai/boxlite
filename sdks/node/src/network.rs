@@ -6,7 +6,7 @@ use boxlite::LiteBox;
 use boxlite::litebox::{BoxTunnel, SocketAddress, TunnelForwarder, TunnelOptions};
 use napi::bindgen_prelude::*;
 use napi_derive::napi;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::options::{JsInboundNetworkSpec, JsOutboundNetworkSpec};
 use crate::util::map_err;
@@ -306,6 +306,91 @@ mod tests {
         assert!(!tunnel.is_public());
         assert_eq!(tunnel.token().as_deref(), Some("blt_created_token"));
     }
+
+    struct FlushBuffered {
+        pending: Vec<u8>,
+        flushed: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+        fail_flush: bool,
+    }
+
+    impl Default for FlushBuffered {
+        fn default() -> Self {
+            Self {
+                pending: Vec::new(),
+                flushed: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                fail_flush: false,
+            }
+        }
+    }
+
+    impl FlushBuffered {
+        fn failing() -> Self {
+            Self {
+                fail_flush: true,
+                ..Self::default()
+            }
+        }
+    }
+
+    impl AsyncWrite for FlushBuffered {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            self.get_mut().pending.extend_from_slice(buf);
+            std::task::Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            let this = self.get_mut();
+            if this.fail_flush {
+                return std::task::Poll::Ready(Err(std::io::Error::other(
+                    "injected flush failure",
+                )));
+            }
+            this.flushed.lock().unwrap().append(&mut this.pending);
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    fn block_on<T>(future: impl std::future::Future<Output = T>) -> T {
+        futures::executor::block_on(future)
+    }
+
+    #[test]
+    fn write_flushes_buffered_tunnel_bytes() {
+        let mut writer = FlushBuffered::default();
+        let flushed = std::sync::Arc::clone(&writer.flushed);
+        block_on(write_tunnel_bytes(&mut writer, b"hello")).unwrap();
+        assert_eq!(*flushed.lock().unwrap(), b"hello");
+    }
+
+    #[test]
+    fn write_reports_flush_errors_as_write_errors() {
+        let error =
+            block_on(write_tunnel_bytes(&mut FlushBuffered::failing(), b"hello")).unwrap_err();
+        assert!(
+            error.reason.contains("write tunnel connection"),
+            "{}",
+            error.reason
+        );
+        assert!(
+            error.reason.contains("injected flush failure"),
+            "{}",
+            error.reason
+        );
+    }
 }
 
 fn render_socket_address(address: &SocketAddress) -> JsSocketAddress {
@@ -467,6 +552,17 @@ impl JsBoxTunnel {
     }
 }
 
+fn map_write_error(error: std::io::Error) -> Error {
+    Error::from_reason(format!("write tunnel connection: {error}"))
+}
+
+/// TLS transports buffer `write_all` until `flush`.
+async fn write_tunnel_bytes(stream: &mut (impl AsyncWrite + Unpin), data: &[u8]) -> Result<()> {
+    stream.write_all(data).await.map_err(map_write_error)?;
+    stream.flush().await.map_err(map_write_error)?;
+    Ok(())
+}
+
 #[napi]
 impl JsBoxConnection {
     #[napi]
@@ -493,10 +589,7 @@ impl JsBoxConnection {
         let stream = guard
             .as_mut()
             .ok_or_else(|| Error::from_reason("connection is closed"))?;
-        stream
-            .write_all(&data)
-            .await
-            .map_err(|error| Error::from_reason(format!("write tunnel connection: {error}")))?;
+        write_tunnel_bytes(stream, &data).await?;
         Ok(data.len() as u32)
     }
 

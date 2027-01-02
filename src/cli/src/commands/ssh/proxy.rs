@@ -41,6 +41,13 @@ pub(super) async fn execute(args: &super::SshArgs, global: &GlobalFlags) -> Resu
     }
 }
 
+/// TLS transports buffer `write_all` until `flush`.
+async fn write_tunnel_bytes(stream: &mut (impl AsyncWrite + Unpin), data: &[u8]) -> Result<()> {
+    stream.write_all(data).await.context("write SSH tunnel")?;
+    stream.flush().await.context("write SSH tunnel")?;
+    Ok(())
+}
+
 /// Relay bytes with bounded buffering; stdin EOF half-closes only the upload.
 async fn relay<R: Read, W: Write>(
     mut reader: impl AsyncRead + Unpin,
@@ -84,7 +91,7 @@ async fn relay<R: Read, W: Write>(
             if bytes.is_empty() {
                 break;
             }
-            writer.write_all(&bytes).await.context("write SSH tunnel")?;
+            write_tunnel_bytes(&mut writer, &bytes).await?;
         }
         writer.shutdown().await?;
         Ok::<_, anyhow::Error>(())

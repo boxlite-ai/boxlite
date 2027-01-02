@@ -7,7 +7,7 @@ use boxlite::litebox::{BoxTunnel, SocketAddress, TunnelForwarder, TunnelOptions}
 use pyo3::prelude::*;
 use pyo3::types::PyType;
 use pyo3::types::{PyBytes, PyTuple};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::options::{PyInboundNetworkSpec, PyOutboundNetworkSpec};
 use crate::util::map_err;
@@ -323,6 +323,19 @@ impl PyBoxTunnel {
     }
 }
 
+fn map_write_error(error: std::io::Error) -> PyErr {
+    map_err(boxlite::BoxliteError::Network(format!(
+        "write tunnel connection: {error}"
+    )))
+}
+
+/// TLS transports buffer `write_all` until `flush`.
+async fn write_tunnel_bytes(stream: &mut (impl AsyncWrite + Unpin), data: &[u8]) -> PyResult<()> {
+    stream.write_all(data).await.map_err(map_write_error)?;
+    stream.flush().await.map_err(map_write_error)?;
+    Ok(())
+}
+
 #[pymethods]
 impl PyBoxConnection {
     fn read<'py>(&self, py: Python<'py>, max_bytes: usize) -> PyResult<Bound<'py, PyAny>> {
@@ -359,11 +372,7 @@ impl PyBoxConnection {
                     "connection is closed".into(),
                 ))
             })?;
-            stream.write_all(&data).await.map_err(|error| {
-                map_err(boxlite::BoxliteError::Network(format!(
-                    "write tunnel connection: {error}"
-                )))
-            })?;
+            write_tunnel_bytes(stream, &data).await?;
             Ok(data.len())
         })
     }
@@ -596,5 +605,92 @@ mod tests {
         assert_eq!(uri.as_deref(), Some(url.as_str()));
         assert!(!is_public);
         assert_eq!(token.as_deref(), Some("blt_created_token"));
+    }
+
+    struct FlushBuffered {
+        pending: Vec<u8>,
+        flushed: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+        fail_flush: bool,
+    }
+
+    impl Default for FlushBuffered {
+        fn default() -> Self {
+            Self {
+                pending: Vec::new(),
+                flushed: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                fail_flush: false,
+            }
+        }
+    }
+
+    impl FlushBuffered {
+        fn failing() -> Self {
+            Self {
+                fail_flush: true,
+                ..Self::default()
+            }
+        }
+    }
+
+    impl AsyncWrite for FlushBuffered {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            self.get_mut().pending.extend_from_slice(buf);
+            std::task::Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            let this = self.get_mut();
+            if this.fail_flush {
+                return std::task::Poll::Ready(Err(std::io::Error::other(
+                    "injected flush failure",
+                )));
+            }
+            this.flushed.lock().unwrap().append(&mut this.pending);
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    fn block_on<T>(future: impl std::future::Future<Output = T>) -> T {
+        futures::executor::block_on(future)
+    }
+
+    #[test]
+    fn write_flushes_buffered_tunnel_bytes() {
+        let mut writer = FlushBuffered::default();
+        let flushed = std::sync::Arc::clone(&writer.flushed);
+        block_on(write_tunnel_bytes(&mut writer, b"hello")).unwrap();
+        assert_eq!(*flushed.lock().unwrap(), b"hello");
+    }
+
+    #[test]
+    fn write_reports_flush_errors_as_write_errors() {
+        Python::attach(|py| {
+            py.import("sys")
+                .unwrap()
+                .getattr("path")
+                .unwrap()
+                .call_method1("insert", (0, env!("CARGO_MANIFEST_DIR")))
+                .unwrap();
+            py.import("boxlite.errors").unwrap();
+        });
+        let error =
+            block_on(write_tunnel_bytes(&mut FlushBuffered::failing(), b"hello")).unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains("write tunnel connection"), "{message}");
+        assert!(message.contains("injected flush failure"), "{message}");
     }
 }
