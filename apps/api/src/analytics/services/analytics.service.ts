@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
-import { AccountFacts, AccountFactsService } from './account-facts.service'
+import { AccountFacts, AccountFactsService, OrganizationRefresh } from './account-facts.service'
 import { AnalyticsConsentService, AnalyticsSubjects } from './analytics-consent.service'
 import { Injectable, Logger, OnApplicationShutdown } from '@nestjs/common'
 import { OnEvent } from '@nestjs/event-emitter'
@@ -20,6 +20,7 @@ import type { PostHog } from 'posthog-node'
 import { ConsentBoundPostHog } from './consent-bound-posthog'
 import { TypedConfigService } from '../../config/typed-config.service'
 import { subscribeBusinessEvents } from '../../common/utils/business-event.util'
+import { OrganizationEvents } from '../../organization/constants/organization-events.constant'
 import { logSignupAttributionSkip, signupAttributionEvent } from '../signup-attribution-log'
 import { posthogUpstream } from '../posthog-upstream'
 
@@ -32,11 +33,11 @@ function tunnelHourKey(properties: Record<string, unknown> | undefined, occurred
   return `analytics:tunnel-use:${properties['organization.id']}:${occurredAt.toISOString().slice(0, 13)}`
 }
 
-const groupIdentifyEvent = (group: Parameters<PostHog['groupIdentify']>[0]) => ({
-  event: '$groupidentify',
-  distinctId: group.distinctId || `$${group.groupType}_${group.groupKey}`,
-  properties: { $group_type: group.groupType, $group_key: group.groupKey, $group_set: group.properties },
-})
+type OrganizationChange = {
+  organizationId: string
+  userId: string
+  isDefaultForAuthenticatedUser?: boolean
+}
 
 @Injectable()
 export class AnalyticsService implements OnApplicationShutdown {
@@ -119,41 +120,74 @@ export class AnalyticsService implements OnApplicationShutdown {
           ...(facts && { $set: facts }),
         },
       })
-    const delivery = this.consent
-      .dispatch(
+    this.track(
+      this.consent.dispatch(
         subjects,
         consentSince ?? occurredAt,
         async () => {
           const tunnelHour = tunnelHourKey(event.properties, occurredAt)
           if (tunnelHour) return this.consent.deliverOnce(tunnelHour, tunnelHourSeconds, deliver)
           await (identified ? this.accountFacts.attach(distinctId, deliver) : deliver())
-          // A member request proves the organization is committed. It also picks up renames.
-          if (event.event === 'org.active') await this.identifyOrganizations(client, subjects.organizations)
+          if (event.event === 'org.active') {
+            await this.identifyOrganizations(client, subjects.organizations, 'activity')
+          }
+          // Only registration success runs after the outer transaction commits.
+          if (event.event === 'user.registration' && event.properties?.['event.outcome'] === 'success') {
+            await this.identifyOrganizations(client, subjects.organizations, 'change')
+          }
         },
         onSkip,
         event.event === signupAttributionEvent ? 'signup' : 'product',
-      )
-      .catch(() => this.logger.warn('PostHog analytics capture failed'))
+      ),
+    )
+  }
+
+  @OnEvent(OrganizationEvents.CREATOR_CHANGED)
+  organizationChanged({ organizationId, userId, isDefaultForAuthenticatedUser }: OrganizationChange): void {
+    const client = this.posthog
+    if (!client || this.closing || !organizationId || !userId) return
+    const subjects = { users: [userId], organizations: [organizationId] }
+    this.track(
+      this.consent.dispatch(subjects, new Date(), () =>
+        this.identifyOrganizations(client, subjects.organizations, 'change', isDefaultForAuthenticatedUser),
+      ),
+    )
+  }
+
+  private track(attempt: Promise<unknown>): void {
+    const delivery = attempt.catch(() => this.logger.warn('PostHog analytics capture failed'))
     this.pending.add(delivery)
     void delivery.finally(() => this.pending.delete(delivery))
   }
 
   /** The caller has already checked consent for these organizations. */
-  private async identifyOrganizations(client: ConsentBoundPostHog, organizationIds: string[]): Promise<void> {
+  private async identifyOrganizations(
+    client: ConsentBoundPostHog,
+    organizationIds: string[],
+    trigger: OrganizationRefresh,
+    isDefaultForAuthenticatedUser?: boolean,
+  ): Promise<void> {
     const environment = this.configService.get('posthog.environment')
     for (const groupKey of organizationIds) {
       const deliver = (facts: object) =>
-        client.deliver(
-          groupIdentifyEvent({ groupType: 'organization', groupKey, properties: { ...facts, environment } }),
-        )
-      await this.accountFacts.identifyOrganization(groupKey, deliver)
-      await this.accountFacts.identifyPlan(groupKey, deliver)
+        client.deliver({
+          event: '$groupidentify',
+          distinctId: `$organization_${groupKey}`,
+          properties: { $group_type: 'organization', $group_key: groupKey, $group_set: { ...facts, environment } },
+        })
+      await this.accountFacts.identifyOrganization(
+        groupKey,
+        (facts) =>
+          deliver({
+            ...facts,
+            ...(isDefaultForAuthenticatedUser !== undefined && {
+              is_default_for_authenticated_user: isDefaultForAuthenticatedUser,
+            }),
+          }),
+        trigger,
+      )
+      await this.accountFacts.identifyPlan(groupKey, deliver, trigger)
     }
-  }
-
-  groupIdentify(group: Parameters<PostHog['groupIdentify']>[0], users: string[] = []): void {
-    if (!group.groupKey) return
-    this.capture(groupIdentifyEvent(group), { users, organizations: [group.groupKey] })
   }
 
   async onApplicationShutdown(): Promise<void> {

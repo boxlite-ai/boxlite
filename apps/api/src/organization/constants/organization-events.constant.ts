@@ -12,6 +12,8 @@ export const OrganizationEvents = {
   INVITATION_DECLINED: 'invitation.declined',
   INVITATION_CANCELLED: 'invitation.cancelled',
   CREATED: 'organization.created',
+  /** Sent after the creator change commits and the cached creator is cleared. */
+  CREATOR_CHANGED: 'organization.creator.changed',
   SUSPENDED_BOX_STOPPED: 'organization.suspended-box-stopped',
   PERMISSIONS_UNASSIGNED: 'permissions.unassigned',
   USER_REMOVED: 'organization.user.removed',

@@ -873,7 +873,7 @@ databaseSuite('Product analytics consent in PostgreSQL', () => {
               if (lookedUp === 'account') await manager.query(insertUser, [userId])
               await manager.query('INSERT INTO organization VALUES ($1, $2)', [organizationId, userId])
               if (lookedUp === 'organization') {
-                analytics.groupIdentify({ groupType: 'organization', groupKey: organizationId })
+                analytics.organizationChanged({ organizationId, userId })
               }
               // Finish the lookups while only this connection sees the new rows.
               await Promise.all(analytics['pending'])

@@ -10,9 +10,8 @@ import { observeCloudApiOperation } from './cloud-api-operation'
 import { tap } from 'rxjs/operators'
 import { AnalyticsService } from '../analytics/services/analytics.service'
 import { Request } from 'express'
-import { OnboardingDto } from '../organization/dto/onboarding.dto'
 import { OrganizationDto } from '../organization/dto/organization.dto'
-import { TypedConfigService } from '../config/typed-config.service'
+import { canonicalOrganizationId } from '../organization/services/organization-access-cache.service'
 
 type RequestWithUser = Request<Record<string, string>> & { user?: { userId: string } }
 
@@ -20,10 +19,7 @@ type RequestWithUser = Request<Record<string, string>> & { user?: { userId: stri
 export class MetricsInterceptor implements NestInterceptor {
   private readonly logger = new Logger(MetricsInterceptor.name)
 
-  constructor(
-    private readonly configService: TypedConfigService,
-    private readonly analytics: AnalyticsService,
-  ) {}
+  constructor(private readonly analytics: AnalyticsService) {}
 
   intercept(context: ExecutionContext, next: CallHandler): Observable<any> {
     if (!this.analytics.enabled) {
@@ -45,35 +41,24 @@ export class MetricsInterceptor implements NestInterceptor {
     )
   }
 
-  /** Puts what the person just saved on the organization's PostHog profile. */
-  private identifyOrganization(request: RequestWithUser, answer: any) {
-    switch (`${request.method} ${request.route.path}`) {
-      case 'POST /api/organizations': {
-        const { id, name, createdAt, isDefaultForAuthenticatedUser }: OrganizationDto = answer
-        this.setOrganizationProperties(request, id, {
-          name,
-          created_at: createdAt,
-          is_default_for_authenticated_user: isDefaultForAuthenticatedUser,
+  /** Use the saved organization or authorized route. The active organization can be different. */
+  private identifyOrganization(request: RequestWithUser, answer: OrganizationDto) {
+    const userId = request.user?.userId
+    if (!userId) return
+    switch (`${request.method} ${request.route?.path}`) {
+      case 'POST /api/organizations':
+        return this.analytics.organizationChanged({
+          organizationId: answer.id,
+          userId,
+          isDefaultForAuthenticatedUser: answer.isDefaultForAuthenticatedUser,
         })
-        break
-      }
-      case 'PUT /api/organizations/:organizationId/onboarding': {
-        // The free-text note in the same answer stays in PostgreSQL.
-        const { useCase }: OnboardingDto = answer
-        this.setOrganizationProperties(request, request.params.organizationId, { use_case: useCase })
-        break
-      }
+      case 'PATCH /api/organizations/:organizationId/name':
+        return this.analytics.organizationChanged({ organizationId: canonicalOrganizationId(answer.id), userId })
+      case 'PUT /api/organizations/:organizationId/onboarding':
+        return this.analytics.organizationChanged({
+          organizationId: canonicalOrganizationId(request.params.organizationId),
+          userId,
+        })
     }
-  }
-
-  private setOrganizationProperties(request: RequestWithUser, groupKey: string, properties: Record<string, unknown>) {
-    this.analytics.groupIdentify(
-      {
-        groupType: 'organization',
-        groupKey,
-        properties: { ...properties, environment: this.configService.get('posthog.environment') },
-      },
-      request.user?.userId ? [request.user.userId] : [],
-    )
   }
 }

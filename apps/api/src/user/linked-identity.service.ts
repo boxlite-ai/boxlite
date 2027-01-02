@@ -18,6 +18,7 @@ import {
   RESEED_MOVED_KEY_VALIDATION,
 } from '../common/utils/api-key'
 import { ApiKey } from '../api-key/api-key.entity'
+import { OrganizationEvents } from '../organization/constants/organization-events.constant'
 import { OrganizationMemberRole } from '../organization/enums/organization-member-role.enum'
 import { invalidateMembershipAccessCaches } from '../organization/services/organization-access-cache.service'
 import { UserEvents } from './constants/user-events.constant'
@@ -90,9 +91,7 @@ export class LinkedIdentityService {
         .setLock('pessimistic_write')
         .where('user.id = :id', { id: secondaryUserId })
         .getOne()
-      if (!secondary) {
-        return { memberships: [] as Membership[], movedKeys: [] as ApiKey[], otherCacheKeys: [] as string[] }
-      }
+      if (!secondary) return
 
       await this.ensurePrimaryUser(em, primaryUserId, secondary)
       const memberships = await this.moveMemberships(em, primaryUserId, secondaryUserId)
@@ -107,13 +106,13 @@ export class LinkedIdentityService {
       this.logger.log(
         `Moved ${memberships.length} membership(s) and ${movedKeys.length} API key(s) from ${secondaryUserId} to ${primaryUserId}`,
       )
-      const otherCacheKeys = organizations.map(({ id }) => analyticsConsentCacheKey('creator', id))
-      return { memberships, movedKeys, otherCacheKeys, linked }
+      return { memberships, movedKeys, organizations, linked }
     })
+    if (!moved) return
     // Not awaited, because a person's login waits for this call. Started before the
     // cache work, because a repeated call finds nothing left to finish.
     moved.linked
-      ?.runAfterCommitTasks()
+      .runAfterCommitTasks()
       .catch((error) => this.logger.error(`Finishing the link of ${secondaryUserId} failed`, error))
     // The tombstone precedes the reseeds: issued first on this connection, so
     // no reseed can be undone by an in-flight stale fill (see
@@ -122,7 +121,8 @@ export class LinkedIdentityService {
     if (moved.movedKeys.length > 0) {
       this.writeUserChangedTombstone(secondaryUserId)
     }
-    await this.forgetCachedOwners(moved.movedKeys, moved.otherCacheKeys, secondaryUserId)
+    const creatorsCleared = await this.clearCachedCreators(moved.organizations)
+    await Promise.all(moved.movedKeys.map((key) => this.reseedMovedKey(key, secondaryUserId)))
     await invalidateMembershipAccessCaches(
       this.redis,
       moved.memberships.flatMap((membership) => [
@@ -130,6 +130,26 @@ export class LinkedIdentityService {
         { organizationId: membership.organizationId, userId: secondaryUserId },
       ]),
     )
+    if (!creatorsCleared) return
+    for (const { id: organizationId } of moved.organizations) {
+      try {
+        this.eventEmitter.emit(OrganizationEvents.CREATOR_CHANGED, { organizationId, userId: primaryUserId })
+      } catch (error) {
+        this.logger.warn(`Could not announce the creator change for ${organizationId}`, error)
+      }
+    }
+  }
+
+  private async clearCachedCreators(organizations: { id: string }[]): Promise<boolean> {
+    if (!organizations.length) return true
+    try {
+      await this.redis.del(...organizations.map(({ id }) => analyticsConsentCacheKey('creator', id)))
+      return true
+    } catch (error) {
+      // The move stands, but analytics could still read the previous creator's consent.
+      this.logger.error('Could not drop cached creators after account link:', error)
+      return false
+    }
   }
 
   /**
@@ -174,22 +194,6 @@ export class LinkedIdentityService {
    * reseed, a request that read the key before the commit could refill the
    * deleted entry with the old owner for the full TTL.
    */
-  private async forgetCachedOwners(
-    movedKeys: ApiKey[],
-    otherCacheKeys: string[],
-    secondaryUserId: string,
-  ): Promise<void> {
-    if (otherCacheKeys.length > 0) {
-      try {
-        await this.redis.del(...otherCacheKeys)
-      } catch (error) {
-        // The entries expire on their own; the move has committed and stands.
-        this.logger.error('Could not drop cached owners after account link:', error)
-      }
-    }
-    await Promise.all(movedKeys.map((key) => this.reseedMovedKey(key, secondaryUserId)))
-  }
-
   private async reseedMovedKey(apiKey: ApiKey, secondaryUserId: string): Promise<void> {
     try {
       const stored = await this.redis.eval(

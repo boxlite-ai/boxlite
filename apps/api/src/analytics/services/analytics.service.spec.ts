@@ -14,6 +14,7 @@ jest.mock('./consent-bound-posthog', () => ({
 }))
 
 import { Logger } from '@nestjs/common'
+import { EventEmitter2, EventEmitterModule } from '@nestjs/event-emitter'
 import { Test, TestingModule } from '@nestjs/testing'
 import { ConsentBoundPostHog } from './consent-bound-posthog'
 import { Context } from '../../common/context/context'
@@ -41,6 +42,7 @@ describe('PostHog business events', () => {
     jest.spyOn(Logger.prototype, 'error').mockImplementation(() => undefined)
     jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined)
     module = await Test.createTestingModule({
+      imports: [EventEmitterModule.forRoot()],
       providers: [
         AnalyticsService,
         { provide: AnalyticsConsentService, useValue: grantedAnalyticsConsent },
@@ -212,13 +214,18 @@ describe('PostHog business events', () => {
     }
   })
 
-  it('keeps group-identification and SDK delivery failures out of business results', async () => {
+  it('refreshes a reassigned organization without passing SDK failures back to account linking', async () => {
+    const dispatch = jest.spyOn(grantedAnalyticsConsent, 'dispatch')
+    jest.spyOn(noAccountFacts, 'identifyOrganization').mockImplementationOnce(async (_id, deliver) => {
+      await deliver({ name: 'Transferred', created_at: new Date(1), is_default_for_creator: false })
+    })
     mockCapture.mockImplementationOnce(() => {
       throw new Error('private-group-error')
     })
     const analytics = module.get(AnalyticsService)
-    analytics.groupIdentify({ groupType: 'organization', groupKey: 'org-1' })
+    module.get(EventEmitter2).emit('organization.creator.changed', { organizationId: 'org-1', userId: 'primary' })
     await Promise.all(analytics['pending'])
+    expect(dispatch.mock.calls[0]?.[0]).toEqual({ users: ['primary'], organizations: ['org-1'] })
     expect(mockCapture).toHaveBeenCalledWith(
       expect.objectContaining({
         event: '$groupidentify',

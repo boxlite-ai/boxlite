@@ -113,7 +113,7 @@ describe('PostHog events for Box and API key requests', () => {
       .compile()
     app = moduleRef.createNestApplication()
     app.setGlobalPrefix('api')
-    app.useGlobalInterceptors(new MetricsInterceptor(config as never, moduleRef.get(AnalyticsService)))
+    app.useGlobalInterceptors(new MetricsInterceptor(moduleRef.get(AnalyticsService)))
     await app.listen(0, '127.0.0.1')
   })
 

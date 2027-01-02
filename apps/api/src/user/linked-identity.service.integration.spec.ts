@@ -5,7 +5,7 @@
 
 import { randomBytes, randomUUID } from 'node:crypto'
 import { setTimeout as delay } from 'node:timers/promises'
-import { AnalyticsConsentService } from '../analytics/services/analytics-consent.service'
+import { analyticsConsentCacheKey, AnalyticsConsentService } from '../analytics/services/analytics-consent.service'
 import { ProductAnalyticsConsent1795420800000 } from '../migrations/pre-deploy/1795420800000-product-analytics-consent-migration'
 import { AddRecordingPreference1797800000000 } from '../migrations/pre-deploy/1797800000000-add-recording-preference-migration'
 import { RestrictLegacyGrants1797868800000 } from '../migrations/pre-deploy/1797868800000-restrict-legacy-grants-migration'
@@ -203,18 +203,17 @@ describeIfDatabase('LinkedIdentityService.adopt (integration, real Postgres)', (
     return rows.map((row) => row.roleId)
   }
 
-  it('rechecks the new creator after moving an organization with cached analytics consent', async () => {
+  it('announces only a committed creator change after clearing cached analytics consent', async () => {
     await user(PRIMARY)
     await user(SOCIAL)
     const org = await organization(SOCIAL, 'Example')
-    const client = new Redis({
-      host: process.env.REDIS_HOST ?? '127.0.0.1',
-      port: Number(process.env.REDIS_PORT ?? 6379),
-      keyPrefix: schemaName + ':',
-      lazyConnect: true,
-      maxRetriesPerRequest: 0,
-      commandTimeout: 1000,
-    })
+    const shared = await organization(PRIMARY, 'Shared')
+    await member(shared, SOCIAL, OrganizationMemberRole.MEMBER, false)
+    const client = realRedis()
+    const creatorKey = analyticsConsentCacheKey('creator', org)
+    const changed = jest.fn(() =>
+      Promise.all([client.get(creatorKey), dataSource.getRepository(Organization).findOneByOrFail({ id: org })]),
+    )
     const runner = dataSource.createQueryRunner()
     const migration = new ProductAnalyticsConsent1795420800000()
     try {
@@ -233,10 +232,21 @@ describeIfDatabase('LinkedIdentityService.adopt (integration, real Postgres)', (
       const subjects = { users: [], organizations: [org] }
       const send = jest.fn(async () => {})
       expect(await consent.dispatch(subjects, new Date(), send)).toBe(true)
-      await new LinkedIdentityService(dataSource, client, events).adopt(PRIMARY, SOCIAL)
+      expect(await client.get(creatorKey)).toBe(SOCIAL)
+      const linker = new LinkedIdentityService(dataSource, client, events)
+      events.on('organization.creator.changed', changed)
+      await linker.adopt(PRIMARY, SOCIAL)
+      expect(changed.mock.calls).toEqual([[{ organizationId: org, userId: PRIMARY }]])
+      await expect(changed.mock.results[0].value).resolves.toEqual([
+        null,
+        expect.objectContaining({ createdBy: PRIMARY }),
+      ])
       expect(await consent.dispatch(subjects, new Date(), send)).toBe(false)
       expect(send).toHaveBeenCalledTimes(1)
+      await linker.adopt(PRIMARY, SOCIAL)
+      expect(changed).toHaveBeenCalledTimes(1)
     } finally {
+      events.off('organization.creator.changed', changed)
       client.disconnect()
       await migration.down(runner)
       await runner.release()
@@ -455,7 +465,14 @@ describeIfDatabase('LinkedIdentityService.adopt (integration, real Postgres)', (
     await apiKey(org, SOCIAL, 'ci')
     redis.del.mockRejectedValueOnce(new Error('connection lost'))
 
-    await service.adopt(PRIMARY, SOCIAL)
+    const changed = jest.fn()
+    events.on('organization.creator.changed', changed)
+    try {
+      await service.adopt(PRIMARY, SOCIAL)
+      expect(changed).not.toHaveBeenCalled()
+    } finally {
+      events.off('organization.creator.changed', changed)
+    }
 
     expect(redis.del).toHaveBeenCalledTimes(1)
     expect(await dataSource.getRepository(ApiKey).findOneByOrFail({ name: 'ci' })).toMatchObject({ userId: PRIMARY })
@@ -526,11 +543,17 @@ describeIfDatabase('LinkedIdentityService.adopt (integration, real Postgres)', (
 
     it('changes nothing when a listener fails', async () => {
       const fail = async () => Promise.reject(new Error('listener failed'))
+      const changed = jest.fn()
+      events.on('organization.creator.changed', changed)
       events.on(UserEvents.LINKED, fail)
 
-      await expect(service.adopt(PRIMARY, SOCIAL).finally(() => events.off(UserEvents.LINKED, fail))).rejects.toThrow(
-        'listener failed',
-      )
+      try {
+        await expect(service.adopt(PRIMARY, SOCIAL)).rejects.toThrow('listener failed')
+        expect(changed).not.toHaveBeenCalled()
+      } finally {
+        events.off('organization.creator.changed', changed)
+        events.off(UserEvents.LINKED, fail)
+      }
 
       expect(await connected()).toEqual([`${PRIMARY} openai`, `${SOCIAL} chatgpt`, `${SOCIAL} openai`])
       expect(await boxKeys()).toEqual(['box-own', 'box-primary', 'box-shared'])
