@@ -314,6 +314,52 @@ Keep the direct rule unless GitHub can enforce the trusted workflow source.
 Missing or failing CodeRabbit results must still block entry even if another job with
 the same name succeeds.
 
+### macOS tests on pull requests
+
+A macOS test job that runs gates every PR. On an ordinary PR, a macOS job that no runner picks up does not.
+
+| Run | macOS test jobs | Wait for a macOS runner |
+| --- | --- | --- |
+| Ordinary ready PR | `Rust`, `Go`, `Python` and `Node.js Tests (…, optional)` | Up to the grace period |
+| Release PR, its own runs and its queue entry | The regular jobs | Until they finish |
+| Main push, weekly and manual runs | The regular jobs | Until they finish |
+
+The `changes` job reads the PR title with the [release classifier](../actions/is-release-pr/action.yml) and sets `macos-optional` for an ordinary PR.
+The optional jobs run the same steps as the regular macOS jobs and stay out of the `needs` of `Test (conclusion)`.
+Rust and Go skip their regular macOS job; Python and Node drop the macOS rows from their regular matrix.
+
+After its `needs` finish, `Test (conclusion)` reads the optional jobs of the run and decides per job:
+
+| Optional job state | Effect on `Test (conclusion)` |
+| --- | --- |
+| Succeeded | Passes |
+| Failed, timed out, or cancelled after it started | Fails |
+| Running | Waits for the result |
+| Still queued after the grace period, or cancelled before it started | Passes with a warning |
+
+- The grace period is 10 minutes after the other test jobs finish, unless the variable below changes it.
+- A failed `Go Tests (darwin-arm64, optional)` fails `Test (conclusion)`; one still queued 10 minutes later leaves it green.
+- A job that starts after the conclusion reported can still fail on the PR without blocking it. The next main push or release PR is then the gate.
+
+Reruns keep an earlier failure:
+
+- The step reads every attempt of the run. If a job failed and its rerun finds no runner, the failure stands.
+- A passing rerun clears the failure, and the newest result that ran always decides.
+- Rerunning only an optional macOS job does not rerun `Test (conclusion)`. Use **Re-run failed jobs**, or rerun the conclusion as well.
+
+A title edit alone does not rerun Test. A PR retitled as a release keeps its last classification until its next push.
+The merge queue classifies the entry again and requires macOS for a release.
+macOS Clippy in Lint stays required on every PR.
+
+Two repository variables tune this; both apply to runs that start after the change:
+
+```bash
+# Wait for macOS runners without a limit, as before the optional jobs.
+gh variable set BOXLITE_CI_MACOS_REQUIRED --repo boxlite-ai/boxlite --body true
+# Change the grace period, in minutes. A value that is not a number fails the step.
+gh variable set BOXLITE_CI_MACOS_RUNNER_WAIT_MINUTES --repo boxlite-ai/boxlite --body 20
+```
+
 ### CI sampling in the merge queue
 
 All PRs enter the merge queue. Test and Lint share a [queue CI planner](../actions/plan-merge-queue-ci/action.yml).
@@ -500,7 +546,7 @@ Linux ARM64 and macOS ARM64 Go jobs download the same ARM64 guest and build thei
 Rerunning either Go job rebuilds those local inputs and reuses the guest artifact.
 
 If the x64 guest fails, both ARM64 hosts can still build and test using the shared ARM64 guest.
-The required Test conclusion includes each producer and test job.
+The required Test conclusion includes each producer and test job. It reads the [optional macOS jobs](#macos-tests-on-pull-requests) of an ordinary PR separately.
 
 When Rust is selected, the unit matrix and the Linux x64 guest build can start together.
 

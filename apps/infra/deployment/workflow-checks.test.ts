@@ -1094,21 +1094,23 @@ function workflowConfig(fullMatrix: string) {
   }
 }
 
-test('only ordinary queue entries remove macOS rows from the SDK matrices', t => {
+test('ordinary queue entries and ordinary PRs remove macOS rows from the gated SDK matrices', t => {
   const changes = coverageWorkflow.jobs.changes
   const selection = changes.steps.find((step: any) => step.id === 'native')
   assert.equal(selection.env.IS_RELEASE, '${{ steps.queue.outputs.is-release }}')
   const dir = mkdtempSync(join(tmpdir(), 'test-platforms-'))
   t.after(() => rmSync(dir, { recursive: true, force: true }))
-  for (const [name, release, full] of [
-    ['routine queue', 'false', 'false'], ['release queue', 'true', 'false'],
-    ['PR or push', '', 'false'], ['weekly or manual', '', 'true'],
+  assert.equal(selection.env.MACOS_OPTIONAL, changes.outputs['macos-optional'])
+  for (const [name, release, full, optional] of [
+    ['routine queue', 'false', 'false', 'false'], ['release queue', 'true', 'false', 'false'],
+    ['release PR or push', '', 'false', 'false'], ['weekly or manual', '', 'true', 'false'],
+    ['ordinary PR', '', 'false', 'true'],
   ]) {
     const { values, result } = workflowConfig(full)
     assert.equal(result.status, 0, result.stderr)
     const output = join(dir, name)
     const run = spawnSync('bash', ['-ec', selection.run], { encoding: 'utf8', env: { ...process.env,
-      GITHUB_OUTPUT: output, IS_RELEASE: release, PLATFORMS: values.get('platforms'),
+      GITHUB_OUTPUT: output, IS_RELEASE: release, MACOS_OPTIONAL: optional, PLATFORMS: values.get('platforms'),
       PYTHON_MATRIX: values.get('python-test-matrix'), NODE_MATRIX: values.get('node-test-matrix'),
     } })
     assert.equal(run.status, 0, run.stderr)
@@ -1117,8 +1119,14 @@ test('only ordinary queue entries remove macOS rows from the SDK matrices', t =>
       const key = sdk + '-test-matrix'
       assert.equal(changes.outputs[key], `\${{ steps.native.outputs.${key} }}`)
       const configured = JSON.parse(values.get(key)!)
-      const expected = release === 'false' ? configured.filter((r: any) => r.platform.target !== 'darwin-arm64') : configured
+      const linux = configured.filter((r: any) => r.platform.target !== 'darwin-arm64')
+      const macos = configured.filter((r: any) => r.platform.target === 'darwin-arm64')
+      assert.ok(macos.length > 0, sdk + ' has macOS rows to route')
+      const expected = release === 'false' || optional === 'true' ? linux : configured
       assert.deepEqual(JSON.parse(matrices[key]), expected, name + ' ' + sdk)
+      const optionalKey = sdk + '-macos-matrix'
+      assert.equal(changes.outputs[optionalKey], `\${{ steps.native.outputs.${optionalKey} }}`)
+      assert.deepEqual(JSON.parse(matrices[optionalKey]), optional === 'true' ? macos : [], name + ' optional ' + sdk)
     }
   }
 })

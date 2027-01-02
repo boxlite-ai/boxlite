@@ -3,8 +3,9 @@
 
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { readFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
+import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
@@ -21,13 +22,18 @@ function evaluate(expression: string, context: any): any {
     .replace(/\.([a-zA-Z_][\w]*-[\w-]+)/g, '["$1"]'), context, { timeout: 1000 })
 }
 
-function context(event: string, draft = false, selected = true) {
+const macosOptionalJobs = ['rust-macos-optional', 'go-darwin-arm64-optional', 'python-macos-optional', 'node-macos-optional']
+
+function context(event: string, draft = false, selected = true, release = false, required = '') {
   const github = { event_name: event, event: { pull_request: { draft } }, ref: 'refs/pull/42/merge' }
   const filter = Object.fromEntries([...sdkSuites, 'api', 'setup', 'infra'].map((suite) => [suite, String(selected)]))
   const spec = workflow().jobs.changes.outputs
   const outputs = Object.fromEntries([...sdkSuites, 'api', 'setup'].map((suite) => [suite,
     String(evaluate(spec[suite], { github, steps: { filter: { outputs: filter } } }))]))
   outputs.infra = String(selected)
+  outputs['macos-optional'] = String(evaluate(spec['macos-optional'],
+    { github, vars: { BOXLITE_CI_MACOS_REQUIRED: required },
+      steps: { release: { outputs: { 'is-release': event === 'pull_request' ? String(release) : '' } } } }))
   return { github, cancelled: () => false, needs: { changes: { result: 'success', outputs } } }
 }
 
@@ -107,7 +113,11 @@ test('Go and Rust selection follows the artifacts each suite uses', () => {
   ctx.needs.changes.outputs.rust = 'false'
   const native = Object.entries<any>(jobs).filter(([id]) => id.startsWith('build-test-') || id === 'go' || id.startsWith('go-'))
   for (const [id, job] of native) {
-    assert.equal(evaluate(job.if, ctx), true, id)
+    assert.equal(evaluate(job.if, ctx), id !== 'go-darwin-arm64', id)
+  }
+  const release = context('pull_request', false, true, true)
+  for (const [id, job] of native) {
+    assert.equal(evaluate(job.if, release), id !== 'go-darwin-arm64-optional', id)
   }
   ctx.needs.changes.outputs.rust = 'true'
   ctx.needs.changes.outputs.go = 'false'
@@ -219,6 +229,149 @@ test('the required conclusion propagates infrastructure regression failures', ()
     const run = spawnSync('bash', ['-eo', 'pipefail', '-c', script], { encoding: 'utf8', timeout: 10_000 })
     assert.equal(run.error, undefined)
     assert.equal(run.status === 0, result === 'success' || result === 'skipped', run.stderr)
+  }
+})
+
+test('an ordinary PR runs macOS tests outside the required conclusion', () => {
+  const { jobs } = workflow()
+  const gated = { 'rust-macos': 'rust-macos-optional', 'go-darwin-arm64': 'go-darwin-arm64-optional',
+    python: 'python-macos-optional', node: 'node-macos-optional' }
+  assert.deepEqual(Object.values(gated), macosOptionalJobs)
+  const needs = (id: string) => [jobs[id].needs].flat()
+  for (const [required, optional] of Object.entries(gated)) {
+    assert.ok(jobs['test-conclusion'].needs.includes(required), required)
+    assert.ok(!jobs['test-conclusion'].needs.includes(optional), optional + ' must not gate')
+    assert.deepEqual(jobs[optional].steps, jobs[required].steps, optional)
+    assert.deepEqual(needs(optional), needs(required), optional)
+    assert.equal(jobs[optional]['continue-on-error'], undefined, optional + ' must report its own failure')
+    assert.match(jobs[optional].name, /, optional\)$/)
+  }
+  const selected = (id: string, ctx: object) => evaluate(jobs[id].if, ctx)
+  const ordinary = context('pull_request')
+  for (const id of macosOptionalJobs) assert.equal(selected(id, ordinary), true, id)
+  for (const id of ['rust-macos', 'go-darwin-arm64']) assert.equal(selected(id, ordinary), false, id)
+  const unselected = context('pull_request', false, false)
+  for (const id of macosOptionalJobs) assert.equal(selected(id, unselected), false, id + ' follows the path filter')
+  const cases = [context('pull_request', false, true, true), context('pull_request', false, true, false, 'true'),
+    context('push'), context('schedule'), context('workflow_dispatch')]
+  for (const ctx of cases) {
+    for (const id of macosOptionalJobs) assert.equal(selected(id, ctx), false, id + ' ' + ctx.github.event_name)
+    for (const id of ['rust-macos', 'go-darwin-arm64']) assert.equal(selected(id, ctx), true, id + ' ' + ctx.github.event_name)
+  }
+  const queue = context('merge_group')
+  for (const id of macosOptionalJobs) assert.equal(selected(id, queue), false, id + ' in the queue')
+})
+
+test('a macOS job that got a runner gates an ordinary PR, and one still waiting does not', (t) => {
+  const job = workflow().jobs['test-conclusion']
+  const gate = job.steps.find((s: any) => s.env?.JOBS_URL)
+  assert.deepEqual(job.permissions, { actions: 'read' })
+  assert.equal(gate.if, "needs.changes.outputs.macos-optional == 'true'")
+  assert.equal(gate.env.SELECTED, '${{ toJSON(needs.changes.outputs) }}')
+  assert.match(gate.env.JOBS_URL, /\/actions\/runs\/\$\{\{ github\.run_id \}\}\/jobs$/)
+  assert.match(gate.run, /\$JOBS_URL\?filter=all&per_page=100&page=\$page/, 'earlier attempts must be read')
+  assert.equal(evaluate(gate.env.WAIT_MINUTES, { vars: {} }), '10')
+  assert.equal(evaluate(gate.env.WAIT_MINUTES, { vars: { BOXLITE_CI_MACOS_RUNNER_WAIT_MINUTES: '25' } }), '25')
+  const dir = mkdtempSync(join(tmpdir(), 'macos-gate-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  // The stand-in for curl serves one saved response per poll and repeats the last one.
+  writeFileSync(join(dir, 'curl'), '#!/bin/bash\nn=$(cat "$FAKE/n" 2>/dev/null || echo 0); n=$((n + 1)); echo "$n" > "$FAKE/n"\n' +
+    '[ ! -f "$FAKE/fail-from" ] || [ "$n" -lt "$(cat "$FAKE/fail-from")" ] || exit 22\n' +
+    'f="$FAKE/poll$n.json"; [ -f "$f" ] || f="$FAKE/last.json"; cat "$f"\n', { mode: 0o755 })
+  const names = Object.fromEntries(macosOptionalJobs.map((id) => [id, workflow().jobs[id].name.replace(/\$\{\{[^}]*\}\}/g, 'x')]))
+  // Real listings carry every step of every job, which makes them larger than one argument may be.
+  const steps = Array.from({ length: 40 }, (_, number) => ({ name: 'step ' + number, status: 'completed', number, padding: 'x'.repeat(900) }))
+  const row = (id: string, status: string, conclusion: string | null = null, runner: number | null = 7, attempt = 1) =>
+    ({ name: names[id] + ' (macos-15)', status, conclusion, runner_id: runner, run_attempt: attempt, steps })
+  const passed = (id: string) => row(id, 'completed', 'success')
+  const linuxFailure = { name: 'Rust Tests (linux-x64-gnu)', status: 'completed', conclusion: 'failure', runner_id: 3 }
+  const run = (polls: object[][], selected = { rust: 'true', go: 'true', python: 'true', node: 'true' }, key = 'jobs', wait = '0') => {
+    for (const file of ['n', 'poll1.json', 'poll2.json']) rmSync(join(dir, file), { force: true })
+    polls.forEach((jobs, i) => writeFileSync(join(dir, i === polls.length - 1 ? 'last.json' : `poll${i + 1}.json`), JSON.stringify({ [key]: jobs })))
+    return spawnSync('bash', ['-c', gate.run], { encoding: 'utf8', env: { ...process.env, FAKE: dir, PATH: dir + ':' + process.env.PATH,
+      GH_TOKEN: 'token', JOBS_URL: 'https://api.invalid/jobs', SELECTED: JSON.stringify(selected), WAIT_MINUTES: wait, POLL_SECONDS: '0' } })
+  }
+  const reads = () => Number(readFileSync(join(dir, 'n'), 'utf8'))
+  const others = (id: string) => macosOptionalJobs.filter((other) => other !== id).map(passed)
+  const listing = [...macosOptionalJobs.map(passed), linuxFailure]
+  assert.ok(JSON.stringify(listing).length > 131072, 'the listing must exceed the size of one argument')
+  assert.equal(run([listing]).status, 0, 'only optional macOS jobs are judged')
+  assert.notEqual(run([listing], undefined, 'message').status, 0, 'a response without a job list cannot pass')
+  for (const id of macosOptionalJobs) {
+    for (const conclusion of ['failure', 'timed_out', 'cancelled']) {
+      const result = run([[...others(id), row(id, 'completed', conclusion)]])
+      assert.equal(result.status, 1, id + ' ' + conclusion + ' on a runner must gate')
+      assert.match(result.stdout, /::error::/)
+    }
+    for (const [label, jobs] of [
+      ['queued', [...others(id), row(id, 'queued', null, 0)]],
+      ['queued with a null runner', [...others(id), row(id, 'queued', null, null)]],
+      ['not created', others(id)],
+      ['cancelled before a runner', [...others(id), row(id, 'completed', 'cancelled', 0)]],
+      ['cancelled with a null runner', [...others(id), row(id, 'completed', 'cancelled', null)]],
+    ] as const) {
+      const result = run([jobs as object[]])
+      assert.equal(result.status, 0, id + ' ' + label + ' must not gate: ' + result.stderr)
+      assert.match(result.stdout, /::warning::No macOS runner picked up /, id + ' ' + label)
+      assert.equal(reads(), 1, id + ' ' + label + ' is left out once the grace period is over')
+    }
+    // Inside the grace period a queued job is polled again, so its later result still gates.
+    const queued = [...others(id), row(id, 'queued', null, 0)]
+    const assigned = run([queued, [...others(id), row(id, 'in_progress')], [...others(id), row(id, 'completed', 'failure')]], undefined, 'jobs', '1')
+    assert.equal(assigned.status, 1, id + ' queued then failed within the grace period must gate')
+    assert.doesNotMatch(assigned.stdout, /::warning::/)
+    assert.equal(reads(), 3, id + ' is read until it has a result')
+    const late = run([queued, queued, [...others(id), passed(id)]], undefined, 'jobs', '1')
+    assert.equal(late.status, 0, late.stderr)
+    assert.doesNotMatch(late.stdout, /::warning::/, id + ' picked up within the grace period is judged, not left out')
+    assert.equal(reads(), 3)
+    const started = run([[...others(id), row(id, 'in_progress')], [...others(id), row(id, 'completed', 'failure')]])
+    assert.equal(started.status, 1, id + ' is awaited once it has a runner')
+    const finished = run([[...others(id), row(id, 'in_progress')], [...others(id), passed(id)]])
+    assert.equal(finished.status, 0, finished.stderr)
+    assert.doesNotMatch(finished.stdout, /::warning::/)
+    const failedFirst = row(id, 'completed', 'failure')
+    const stuckRerun = run([[...others(id), row(id, 'queued', null, 0, 2), failedFirst]])
+    assert.equal(stuckRerun.status, 1, id + ': a rerun without a runner cannot erase the earlier failure')
+    assert.equal(run([[...others(id), failedFirst, row(id, 'completed', 'success', 7, 2)]]).status, 0, id + ': a passing rerun clears it')
+    assert.equal(run([[...others(id), row(id, 'completed', 'failure', 7, 2), passed(id)]]).status, 1, id + ': the newest result decides')
+    const requeued = run([[...others(id), passed(id), row(id, 'queued', null, 0, 2)]])
+    assert.equal(requeued.status, 0, requeued.stderr)
+    assert.doesNotMatch(requeued.stdout, /::warning::/, id + ': an earlier pass stands when the rerun finds no runner')
+  }
+  const unselected = run([[passed('rust-macos-optional')]], { rust: 'true', go: 'false', python: 'false', node: 'false' })
+  assert.equal(unselected.status, 0, unselected.stderr)
+  assert.doesNotMatch(unselected.stdout, /::warning::/, 'an unselected suite is not awaited')
+  // One listing spans two pages: a full first page, then the page holding the macOS jobs.
+  const firstPage = Array.from({ length: 100 }, (_, i) => ({ name: 'Linux job ' + i, status: 'completed', conclusion: 'success', runner_id: 3, run_attempt: 1 }))
+  const failing = [...others('go-darwin-arm64-optional'), row('go-darwin-arm64-optional', 'completed', 'failure')]
+  assert.equal(run([firstPage, macosOptionalJobs.map(passed)]).status, 0, 'jobs on a second page are read')
+  assert.equal(run([firstPage, failing]).status, 1, 'a failure on a second page gates')
+  writeFileSync(join(dir, 'fail-from'), '2')
+  assert.notEqual(run([firstPage, macosOptionalJobs.map(passed)]).status, 0, 'an unreadable second page cannot pass')
+  writeFileSync(join(dir, 'fail-from'), '1')
+  assert.notEqual(run([[]]).status, 0, 'an unreadable job list cannot pass')
+  rmSync(join(dir, 'fail-from'))
+  assert.notEqual(run([macosOptionalJobs.map(passed)], undefined, 'jobs', 'soon').status, 0, 'a non-numeric grace period cannot pass')
+})
+
+test('the PR release classifier decides whether macOS tests gate', () => {
+  const { changes } = workflow().jobs
+  const ids = changes.steps.map((step: any) => step.id)
+  const classify = changes.steps[ids.indexOf('release')]
+  assert.equal(classify.uses, './.github/actions/is-release-pr')
+  assert.ok(ids.indexOf('release') < ids.indexOf('queue'), 'steps after queue follow the queue plan')
+  for (const [event, runs] of [['pull_request', true], ['merge_group', false], ['push', false]] as const) {
+    assert.equal(evaluate(classify.if, { github: { event_name: event } }), runs, event)
+  }
+  for (const [event, release, required, optional] of [
+    ['pull_request', 'false', '', true], ['pull_request', 'true', '', false],
+    ['pull_request', 'false', 'true', false], ['pull_request', 'false', 'false', true],
+    ['merge_group', '', '', false], ['push', '', '', false], ['schedule', '', '', false], ['workflow_dispatch', '', '', false],
+  ] as const) {
+    const ctx = { github: { event_name: event }, vars: { BOXLITE_CI_MACOS_REQUIRED: required },
+      steps: { release: { outputs: { 'is-release': release } } } }
+    assert.equal(evaluate(changes.outputs['macos-optional'], ctx), optional, [event, release, required].join(' '))
   }
 })
 
