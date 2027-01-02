@@ -738,7 +738,9 @@ GitHub's separate managed Code Quality analysis is unchanged.
 
 The `analyze` job is a matrix over `actions`, `c-cpp`, `go`, `javascript-typescript`, `python` and
 `rust`. All use `build-mode: none` (source only, no compile) except `go`, whose extractor has to
-observe a real build and therefore uses `autobuild`.
+observe a real build and therefore uses `autobuild`. Go extraction sets `GOFLAGS=-tags=boxlite_runner`
+so the Runner-only SDK files in `sdks/go` are included while `apps/runner` resolves their methods.
+The tag stays scoped to extraction and Runner builds; the public SDK keeps its default surface.
 
 On a cold runner, `Initialize CodeQL` downloads the official Linux x64 gzip bundle to a temporary file before extracting it.
 The log reports download and extraction times separately. Review the CLI version in the `tools` URL when updating the CodeQL Action.
