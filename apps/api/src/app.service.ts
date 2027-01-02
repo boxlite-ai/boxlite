@@ -10,6 +10,7 @@ import { UserService } from './user/user.service'
 import { ApiKeyService } from './api-key/api-key.service'
 import { EventEmitterReadinessWatcher } from '@nestjs/event-emitter'
 import { SystemRole } from './user/enums/system-role.enum'
+import { BOXLITE_ADMIN_USER_ID } from './user/constants/admin-user.constant'
 import { TypedConfigService } from './config/typed-config.service'
 import { SchedulerRegistry } from '@nestjs/schedule'
 import { RegionService } from './region/services/region.service'
@@ -22,8 +23,6 @@ import { PlatformReason } from './common/context/platform-reason.enum'
 import { assertPostgresVersion } from './common/utils/postgres-version.util'
 import { InjectDataSource } from '@nestjs/typeorm'
 import { DataSource } from 'typeorm'
-
-export const BOXLITE_ADMIN_USER_ID = 'boxlite-admin'
 
 @Injectable()
 export class AppService implements OnApplicationBootstrap, OnApplicationShutdown {

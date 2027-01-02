@@ -11,6 +11,7 @@ import { checkpointConfig } from './checkpoint-config'
 import { customDomainConfig } from './custom-domain-config'
 import { secretServerConfig } from './secret-server-config'
 import { cloudAppConfig } from './cloud-app-config'
+import { adminConfig } from './admin-config'
 
 /**
  * A whole number at least 1, or a hard failure.
@@ -999,9 +1000,7 @@ const configuration = {
     name: process.env.DEFAULT_REGION_NAME || 'us',
     enforceQuotas: process.env.DEFAULT_REGION_ENFORCE_QUOTAS === 'true',
   },
-  admin: {
-    apiKey: process.env.ADMIN_API_KEY,
-  },
+  admin: adminConfig(),
   skipUserEmailVerification: process.env.SKIP_USER_EMAIL_VERIFICATION === 'true',
   // Whether a newly created non-default organization starts suspended until a
   // payment method exists. Separate from billingApiUrl on purpose: pointing the
