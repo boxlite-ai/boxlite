@@ -19,6 +19,10 @@ receivers:
 
 processors:
   - gomod: github.com/boxlite-ai/otel-collector/exporter v0.0.1
+    import: github.com/boxlite-ai/otel-collector/exporter/boxlogs
+    name: boxlogs
+    path: otel-collector/exporter
+  - gomod: github.com/boxlite-ai/otel-collector/exporter v0.0.1
     import: github.com/boxlite-ai/otel-collector/exporter/boxmetric
     name: boxmetric
     path: otel-collector/exporter

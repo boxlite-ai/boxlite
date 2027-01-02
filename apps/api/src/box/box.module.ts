@@ -14,6 +14,7 @@ import { BoxMetricController } from './controllers/box-metric.controller'
 import { BoxSecretBindingsController } from './controllers/box-secret-bindings.controller'
 import { BoxController } from './controllers/box.controller'
 import { FeatureUsageController } from './controllers/feature-usage.controller'
+import { BoxLogController } from './controllers/box-log.controller'
 import { BoxService } from './services/box.service'
 import { BoxRuntimeOperationsService } from './services/box-runtime-operations.service'
 import { SecretServerClient } from './services/secret-server-client'
@@ -140,6 +141,7 @@ import { BoxCreationCompensationService } from './services/box-creation-compensa
     ManagedDomainController,
     CustomDomainMaintenanceController,
     FeatureUsageController,
+    BoxLogController,
   ],
   providers: [
     {

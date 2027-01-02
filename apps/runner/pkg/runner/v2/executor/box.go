@@ -81,6 +81,10 @@ func (e *Executor) startBox(ctx context.Context, job *apiclient.Job) (any, error
 		return nil, fmt.Errorf("failed to unmarshal payload: %w", err)
 	}
 
+	if payload.RuntimeLogsEnabled == nil {
+		disabled := false
+		payload.RuntimeLogsEnabled = &disabled
+	}
 	daemonVersion, err := e.backend.Start(bl.DirectV2(ctx), job.ResourceId, payload)
 	if err != nil {
 		return nil, common.FormatRecoverableError(err)

@@ -67,7 +67,7 @@ import {
   apiKeyValidationCacheKeyLegacy,
 } from '../../common/utils/api-key'
 
-type BoxCreationPolicy = Pick<Organization, 'nestedVirtualizationEnabled' | 'nativeVmmEnabled'>
+type BoxCreationPolicy = Pick<Organization, 'nestedVirtualizationEnabled' | 'nativeVmmEnabled' | 'runtimeLogsEnabled'>
 type BoxDispatchPolicy = BoxCreationPolicy &
   Pick<Organization, 'id' | 'boxMetadata' | 'maxCpuPerBox' | 'maxMemoryPerBox' | 'maxDiskPerBox'>
 
@@ -217,6 +217,7 @@ export class OrganizationService implements OnModuleInit, TrackableJobExecutions
           id: true,
           nestedVirtualizationEnabled: true,
           nativeVmmEnabled: true,
+          runtimeLogsEnabled: true,
           ...(stage === 'dispatch' && {
             name: true,
             boxLimitedNetworkEgress: true,
@@ -237,10 +238,42 @@ export class OrganizationService implements OnModuleInit, TrackableJobExecutions
       const policy = {
         nestedVirtualizationEnabled: organization.nestedVirtualizationEnabled === true,
         nativeVmmEnabled: organization.nativeVmmEnabled === true,
+        runtimeLogsEnabled: organization.runtimeLogsEnabled === true,
       }
       if (cacheEnabled && generation === this.boxPolicyGeneration) this.boxAdmissionCache.set(id, policy)
       return policy
     })
+  }
+
+  async setRuntimeLogsEnabled(
+    organizationId: string,
+    enabled: boolean,
+  ): Promise<{ before: { runtimeLogsEnabled: boolean }; after: { runtimeLogsEnabled: boolean } }> {
+    const next = enabled === true
+    const prev = await this.organizationRepository.manager.transaction(async (manager) => {
+      const org = await manager.findOne(Organization, {
+        where: { id: organizationId },
+        select: { id: true, runtimeLogsEnabled: true },
+        lock: { mode: 'pessimistic_write' },
+      })
+      if (!org) throw new NotFoundException('Organization not found')
+      await manager.update(Organization, organizationId, { runtimeLogsEnabled: next })
+      return org.runtimeLogsEnabled === true
+    })
+    this.boxPolicyGeneration++
+    this.boxAdmissionCache.delete(canonicalOrganizationId(organizationId))
+    await invalidateOrganizationAccessCache(this.redis, organizationId)
+    return { before: { runtimeLogsEnabled: prev }, after: { runtimeLogsEnabled: next } }
+  }
+
+  async findRuntimeLogsEnabledIds(organizationIds: string[]): Promise<Set<string>> {
+    if (organizationIds.length === 0) return new Set()
+    const rows = await this.organizationRepository.find({
+      where: { id: In(organizationIds), runtimeLogsEnabled: true },
+      select: { id: true },
+      cache: false,
+    })
+    return new Set(rows.map((row) => row.id))
   }
 
   async findByIds(organizationIds: string[]): Promise<Organization[]> {

@@ -31,6 +31,12 @@ export const boxMetricSchema = readFileSync(
     : new URL('box-metric.sql', schemaSource),
   'utf8',
 )
+export const boxLogSchema = readFileSync(
+  typeof schemaSource === 'string'
+    ? resolve(dirname(schemaSource), 'box-log.sql')
+    : new URL('box-log.sql', schemaSource),
+  'utf8',
+)
 
 export const OPENAPI_READER_USERNAME = 'otel_openapi_reader'
 
@@ -51,7 +57,7 @@ export function renderBaseClickHouseSchema(retentionHours = DEFAULT_CLICKHOUSE_R
 }
 
 export function renderClickHouseSchema(retentionHours = DEFAULT_CLICKHOUSE_RETENTION_HOURS) {
-  return renderBaseClickHouseSchema(retentionHours) + '\n' + boxMetricSchema
+  return renderBaseClickHouseSchema(retentionHours) + '\n' + boxMetricSchema + '\n' + boxLogSchema
 }
 
 function shellLiteral(value: string) {

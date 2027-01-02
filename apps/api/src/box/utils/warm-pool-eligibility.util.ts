@@ -42,11 +42,15 @@ export function requiresFreshBox(
     boxLimitedNetworkEgress?: boolean
     nestedVirtualizationEnabled?: boolean
     nativeVmmEnabled?: boolean
+    runtimeLogsEnabled?: boolean
   },
   resolvedImage: Pick<ResolvedImage, 'isOrgOwned'>,
 ): boolean {
   // Both the VMM and nesting are fixed when the Runner creates the Box.
   if (organization.nestedVirtualizationEnabled === true || organization.nativeVmmEnabled === true) return true
+
+  // Runtime log subscriptions must be registered before VM boot; warm-pool boxes are already started.
+  if (organization.runtimeLogsEnabled === true) return true
 
   // The pool is curated-only, and this is the near side of that: a warm box is
   // created without an organization and handed to whichever one claims it, so a

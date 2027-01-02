@@ -543,7 +543,7 @@ Environment=BOXLITE_HOME_DIR=/var/lib/boxlite
 Environment=AWS_REGION=${input.awsRegion}
 Environment=OTEL_LOGGING_ENABLED=true
 Environment=OTEL_TRACING_ENABLED=true
-Environment=OTEL_EXPORTER_OTLP_ENDPOINT=${input.otelEndpoint}${input.boxMetricsEnabled ? `\nEnvironment=BOX_METRICS_ENDPOINT=${input.otelEndpoint}` : ''}${
+Environment=OTEL_EXPORTER_OTLP_ENDPOINT=${input.otelEndpoint}${input.boxMetricsEnabled ? `\nEnvironment=BOX_METRICS_ENDPOINT=${input.otelEndpoint}\nEnvironment=BOXLITE_RUNTIME_LOGS_COLLECTOR_URL=${input.otelEndpoint}` : ''}${
     input.ghcrSecretArn
       ? `
 # ghcr: username + secret ARN are non-secret; the start-wrapper fetches the TOKEN at runtime.

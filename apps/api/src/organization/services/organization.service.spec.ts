@@ -100,11 +100,15 @@ describe('OrganizationService Box creation policy', () => {
     try {
       const admission = () => service.readBoxCreationPolicy('org-1', 'admission')
       await expect(admission()).resolves.toHaveProperty('nativeVmmEnabled', false)
-      const updated = { nativeVmmEnabled: true, nestedVirtualizationEnabled: true }
+      const updated = { nativeVmmEnabled: true, nestedVirtualizationEnabled: true, runtimeLogsEnabled: true }
       organizationRepository.findOne.mockResolvedValue(organization(updated))
       clock.mockReturnValue(59_999)
       await expect(service.readBoxCreationPolicy('org-1', 'dispatch')).resolves.toMatchObject(updated)
-      await expect(admission()).resolves.toEqual({ nativeVmmEnabled: false, nestedVirtualizationEnabled: false })
+      await expect(admission()).resolves.toEqual({
+        nativeVmmEnabled: false,
+        nestedVirtualizationEnabled: false,
+        runtimeLogsEnabled: false,
+      })
       clock.mockReturnValue(60_000)
       await expect(admission()).resolves.toEqual(updated)
       expect(organizationRepository.findOne).toHaveBeenCalledTimes(3)

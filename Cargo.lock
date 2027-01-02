@@ -610,6 +610,7 @@ name = "boxlite-c"
 version = "0.19.3"
 dependencies = [
  "boxlite",
+ "boxlite-shared",
  "boxlite-test-utils",
  "cbindgen",
  "futures",

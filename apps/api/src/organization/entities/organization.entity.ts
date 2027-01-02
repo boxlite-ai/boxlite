@@ -182,6 +182,9 @@ export class Organization {
   @Column({ type: 'boolean', default: false })
   nativeVmmEnabled = false
 
+  @Column({ name: 'runtime_logs_enabled', type: 'boolean', default: false })
+  runtimeLogsEnabled = false
+
   @Column({ name: 'app_hosting_permissions', type: 'text', array: true, default: () => "'{}'::text[]" })
   appHostingPermissions: OrganizationResourcePermission[]
 

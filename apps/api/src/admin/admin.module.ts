@@ -29,6 +29,7 @@ import { AdminUsageService } from './services/usage.service'
 import { AdminOrganizationNestedVirtualizationController } from './controllers/organization-nested-virtualization.controller'
 import { AdminOrganizationNativeVmmController } from './controllers/organization-native-vmm.controller'
 import { AdminOrganizationAppHostingPermissionsController } from './controllers/organization-app-hosting-permissions.controller'
+import { AdminOrganizationRuntimeLogsController } from './controllers/organization-runtime-logs.controller'
 
 @Module({
   imports: [
@@ -60,6 +61,7 @@ import { AdminOrganizationAppHostingPermissionsController } from './controllers/
     AdminOrganizationNestedVirtualizationController,
     AdminOrganizationNativeVmmController,
     AdminOrganizationAppHostingPermissionsController,
+    AdminOrganizationRuntimeLogsController,
   ],
   providers: [
     AdminOrganizationOverviewService,

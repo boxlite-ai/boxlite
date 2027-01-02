@@ -13,9 +13,10 @@ type BootLimits struct {
 }
 
 type StartBoxOptions struct {
-	BootLimits BootLimits        `json:"bootLimits"`
-	AuthToken  *string           `json:"authToken,omitempty"`
-	Metadata   map[string]string `json:"metadata,omitempty"`
+	BootLimits         BootLimits        `json:"bootLimits"`
+	AuthToken          *string           `json:"authToken,omitempty"`
+	Metadata           map[string]string `json:"metadata,omitempty"`
+	RuntimeLogsEnabled *bool             `json:"runtimeLogsEnabled,omitempty"`
 }
 
 // CreateBoxDTO carries two unrelated "user" fields. OsUser is a Daytona-era
@@ -57,6 +58,9 @@ type CreateBoxDTO struct {
 
 	// Selects Native for a new Box. Replays keep the saved VMM.
 	NativeVmm bool `json:"nativeVmm,omitempty"`
+
+	// Control-plane authorized runtime logs flag for this boot.
+	RuntimeLogsEnabled bool `json:"runtimeLogsEnabled,omitempty"`
 
 	// Nullable for backward compatibility
 	OrganizationId *string `json:"organizationId,omitempty"`

@@ -578,7 +578,9 @@ export const deployStack = ({
   const { RUNNER_INTERNAL_LOGS_ENABLED, ...runnerSettings } = inputs.runnerEnvironment
   const runnerEnvironment: Record<string, $util.Input<string>> = {
     ...runnerSettings,
-    ...(clickhouse.active ? { BOX_METRICS_ENDPOINT: collector.otlpUrl } : {}),
+    ...(clickhouse.active
+      ? { BOX_METRICS_ENDPOINT: collector.otlpUrl, BOXLITE_RUNTIME_LOGS_COLLECTOR_URL: collector.otlpUrl }
+      : {}),
     OTEL_EXPORTER_OTLP_ENDPOINT: collector.otlpUrl,
   }
   // OS Config publishes the fetch URL and enrolled host identity together.

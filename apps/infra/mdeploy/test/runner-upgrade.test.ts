@@ -807,6 +807,10 @@ test('the Runner network scope and metrics endpoint are independent', () => {
       const block = unitEnvironmentBlock({ apiUrl: 'https://api.dev.boxlite.ai', otlpUrl, cloudScope, boxMetricsEnabled })
       assert.deepEqual(block.match(/'BOXLITE_GCP_NETWORK=[^']*'/g) ?? [], cloudScope ? [`'BOXLITE_GCP_NETWORK=${cloudScope}'`] : [])
       assert.deepEqual(block.match(/'BOX_METRICS_ENDPOINT=[^']*'/g) ?? [], boxMetricsEnabled ? [`'BOX_METRICS_ENDPOINT=${otlpUrl}'`] : [])
+      assert.deepEqual(
+        block.match(/'BOXLITE_RUNTIME_LOGS_COLLECTOR_URL=[^']*'/g) ?? [],
+        boxMetricsEnabled ? [`'BOXLITE_RUNTIME_LOGS_COLLECTOR_URL=${otlpUrl}'`] : [],
+      )
     }
   }
 })

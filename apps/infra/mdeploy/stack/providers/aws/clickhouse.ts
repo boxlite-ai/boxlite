@@ -28,6 +28,7 @@ import {
   encodeClickHouseUserData,
   renderClickHouseSchema,
   boxMetricSchema,
+  boxLogSchema,
   renderClickHouseLogReaderSql,
 } from '../../clickhouse-host.ts'
 import type { ClickHouse, ClickHouseProvider, ClickHouseRequest } from '../../clickhouse.ts'
@@ -262,6 +263,7 @@ export const awsClickHouseProvider =
         triggers: [
           retentionHours,
           boxMetricSchema,
+          boxLogSchema,
           instance.id,
           volume.id,
           userData,

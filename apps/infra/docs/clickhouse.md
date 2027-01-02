@@ -131,8 +131,10 @@ Supply these three values together in the encrypted stage store:
 The historical `_ARN` suffix remains part of the shared input contract. The selected cloud’s guide
 defines its credential-address format and rotation behavior. Keep passwords out of the URL.
 Provision the [telemetry schema](../clickhouse/otel-schema-v0.144.0.sql), the
-[Box history table](../clickhouse/box-metric.sql) and appropriate reader/writer
-grants before deploying; the collector does not create tables automatically.
+[Box history table](../clickhouse/box-metric.sql), the
+[Box runtime logs table](../clickhouse/box-log.sql) and appropriate reader/writer
+grants (verifying `INSERT` on `otel.box_log` for the writer role) before deploying;
+the collector does not create tables automatically.
 
 ## Retained data
 
@@ -148,6 +150,36 @@ A healthy VM does not prove tables exist or that the collector can insert into t
 4. Verify timestamps and retention, then check any organization OTLP destination separately.
 
 Inspect platform logs and application telemetry independently.
+
+## Box runtime logs storage and ingestion
+
+Box runtime logs (`main` and non-TTY `exec` / SSH command output) are stored in
+`otel.box_log` and ingested through the existing `otel-collector` service:
+
+- **Schema**: [box-log.sql](../clickhouse/box-log.sql) creates `otel.box_log`
+  (`MergeTree`, 7 columns: `organization_id`, `box_id`, `timestamp` as monotonic
+  `DateTime64(9, 'UTC')`, `source`, `stream`, `execution_id`, `body`;
+  `PARTITION BY toDate(timestamp)`, `ORDER BY (organization_id, box_id, timestamp)`,
+  `TTL toDateTime(timestamp) + INTERVAL 3 DAY DELETE`, `ttl_only_drop_parts = 1`).
+  Each Box stamps lines with strictly monotonic nanosecond timestamps so multi-line
+  bursts within the same millisecond preserve exact emission order.
+- **Collector processor**: `apps/otel-collector/config.yaml` attaches the `boxlogs`
+  processor to the standard OTLP/HTTP (`4318`) `logs` pipeline. ClickHouse-enabled
+  stacks explicitly set `BOXLITE_RUNTIME_LOGS_COLLECTOR_URL` on the Runner to the
+  trusted internal Collector base URL (never falling back to
+  `OTEL_EXPORTER_OTLP_ENDPOINT`, because the Runner sends its bearer credential).
+  Requests without `X-BoxLite-Logs: v1` pass straight through to `boxlite_exporter`.
+  Runner runtime-log batches (capped at 128 distinct boxes, 256 records, and 256 KiB)
+  are verified in bulk via `POST /api/runners/me/box-log-owners` (forwarding the
+  Runner bearer token), filtered to owned boxes in allowlisted organizations, written
+  synchronously via `async_insert=1&wait_for_async_insert=1` to `otel.box_log`, and
+  terminated before customer telemetry fan-out.
+- **Organization allowlist**: `organization.runtime_logs_enabled` defaults to `false`
+  and is managed exclusively by platform admins via
+  `GET/PUT /api/admin/organizations/{organizationId}/runtime-logs`. Enabled organizations
+  bypass the warm pool so log subscriptions arm before VM boot (including post-restore
+  reattachment on memory checkpoint restores); boxes already running when the flag is
+  enabled begin collecting on their next restart or restore.
 
 Sources: [shared contract](../mdeploy/stack/clickhouse.ts), [schema renderer](../mdeploy/stack/clickhouse-host.ts), [collector](../../otel-collector/config.yaml).
 

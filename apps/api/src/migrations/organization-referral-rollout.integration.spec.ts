@@ -8,6 +8,7 @@ import { OrganizationRole } from '../organization/entities/organization-role.ent
 import { OrganizationUser } from '../organization/entities/organization-user.entity'
 import { Organization } from '../organization/entities/organization.entity'
 import appDataSource from './data-source'
+import { AddRuntimeLogsAllowlist1798630000000 } from './pre-deploy/1798630000000-add-runtime-logs-allowlist-migration'
 import { AddNativeVmmAllowlist1797897600000 } from './pre-deploy/1797897600000-add-native-vmm-allowlist-migration'
 
 const describeWithDatabase = process.env.DB_HOST ? describe : describe.skip
@@ -47,8 +48,8 @@ describeWithDatabase('organization referral storage rollout', () => {
     const previous = new DataSource({
       ...connection,
       entities: [],
-      // Supply the current Organization column before the two referral migrations we roll back.
-      migrations: [...releasedMigrations, AddNativeVmmAllowlist1797897600000],
+      // Supply the current Organization columns before the two referral migrations we roll back.
+      migrations: [...releasedMigrations, AddRuntimeLogsAllowlist1798630000000, AddNativeVmmAllowlist1797897600000],
     })
     const expanded = new DataSource({ ...connection, entities: [], migrations: [preDeploy] })
     const current = new DataSource({

@@ -182,6 +182,7 @@ func (c *Client) RunProxy(ctx context.Context, t ProxyTicket, raw json.RawMessag
 			return nil, err
 		}
 	}
+	reclaimLogs := func() {}
 	switch cmd.Operation {
 	case "abort_update":
 		proof, e := bx.RunnerProxy(ctx, raw)
@@ -220,6 +221,10 @@ func (c *Client) RunProxy(ctx context.Context, t ProxyTicket, raw json.RawMessag
 				return nil, err
 			}
 		}
+		bx, reclaimLogs, err = c.PrepareBoxForBoot(ctx, t.Box)
+		if err != nil {
+			return nil, err
+		}
 	case "stop", "verify_exit":
 		if _, err = bx.RunnerProxy(ctx, raw); err != nil {
 			return nil, err
@@ -240,8 +245,11 @@ func (c *Client) RunProxy(ctx context.Context, t ProxyTicket, raw json.RawMessag
 	// A previous operation may have installed successfully and lost only
 	// its reply. Inspect never reopens a route or transmits credentials.
 	proof, err := bx.RunnerProxy(ctx, raw)
-	if err != nil && cmd.Operation != "inspect" {
-		return bx.RunnerProxy(ctx, inspect)
+	if err != nil {
+		reclaimLogs()
+		if cmd.Operation != "inspect" {
+			return bx.RunnerProxy(ctx, inspect)
+		}
 	}
 	return proof, err
 }

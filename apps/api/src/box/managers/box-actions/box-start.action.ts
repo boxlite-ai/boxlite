@@ -166,11 +166,14 @@ export class BoxStartAction extends BoxAction {
       (await resolveNestedVirtualization(runnerAdapter, this.configService.getOrThrow('runnerHealthTimeout') * 1000))
     if (!(await ownsBoxLock(this.redisLockProvider, box.id, context))) return DONT_SYNC_AGAIN
     if (!this.outboundReady(runner, dispatchBox)) return DONT_SYNC_AGAIN
+    const runtimeLogsEnabled =
+      box.organizationId !== BOX_WARM_POOL_UNASSIGNED_ORGANIZATION && policy?.runtimeLogsEnabled === true
     await runnerAdapter.createBox(dispatchBox, image, metadata, {
       nestedVirtualization,
       nativeVmm: policy?.nativeVmmEnabled === true,
       bootLimits,
       fenceCommittedSnapshot,
+      ...(runtimeLogsEnabled ? { runtimeLogsEnabled: true } : {}),
     })
 
     await this.updateBoxState(box, BoxState.CREATING, context)
@@ -239,7 +242,12 @@ export class BoxStartAction extends BoxAction {
     }
     if (!(await ownsBoxLock(this.redisLockProvider, box.id, context))) return DONT_SYNC_AGAIN
     if (!this.outboundReady(runner, dispatchBox)) return DONT_SYNC_AGAIN
-    await runnerAdapter.startBox(dispatchBox.id, dispatchBox.authToken, metadata, box, bootLimits)
+    const runtimeLogsEnabled = !shared && organization?.runtimeLogsEnabled === true
+    if (runtimeLogsEnabled) {
+      await runnerAdapter.startBox(dispatchBox.id, dispatchBox.authToken, metadata, box, bootLimits, true)
+    } else {
+      await runnerAdapter.startBox(dispatchBox.id, dispatchBox.authToken, metadata, box, bootLimits)
+    }
 
     await this.updateBoxState(box, BoxState.STARTING, context)
     return SYNC_AGAIN
@@ -270,6 +278,7 @@ export class BoxStartAction extends BoxAction {
         nestedVirtualization:
           policy.nestedVirtualizationEnabled && (await resolveNestedVirtualization(adapter, timeout)),
         nativeVmm: policy.nativeVmmEnabled,
+        ...(policy.runtimeLogsEnabled ? { runtimeLogsEnabled: true } : {}),
       }),
     }
   }

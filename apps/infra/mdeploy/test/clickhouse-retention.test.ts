@@ -16,6 +16,7 @@ test('GCP bootstrap uses 30 days while the policy uses configured hours', () => 
   const bootstrapSql = Buffer.from(encoded, 'base64').toString()
   assert.equal((bootstrapSql.match(/INTERVAL 720 HOUR/g) ?? []).length, 8)
   assert.doesNotMatch(bootstrapSql, /box_metric/, 'additive tables belong to OS Config so existing GCP VMs are not replaced')
+  assert.doesNotMatch(bootstrapSql, /box_log/, 'additive tables belong to OS Config so existing GCP VMs are not replaced')
   assert.notEqual(clickHouseRetentionPolicy(168, 'admin').validate, clickHouseRetentionPolicy(720, 'admin').validate)
 })
 
@@ -60,6 +61,8 @@ fi
     assert.match(sql, /otel_traces MODIFY TTL toDateTime\(Timestamp\)/)
     assert.match(sql, /CREATE TABLE IF NOT EXISTS otel\.box_metric/)
     assert.match(sql, /TTL toDateTime\(timestamp\) [+] INTERVAL 7 DAY/)
+    assert.match(sql, /CREATE TABLE IF NOT EXISTS otel\.box_log/)
+    assert.match(sql, /TTL toDateTime\(timestamp\) [+] INTERVAL 3 DAY/)
     assert.match(sql, /otel_metrics_gauge MODIFY TTL toDateTime\(TimeUnix\)/)
     assert.equal(run(scripts.validate, { FAIL_SQL: '1' }).status, 42)
     assert.equal(run(scripts.enforce, { FAIL_SQL: '1' }).status, 42)

@@ -20,6 +20,7 @@ export interface RunnerCreateOptions {
   nativeVmm?: boolean
   fenceCommittedSnapshot?: boolean
   bootLimits?: BootLimits
+  runtimeLogsEnabled?: boolean
 }
 
 export interface RunnerBoxInfo {
@@ -77,6 +78,7 @@ export interface RunnerAdapter {
     metadata: Record<string, string>,
     boxSnapshot: Box,
     bootLimits?: BootLimits,
+    runtimeLogsEnabled?: boolean,
   ): Promise<StartBoxResponse | undefined>
   stopBox(boxId: string, force?: boolean): Promise<void>
   destroyBox(boxId: string, boxSnapshot?: Box): Promise<void>

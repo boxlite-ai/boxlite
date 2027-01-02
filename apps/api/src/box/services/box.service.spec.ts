@@ -1548,7 +1548,7 @@ describe('BoxService inbound defaults', () => {
       expect(organization[flag]).toBe(!enabled)
       expect(organizationRepository.findOne).toHaveBeenCalledWith({
         where: { id: organization.id },
-        select: { id: true, nestedVirtualizationEnabled: true, nativeVmmEnabled: true },
+        select: { id: true, nestedVirtualizationEnabled: true, nativeVmmEnabled: true, runtimeLogsEnabled: true },
         cache: false,
       })
     })
