@@ -131,11 +131,13 @@ impl Vm<boxlite_hypervisor::KvmVm> {
     /// status file into the sandbox; the VMM fails closed to `MAP_PRIVATE` when
     /// the file is unreadable or `[never]`.) `memory_path` must be a regular file
     /// whose length matches the snapshot header's `ram_len` plus any plugged
-    /// virtio-mem blocks in V3, V4, or V5 snapshots. Any virtio-mem device in
+    /// virtio-mem blocks in V3, V4, V5, or V6 snapshots. Any virtio-mem device in
     /// the snapshot is restored automatically with its original hotplug window
-    /// and plugged blocks (loaded into private anonymous slots). V5 snapshots
-    /// also carry per-vCPU nested KVM state; `config.nested_virtualization`
-    /// must match the snapshot's nesting mode. In `MAP_PRIVATE` file-backed
+    /// and plugged blocks (loaded into private anonymous slots). V5 snapshots,
+    /// and V6 snapshots with nested state, also carry per-vCPU nested KVM state;
+    /// `config.nested_virtualization` must match the snapshot's nesting mode.
+    /// V6 snapshots carry each x86 vCPU's optional guest shadow stack pointer
+    /// (SSP) when its CPUID advertises CET SHSTK. In `MAP_PRIVATE` file-backed
     /// mode, because boot RAM pages are faulted on demand rather than pre-read,
     /// underlying I/O errors during later page faults occur at access time
     /// instead of being returned by `Vm::from_state`, and the backing inode

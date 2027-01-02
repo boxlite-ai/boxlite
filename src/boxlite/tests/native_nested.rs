@@ -22,6 +22,7 @@ use tempfile::TempDir;
 // Mirrors `src/vmm/src/snapshot/image.rs`.
 const SNAPSHOT_MAGIC: &[u8; 8] = b"BXLVMST1";
 const SNAPSHOT_VERSION_V5: u32 = 5;
+const SNAPSHOT_VERSION_V6: u32 = 6;
 const SNAPSHOT_HEADER_LEN: usize = 32;
 const EXPECTED_VCPUS: usize = 2;
 
@@ -178,15 +179,15 @@ fn read_archive_manifest_and_state(archive_path: &Path) -> (FullCheckpointManife
     (manifest, state)
 }
 
-fn decode_postcard_usize(mut bytes: &[u8]) -> Option<(usize, &[u8])> {
-    let mut value: usize = 0;
+fn decode_postcard_u64(mut bytes: &[u8]) -> Option<(u64, &[u8])> {
+    let mut value: u64 = 0;
     let mut shift: u32 = 0;
     while let Some((&byte, rest)) = bytes.split_first() {
         bytes = rest;
-        if shift >= usize::BITS || (shift == usize::BITS - 1 && byte & 0x7f > 1) {
+        if shift >= u64::BITS || (shift == u64::BITS - 1 && byte & 0x7f > 1) {
             return None;
         }
-        let low = usize::from(byte & 0x7f);
+        let low = u64::from(byte & 0x7f);
         value |= low.checked_shl(shift)?;
         if byte & 0x80 == 0 {
             return Some((value, bytes));
@@ -196,10 +197,15 @@ fn decode_postcard_usize(mut bytes: &[u8]) -> Option<(usize, &[u8])> {
     None
 }
 
-fn parse_nested_states_tail(
+fn decode_postcard_usize(bytes: &[u8]) -> Option<(usize, &[u8])> {
+    let (value, rest) = decode_postcard_u64(bytes)?;
+    Some((usize::try_from(value).ok()?, rest))
+}
+
+fn parse_nested_states(
     bytes: &[u8],
     expected_count: usize,
-) -> Option<Vec<NestedStateSummary>> {
+) -> Option<(Vec<NestedStateSummary>, &[u8])> {
     let (count, mut tail) = decode_postcard_usize(bytes)?;
     if count != expected_count {
         return None;
@@ -228,10 +234,45 @@ fn parse_nested_states_tail(
         states.push(NestedStateSummary { flags, format, len });
         tail = next;
     }
-    tail.is_empty().then_some(states)
+    Some((states, tail))
 }
 
-fn assert_v5_nested_archive(archive_path: &Path) -> Vec<NestedStateSummary> {
+fn parse_ssp_states_tail(bytes: &[u8], expected_count: usize) -> Option<Vec<Option<u64>>> {
+    let (count, mut tail) = decode_postcard_usize(bytes)?;
+    if count != expected_count {
+        return None;
+    }
+    let mut ssps = Vec::with_capacity(count);
+    for _ in 0..count {
+        let (&tag, rest) = tail.split_first()?;
+        match tag {
+            0 => {
+                ssps.push(None);
+                tail = rest;
+            }
+            1 => {
+                let (ssp, rest) = decode_postcard_u64(rest)?;
+                ssps.push(Some(ssp));
+                tail = rest;
+            }
+            _ => return None,
+        }
+    }
+    tail.is_empty().then_some(ssps)
+}
+
+fn host_supports_shstk_snapshot() -> bool {
+    boxlite_hypervisor::KvmVm::new()
+        .expect("open KVM to query SHSTK snapshot support")
+        .supports_shstk_snapshot()
+}
+
+fn assert_nested_archive(archive_path: &Path) -> Vec<NestedStateSummary> {
+    let expected_version = if host_supports_shstk_snapshot() {
+        SNAPSHOT_VERSION_V6
+    } else {
+        SNAPSHOT_VERSION_V5
+    };
     let (manifest, state) = read_archive_manifest_and_state(archive_path);
     assert!(
         manifest.box_options.advanced.nested_virtualization,
@@ -247,7 +288,10 @@ fn assert_v5_nested_archive(archive_path: &Path) -> Vec<NestedStateSummary> {
     let vcpus = u32::from_le_bytes(state[12..16].try_into().unwrap()) as usize;
     let ram_len = u64::from_le_bytes(state[16..24].try_into().unwrap());
     let machine_len = u64::from_le_bytes(state[24..32].try_into().unwrap()) as usize;
-    assert_eq!(version, SNAPSHOT_VERSION_V5, "expected VERSION_V5 snapshot");
+    assert_eq!(
+        version, expected_version,
+        "expected snapshot version {expected_version}"
+    );
     assert_eq!(vcpus, EXPECTED_VCPUS, "unexpected snapshot vCPU count");
     assert!(ram_len > 0, "snapshot RAM length must be non-zero");
     assert_eq!(
@@ -256,17 +300,38 @@ fn assert_v5_nested_archive(archive_path: &Path) -> Vec<NestedStateSummary> {
         "snapshot machine_len must match state payload"
     );
 
-    let max_tail = vcpus * (MAX_NESTED_STATE_BYTES + 4) + 4;
-    let min_tail = vcpus * (NESTED_STATE_HEADER_BYTES + 2) + 1;
+    let (ssp_max, ssp_min) = if expected_version == SNAPSHOT_VERSION_V6 {
+        (1 + vcpus * 11, 1 + vcpus)
+    } else {
+        (0, 0)
+    };
+    let max_tail = vcpus * (MAX_NESTED_STATE_BYTES + 4) + 4 + ssp_max;
+    let min_tail = vcpus * (NESTED_STATE_HEADER_BYTES + 2) + 1 + ssp_min;
     let search_floor = state
         .len()
         .saturating_sub(max_tail)
         .max(SNAPSHOT_HEADER_LEN);
     let search_ceil = state.len().saturating_sub(min_tail);
-    let states = (search_floor..=search_ceil)
+    let (states, ssps) = (search_floor..=search_ceil)
         .rev()
-        .find_map(|start| parse_nested_states_tail(&state[start..], vcpus))
-        .expect("VERSION_V5 state must end with valid nested_states records");
+        .find_map(|start| {
+            let (states, tail) = parse_nested_states(&state[start..], vcpus)?;
+            match expected_version {
+                SNAPSHOT_VERSION_V5 => tail.is_empty().then_some((states, None)),
+                SNAPSHOT_VERSION_V6 => {
+                    let ssps = parse_ssp_states_tail(tail, vcpus)?;
+                    Some((states, Some(ssps)))
+                }
+                _ => None,
+            }
+        })
+        .expect("nested snapshot state must end with valid nested_states records");
+    if let Some(ssps) = ssps {
+        assert!(
+            ssps.iter().all(Option::is_some),
+            "V6 nested snapshot must record guest SSP for every vCPU: {ssps:?}"
+        );
+    }
     let format = states[0].format;
     assert!(
         states.iter().all(|s| s.format == format),
@@ -406,7 +471,7 @@ async fn nested_virtualization_full_checkpoint_roundtrips_twice_unjailed() {
         .export(ExportOptions::full(), export_dir.path())
         .await
         .expect("export first nested full checkpoint");
-    let first_nested = assert_v5_nested_archive(first_archive.path());
+    let first_nested = assert_nested_archive(first_archive.path());
     drop(marker_exec);
     source.stop().await.expect("stop nested source box");
     runtime
@@ -436,7 +501,7 @@ async fn nested_virtualization_full_checkpoint_roundtrips_twice_unjailed() {
         .export(ExportOptions::full(), export_dir.path())
         .await
         .expect("export second nested full checkpoint");
-    let second_nested = assert_v5_nested_archive(second_archive.path());
+    let second_nested = assert_nested_archive(second_archive.path());
     assert_eq!(second_nested[0].format, first_nested[0].format);
     restored_b.stop().await.expect("stop nested restored box B");
     runtime
@@ -498,7 +563,7 @@ async fn nested_virtualization_jailed_full_checkpoint_restore() {
         .export(ExportOptions::full(), export_dir.path())
         .await
         .expect("export jailed nested full checkpoint");
-    assert_v5_nested_archive(archive.path());
+    assert_nested_archive(archive.path());
     drop(marker_exec);
     source.stop().await.expect("stop jailed nested source box");
     wait_for_cgroup_cleanup(&source_id).await;
@@ -556,7 +621,7 @@ async fn nested_virtualization_exports_and_restores_active_l2_guest() {
     assert!(probe.contains("KVM_RUN exit=5"), "{probe}");
 
     // `/child` exits immediately after L2 prints readiness and reboots, so stagger
-    // export timing until the captured VERSION_V5 state actually has GUEST_MODE=1.
+    // export timing until the captured nested snapshot state actually has GUEST_MODE=1.
     let mut captured = None;
     for delay_ms in [100_u64, 250, 500, 800, 1200] {
         let marker_path = format!("/tmp/l2-ready-{delay_ms}.marker");
@@ -597,7 +662,7 @@ async fn nested_virtualization_exports_and_restores_active_l2_guest() {
             "source /child missing readiness marker: {serial}"
         );
 
-        let nested_states = assert_v5_nested_archive(archive.path());
+        let nested_states = assert_nested_archive(archive.path());
         for (vcpu, state) in nested_states.iter().enumerate() {
             println!(
                 "delay={delay_ms}ms vcpu={vcpu} format={} flags={:#x} len={}",
@@ -614,8 +679,8 @@ async fn nested_virtualization_exports_and_restores_active_l2_guest() {
         std::fs::remove_dir_all(&attempt_dir).expect("remove non-GUEST_MODE attempt archive");
     }
 
-    let (archive, child_id, captured_marker_path, captured_marker_token) = captured
-        .expect("failed to capture a VERSION_V5 snapshot with NESTED_STATE_FLAG_GUEST_MODE");
+    let (archive, child_id, captured_marker_path, captured_marker_token) =
+        captured.expect("failed to capture a nested snapshot with NESTED_STATE_FLAG_GUEST_MODE");
 
     source
         .stop()

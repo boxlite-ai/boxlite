@@ -344,6 +344,9 @@ root once, so Python and Node builds share the report's object directory.
 
 Linux x64 also runs the native KVM hardware tests and adds their profiles before
 the Rust coverage upload. Missing `/dev/kvm` access fails this qualification.
+The CET shadow stack snapshot test runs when the runner CPU has SHSTK and its
+KVM supports SSP snapshots (Linux 6.18+); on a SHSTK-capable host, a `CI` run
+fails instead of skipping if KVM lacks that support.
 It also installs `bubblewrap`, enables systemd user cgroup delegation on the
 disposable runner, and runs `make coverage:jailer:cgroup` so the ignored
 delegated-cgroup no-fork spawn tests contribute to the same coverage report.

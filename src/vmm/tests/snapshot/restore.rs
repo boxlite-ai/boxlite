@@ -22,7 +22,11 @@ use boxlite_hypervisor::{
 };
 use vm_memory::{Bytes, GuestAddress};
 
-use super::{image::Header, machine, state::MachineState};
+use super::{
+    image::{Header, VERSION_V6},
+    machine,
+    state::MachineState,
+};
 use crate::{
     ControlReason, Error, Vm, VmConfig, VmControl, VmExit, VmStatus,
     memory::GuestRam,
@@ -763,6 +767,225 @@ fn kvm_export_destroy_restore_resume_continues_counter() {
         assert_eq!(counter(&destination.memory), saved);
         export_after_progress(control, &resumed, WAIT, |path| counter(path) > saved);
     });
+}
+
+fn require_or_skip_shstk_snapshot(test: &str) -> bool {
+    let probe = KvmVm::new().unwrap();
+    if probe.supports_shstk_snapshot() {
+        return true;
+    }
+    let host_shstk = core::arch::x86_64::__cpuid_count(7, 0).ecx & (1 << 7) != 0;
+    let env_set =
+        |name: &str| std::env::var_os(name).is_some_and(|value| !value.is_empty() && value != "0");
+    // A SHSTK-capable host that cannot snapshot SSP indicates an unsupported
+    // KVM or an older kernel; fail in CI so the test cannot silently skip.
+    if host_shstk {
+        assert!(
+            !(env_set("CI") || env_set("BOXLITE_REQUIRE_SHSTK_SNAPSHOT")),
+            "{test} requires KVM CET shadow stack snapshot support on a SHSTK-capable host"
+        );
+        eprintln!(
+            "skipping {test}: host CPU supports SHSTK but KVM cannot snapshot SSP (needs Linux 6.18+)"
+        );
+    } else {
+        eprintln!("skipping {test}: host CPU does not support CET shadow stack state");
+    }
+    false
+}
+
+/// Runs real CET shadow stack instructions around snapshot and restore. The
+/// 64-bit CPL0 guest enables SHSTK, marks its shadow stack busy with
+/// `SETSSBSY`, enters `pre_call` with `CALL`, and waits for the host. The host
+/// snapshots that state, restores it, and releases the guest to return through
+/// `RET`, enter `post_call` with another `CALL`, and return again. Both the
+/// source and final snapshots must carry SSP and the matching shadow stack
+/// slots, proving the restored guest continues with CET enabled rather than
+/// only round-tripping the register image.
+#[test]
+#[ignore = "requires /dev/kvm"]
+fn kvm_shstk_guest_calls_survive_snapshot_restore() {
+    use crate::{
+        boot::entry::long_mode_entry,
+        flat_guest::CODE,
+        x86_boot_layout::{PageSize, plan_boot_tables},
+    };
+
+    const CONTROL: u64 = 0x6000;
+    const MARKER: u64 = CONTROL;
+    const COMMAND: u64 = CONTROL + 1;
+    const FINAL_MARKER: u64 = CONTROL + 2;
+    const SHADOW_STACK_PAGE: u64 = 0x40000;
+    const SHSTK_TOP: u64 = 0x40ff8;
+    const AFTER_PRE: u64 = CODE + 0x25;
+    const AFTER_POST: u64 = CODE + 0x2a;
+    const PTE_PRESENT_WRITABLE: u64 = 0x3;
+    const PTE_PRESENT_DIRTY: u64 = 0x41;
+    const CR0_WP: u64 = 1 << 16;
+    const CR4_CET: u64 = 1 << 23;
+
+    if !require_or_skip_shstk_snapshot("kvm_shstk_guest_calls_survive_snapshot_restore") {
+        return;
+    }
+
+    // Assembled from:
+    //   mov ecx, 0x6a2; mov eax, 1; xor edx, edx; wrmsr     ; IA32_S_CET.SHSTK_EN
+    //   mov ecx, 0x6a4; mov eax, 0x40ff8; xor edx, edx; wrmsr ; IA32_PL0_SSP
+    //   setssbsy
+    //   call pre_call
+    // after_pre:
+    //   call post_call
+    // after_post:
+    //   mov byte [0x6002], 2
+    // spin: jmp spin
+    // pre_call:
+    //   mov byte [0x6000], 1
+    // poll:
+    //   cmp byte [0x6001], 0
+    //   je poll
+    //   ret
+    // post_call:
+    //   ret
+    #[rustfmt::skip]
+    const PROGRAM: &[u8] = &[
+        0xb9, 0xa2, 0x06, 0x00, 0x00, 0xb8, 0x01, 0x00, 0x00, 0x00, 0x31, 0xd2,
+        0x0f, 0x30, 0xb9, 0xa4, 0x06, 0x00, 0x00, 0xb8, 0xf8, 0x0f, 0x04, 0x00,
+        0x31, 0xd2, 0x0f, 0x30, 0xf3, 0x0f, 0x01, 0xe8, 0xe8, 0x0f, 0x00, 0x00,
+        0x00, 0xe8, 0x1d, 0x00, 0x00, 0x00, 0xc6, 0x04, 0x25, 0x02, 0x60, 0x00,
+        0x00, 0x02, 0xeb, 0xfe, 0xc6, 0x04, 0x25, 0x00, 0x60, 0x00, 0x00, 0x01,
+        0x80, 0x3c, 0x25, 0x01, 0x60, 0x00, 0x00, 0x00, 0x74, 0xf6, 0xc3, 0xc3,
+    ];
+
+    let mut source_memory = None;
+    let mut source_vm = Vm::with_backend(
+        flat_config(1, 1),
+        KvmVm::new,
+        |ram, _| {
+            source_memory = Some(Arc::clone(ram.boot_memory()));
+            let memory = ram.boot_memory().as_ref();
+            memory.write_slice(PROGRAM, GuestAddress(CODE)).unwrap();
+            // SETSSBSY expects an 8-byte token at IA32_PL0_SSP holding its own
+            // address and marks it busy by setting bit 0.
+            memory
+                .write_obj(SHSTK_TOP, GuestAddress(SHSTK_TOP))
+                .unwrap();
+            let ranges: Vec<_> = ram.ranges().collect();
+            let mut plan = plan_boot_tables(
+                &ranges,
+                (CODE, CODE + PROGRAM.len() as u64),
+                None,
+                PageSize::Kib,
+            )
+            .unwrap();
+            let mut shadow_stack_ptes = 0;
+            for page in &mut plan.pages {
+                for entry in &mut page.entries {
+                    if *entry == SHADOW_STACK_PAGE | PTE_PRESENT_WRITABLE {
+                        *entry = SHADOW_STACK_PAGE | PTE_PRESENT_DIRTY;
+                        shadow_stack_ptes += 1;
+                    }
+                }
+            }
+            assert_eq!(shadow_stack_ptes, 1);
+            let mut regs = long_mode_entry(memory, CODE, 0, &plan).unwrap();
+            // KVM applies CR0 before CR4 on restore; CR4.CET requires CR0.WP.
+            regs.cr0 |= CR0_WP;
+            regs.cr4 |= CR4_CET;
+            Ok(regs)
+        },
+        |_, _| Ok(()),
+    )
+    .unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let source = SnapshotFiles::new(dir.path(), "source");
+    let final_files = SnapshotFiles::new(dir.path(), "final");
+    let memory = source_memory.unwrap();
+    drive(&mut source_vm, true, |control, _| {
+        control.wait_paused(WAIT).unwrap();
+        control.resume().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while memory.read_obj::<u8>(GuestAddress(MARKER)).unwrap() != 1 {
+            assert!(
+                Instant::now() < deadline,
+                "source guest did not enter pre_call; status {:?}",
+                control.status()
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        control.request_pause().unwrap();
+        control.wait_paused(WAIT).unwrap();
+        // The restored guest observes the command only after restore.
+        memory.write_obj(1u8, GuestAddress(COMMAND)).unwrap();
+        control.export(&source.state, &source.memory).unwrap();
+    });
+    drop(memory);
+    drop(source_vm);
+
+    let read_snapshot = |state: &Path, memory: &Path| {
+        let mut file = File::open(state).unwrap();
+        let header = Header::read(&mut file).unwrap();
+        let version = header.version;
+        let machine = header.read_machine(&mut file).unwrap();
+        let ram = fs::read(memory).unwrap();
+        assert_eq!(ram.len() as u64, header.ram_len);
+        (version, machine, ram)
+    };
+    let byte = |ram: &[u8], addr: u64| ram[usize::try_from(addr).unwrap()];
+    let word = |ram: &[u8], addr: u64| {
+        let start = usize::try_from(addr).unwrap();
+        u64::from_le_bytes(ram[start..start + 8].try_into().unwrap())
+    };
+
+    let (version, machine, ram) = read_snapshot(&source.state, &source.memory);
+    assert_eq!(version, VERSION_V6);
+    assert_eq!(machine.vcpus.len(), 1);
+    assert_eq!(machine.vcpus[0].state.ssp, Some(SHSTK_TOP - 8));
+    assert_eq!(byte(&ram, MARKER), 1);
+    assert_eq!(byte(&ram, COMMAND), 1);
+    assert_eq!(byte(&ram, FINAL_MARKER), 0);
+    assert_eq!(word(&ram, SHSTK_TOP - 8), AFTER_PRE);
+    assert_eq!(word(&ram, SHSTK_TOP), SHSTK_TOP | 1);
+    drop(ram);
+
+    let mut restored = Vm::from_state_device_less(&source.state, &source.memory).unwrap();
+    let restored_memory = Arc::clone(restored.ram().boot_memory());
+    drive(&mut restored, true, |control, _| {
+        control.wait_paused(WAIT).unwrap();
+        control.resume().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while restored_memory
+            .read_obj::<u8>(GuestAddress(FINAL_MARKER))
+            .unwrap()
+            != 2
+        {
+            assert_eq!(
+                control.status(),
+                VmStatus::Running,
+                "restored guest exited before finishing its calls"
+            );
+            assert!(
+                Instant::now() < deadline,
+                "restored guest did not finish its calls"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        control.request_pause().unwrap();
+        control.wait_paused(WAIT).unwrap();
+        control
+            .export(&final_files.state, &final_files.memory)
+            .unwrap();
+    });
+    drop(restored);
+
+    let (version, machine, ram) = read_snapshot(&final_files.state, &final_files.memory);
+    assert_eq!(version, VERSION_V6);
+    assert_eq!(machine.vcpus.len(), 1);
+    assert_eq!(machine.vcpus[0].state.ssp, Some(SHSTK_TOP));
+    assert_eq!(byte(&ram, MARKER), 1);
+    assert_eq!(byte(&ram, COMMAND), 1);
+    assert_eq!(byte(&ram, FINAL_MARKER), 2);
+    assert_eq!(word(&ram, SHSTK_TOP - 8), AFTER_POST);
+    assert_eq!(word(&ram, SHSTK_TOP), SHSTK_TOP | 1);
 }
 
 #[test]
@@ -4361,7 +4584,7 @@ fn nested_kvm_export_restore_and_reexport() {
     let host_cpuid = prepared.supported_cpuid().to_vec();
     let kvm_vm = KvmVm::from_prepared(prepared).unwrap();
     let mut vcpu = kvm_vm.create_vcpu(0).unwrap();
-    let cpuid = vcpu_cpuid(&host_cpuid, 0, 1, nesting);
+    let cpuid = vcpu_cpuid(&host_cpuid, 0, 1, nesting, false);
     vcpu.set_cpu_features(&cpuid, &crate::cpu_features::BOOT_MSRS)
         .unwrap();
     let ram = GuestRam::new(&[(GuestAddress(0), 1 << 20)]).unwrap();

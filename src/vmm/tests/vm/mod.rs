@@ -971,7 +971,7 @@ fn a_kvm_guest_runs_64_bit_code_with_the_boot_cpu_state() {
     .unwrap();
     let regs = long_mode_entry(&*memory, ENTRY, BOOT_PARAMS, &plan).unwrap();
     let host_vm = vm.host_vm.as_deref().unwrap();
-    let cpuid = vcpu_cpuid(host_vm.supported_cpuid(), 0, 2, Default::default());
+    let cpuid = vcpu_cpuid(host_vm.supported_cpuid(), 0, 2, Default::default(), false);
 
     let mut vcpu = host_vm.create_vcpu(0).unwrap();
     vcpu.set_cpu_features(&cpuid, &BOOT_MSRS).unwrap();

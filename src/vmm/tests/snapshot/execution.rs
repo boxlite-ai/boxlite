@@ -47,6 +47,7 @@ fn cpu(id: u32) -> X86VcpuState {
         lapic: Default::default(),
         tsc_khz: 1000,
         nested_state: None,
+        ssp: None,
     };
     state.regs.rax = u64::from(id);
     state

@@ -84,7 +84,7 @@ fn topology(leaf: u32, apic_id: u32, count: u32) -> Vec<X86CpuidEntry> {
 #[test]
 fn places_each_vcpu_by_apic_id_in_one_package_of_cores() {
     let supported = intel();
-    let cpuid = vcpu_cpuid(&supported, 3, 5, Default::default());
+    let cpuid = vcpu_cpuid(&supported, 3, 5, Default::default(), false);
 
     let [leaf_1] = subleaves(&cpuid, 1)[..] else {
         panic!("one leaf 1")
@@ -110,29 +110,32 @@ fn places_each_vcpu_by_apic_id_in_one_package_of_cores() {
 }
 
 #[test]
-fn masks_shadow_stack_only_on_leaf_7_subleaf_0() {
+fn shadow_stack_is_kept_only_when_snapshots_support_it_on_leaf_7_subleaf_0() {
     let indexed_subleaf_1 = X86CpuidEntry {
         subleaf: 1,
         subleaf_required: true,
         ..entry(7, [0x11, 0x22, 0x180, 0x44])
     };
-    for (subleaf_required, subleaf) in [(true, 0), (false, 1)] {
-        let subleaf_0 = X86CpuidEntry {
-            subleaf,
-            subleaf_required,
-            ..entry(7, [0x11, 0x22, 0x1c0, 0x44])
-        };
-        let cpuid = vcpu_cpuid(&[subleaf_0, indexed_subleaf_1], 0, 1, Default::default());
-        assert_eq!(
-            subleaves(&cpuid, 7),
-            [
-                X86CpuidEntry {
-                    ecx: 0x140,
-                    ..subleaf_0
-                },
-                indexed_subleaf_1
-            ]
-        );
+    for shstk_snapshot in [false, true] {
+        for (subleaf_required, subleaf) in [(true, 0), (false, 1)] {
+            let subleaf_0 = X86CpuidEntry {
+                subleaf,
+                subleaf_required,
+                ..entry(7, [0x11, 0x22, 0x1c0, 0x44])
+            };
+            let cpuid = vcpu_cpuid(
+                &[subleaf_0, indexed_subleaf_1],
+                0,
+                1,
+                Default::default(),
+                shstk_snapshot,
+            );
+            let ecx = if shstk_snapshot { 0x1c0 } else { 0x140 };
+            assert_eq!(
+                subleaves(&cpuid, 7),
+                [X86CpuidEntry { ecx, ..subleaf_0 }, indexed_subleaf_1]
+            );
+        }
     }
 }
 
@@ -144,7 +147,7 @@ fn amd_reports_the_apic_id_in_its_extended_topology_leaves() {
         .find(|entry| entry.leaf == 0x8000_0001)
         .unwrap();
     features.edx |= 1 << 26;
-    let cpuid = vcpu_cpuid(&supported, 3, 5, Default::default());
+    let cpuid = vcpu_cpuid(&supported, 3, 5, Default::default(), false);
 
     let [sizes] = subleaves(&cpuid, 0x8000_0008)[..] else {
         panic!("one 0x8000_0008")
@@ -175,7 +178,7 @@ fn a_single_vcpu_is_one_core_without_htt() {
     let mut supported = intel();
     supported[1].edx |= 1 << 28;
 
-    let cpuid = vcpu_cpuid(&supported, 0, 1, Default::default());
+    let cpuid = vcpu_cpuid(&supported, 0, 1, Default::default(), false);
 
     let [leaf_1] = subleaves(&cpuid, 1)[..] else {
         panic!("one leaf 1")
@@ -327,7 +330,7 @@ fn nested_virtualization_masks_features_by_default() {
             host[1],
         ]);
         for id in 0..2 {
-            for e in vcpu_cpuid(&host, id, 2, Default::default()) {
+            for e in vcpu_cpuid(&host, id, 2, Default::default(), false) {
                 match e.leaf {
                     1 => assert_eq!(e.ecx & 32, 0),
                     0x8000_0001 => assert_eq!(e.ecx & 4, 0),
@@ -357,7 +360,7 @@ fn nested_virtualization_requires_vendor_features() {
     let policy = supported_nesting(&a).unwrap();
     assert_eq!(policy, Nesting::Svm);
     a[1].ecx |= 32;
-    let cpu = vcpu_cpuid(&a, 1, 2, policy);
+    let cpu = vcpu_cpuid(&a, 1, 2, policy, false);
     assert_eq!(subleaves(&cpu, 1)[0].ecx & 32, 0);
     assert_eq!(subleaves(&cpu, 0x8000_0001)[0].ecx & 4, 4);
     assert_eq!(subleaves(&cpu, 0x8000_000a)[0].ebx, 2);
@@ -400,7 +403,7 @@ fn host_compat_amd() -> Vec<X86CpuidEntry> {
 #[test]
 fn snapshot_cpu_compat_accepts_matching_intel_and_amd_with_synthesized_bits_and_subleaves() {
     for (host, xsave_words) in [(host_compat_intel(), 1152), (host_compat_amd(), 1024)] {
-        let mut snap = vcpu_cpuid(&host, 1, 2, Default::default());
+        let mut snap = vcpu_cpuid(&host, 1, 2, Default::default(), false);
         // Host leaf 1 does not advertise HYPERVISOR, TSC_DEADLINE, or HTT,
         // but vcpu_cpuid synthesizes them for multi-vCPU guests.
         let leaf_1 = snap.iter_mut().find(|e| e.leaf == 1).unwrap();

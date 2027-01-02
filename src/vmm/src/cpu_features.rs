@@ -590,14 +590,14 @@ pub(crate) fn check_snapshot_cpu_compat(
 /// package of `count` single-thread cores, a 64-byte CLFLUSH line, and the
 /// hypervisor and TSC-deadline bits.
 ///
-/// The VMM masks SHSTK because KVM snapshots do not capture the shadow stack
-/// pointer (SSP) via `KVM_GET_ONE_REG`. `boxlite-hypervisor` rejects CPUID that
-/// advertises SHSTK with `Unsupported` during capture and restore.
+/// The VMM masks SHSTK unless `shstk_snapshot` is true, meaning KVM can read
+/// and write the shadow stack pointer (SSP) so snapshots preserve SHSTK state.
 pub(crate) fn vcpu_cpuid(
     supported: &[X86CpuidEntry],
     index: u8,
     count: u8,
     nesting: Nesting,
+    shstk_snapshot: bool,
 ) -> Vec<X86CpuidEntry> {
     debug_assert!(index < count && count <= MAX_VCPUS);
     let apic_id = u32::from(index);
@@ -629,7 +629,9 @@ pub(crate) fn vcpu_cpuid(
                 (entry.eax, entry.ebx, entry.ecx, entry.edx) = (0, 0, 0, 0);
             }
             LEAF_EXT_FEATURES if nesting != Nesting::Svm => entry.ecx &= !SVM,
-            LEAF_STRUCTURED_FEATURES if !entry.subleaf_required || entry.subleaf == 0 => {
+            LEAF_STRUCTURED_FEATURES
+                if !shstk_snapshot && (!entry.subleaf_required || entry.subleaf == 0) =>
+            {
                 entry.ecx &= !SHSTK;
             }
             // ApicIdSize in ECX[15:12] and the core count minus one in ECX[7:0].

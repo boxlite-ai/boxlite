@@ -36,6 +36,7 @@ fn cpu() -> X86VcpuState {
         lapic: Default::default(),
         tsc_khz: 1234,
         nested_state: None,
+        ssp: None,
     };
     let s = &mut state;
     s.regs.rax = 0x123456789;
@@ -79,6 +80,7 @@ fn cpu() -> X86VcpuState {
     s.mp_state.mp_state = 3;
     s.lapic.regs[0] = 42;
     s.tsc_khz = 2345678;
+    s.ssp = Some(0x7fff_ffff_0000);
     state
 }
 
@@ -98,7 +100,10 @@ where
 
 #[test]
 fn cpu_postcard_round_trips_every_state_field_and_rejects_truncation() {
-    round_trip(&cpu());
+    let mut state = cpu();
+    round_trip(&state);
+    state.ssp = None;
+    round_trip(&state);
 }
 
 #[test]
@@ -565,17 +570,22 @@ fn x86_vcpu_core_serde_matches_legacy_12_field_prefix() {
     with_nested.nested_state = Some(nested);
 
     let core_bytes = postcard::to_allocvec(&CoreEnvelope(with_nested.clone())).unwrap();
-    let full_none_bytes = postcard::to_allocvec(&cpu()).unwrap();
-    // Full X86VcpuState with nested_state=None appends only the single Option tag byte 0x00.
-    assert_eq!(full_none_bytes.len(), core_bytes.len() + 1);
+    let mut full = cpu();
+    full.nested_state = None;
+    full.ssp = None;
+    let full_none_bytes = postcard::to_allocvec(&full).unwrap();
+    // Full X86VcpuState with both optional fields absent appends two Option tag bytes.
+    assert_eq!(full_none_bytes.len(), core_bytes.len() + 2);
     assert_eq!(&full_none_bytes[..core_bytes.len()], core_bytes.as_slice());
-    assert_eq!(*full_none_bytes.last().unwrap(), 0);
+    assert_eq!(&full_none_bytes[core_bytes.len()..], &[0, 0]);
 
-    // Core decode produces nested_state=None and ignores trailing bytes (V2/V3/V4 compat).
+    // Core decode produces nested_state=None and ssp=None and ignores trailing
+    // Option tags (V2/V3/V4/V5 compat), while applying SSP separately in V6.
     let (decoded, tail) = postcard::take_from_bytes::<CoreEnvelope>(&full_none_bytes).unwrap();
-    assert_eq!(tail, &[0]);
-    assert_eq!(decoded.0, cpu());
+    assert_eq!(tail, &[0, 0]);
+    assert_eq!(decoded.0, full);
     assert!(decoded.0.nested_state.is_none());
+    assert!(decoded.0.ssp.is_none());
 }
 
 #[test]

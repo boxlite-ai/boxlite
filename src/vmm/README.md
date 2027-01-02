@@ -905,10 +905,13 @@ creating either file.
 Following `boxlite-hypervisor`'s capture
 exclusions, x86 machine state excludes Hyper-V SynIC and guest-debug state.
 When nested virtualization is enabled, x86 machine state captures VMX/SVM
-nested state per vCPU as `X86NestedState` in V5 snapshots (including 128-byte
-header-only states). Pausing stops vCPUs and quiesces userspace devices, but not
-KVM's in-kernel timers, so platform capture is non-atomic; PIT restore loses
-sub-tick phase and can re-arm one-shot modes (0, 1, and 4).
+nested state per vCPU as `X86NestedState` in V5 or V6 snapshots (including
+128-byte header-only states). Guest CPUID keeps CET shadow stack (SHSTK) when
+a probe vCPU shows KVM lists the shadow stack pointer (SSP) for the supported
+CPUID; V6 snapshots then carry each x86 vCPU's optional SSP. Pausing stops
+vCPUs and quiesces userspace devices, but not KVM's in-kernel timers, so
+platform capture is non-atomic; PIT restore loses sub-tick phase and can re-arm
+one-shot modes (0, 1, and 4).
 
 Because virtio-blk writes directly to host disk images, callers must copy or
 snapshot every attached disk image (and preserve any qcow2 backing chain) while
@@ -944,15 +947,18 @@ their records in ID order, platform state and named device snapshots
 | V3 | All CPUs | Required virtio-mem state |
 | V4 | Fewer than all CPUs | Optional virtio-mem state, then the grant as a `u8` |
 | V5 | `1..=N` CPUs (nested virtualization) | Optional virtio-mem state, `u8` grant, then `N` `X86NestedState` entries |
+| V6 | `1..=N` CPUs (SSP) | Optional virtio-mem state, `u8` grant, nested-state vector (empty or `N` entries), then `N` optional `u64` SSP values |
 
-V2, V3, V4, and V5 share the 12-field core `VcpuRecord` prefix via
-`x86_vcpu_core_serde`, keeping non-nested V2/V3/V4 snapshots decodable. Export
-selects V5 whenever vCPUs carry `nested_state` and rejects mixed presence across
-vCPUs. The virtio-mem state records the window base, `requested` target and
-per-slot plugged-block bitmaps. Older readers reject V4 and V5. For non-nested
-snapshots, grant all CPUs and export again to produce V2 or V3 for a reader
-that supports the corresponding full-grant format; nested snapshots always use
-V5 regardless of grant count.
+V2, V3, V4, V5, and V6 share the 12-field core `VcpuRecord` prefix via
+`x86_vcpu_core_serde` (without `nested_state` or `ssp`), keeping non-nested
+V2/V3/V4 snapshots decodable and decoding V2–V5 with SSP absent. Export selects
+V6 whenever any vCPU carries `ssp`, otherwise V5 whenever vCPUs carry
+`nested_state`, and rejects mixed nested-state presence across vCPUs. The
+virtio-mem state records the window base, `requested` target and per-slot
+plugged-block bitmaps. Older readers reject V4, V5, and V6. For non-nested
+snapshots without SSP, grant all CPUs and export again to produce V2 or V3 for
+a reader that supports the corresponding full-grant format; nested snapshots
+without SSP always use V5 regardless of grant count.
 
 The MMIO payload bound is 4096 bytes plus the device's bound, including 64 MiB
 for fs. The `MachineState` writer and reader cap the complete encoding at
@@ -976,7 +982,11 @@ V2, V3, and V4) fail closed with `Unsupported` ("snapshot lacks nested CPU
 state; cold boot from disk instead"). Cold boot from a disk copy if available.
 V5 requires `1 ≤ granted ≤ max_vcpus ≤ 64`, `nested_states.len() == max_vcpus`,
 uniform VMX or SVM nesting across all vCPUs matching each `X86NestedState`
-format, and rejects `nested_state` when CPUID omits VMX/SVM.
+format, and rejects `nested_state` when CPUID omits VMX/SVM. V6 permits an empty
+nested-state vector when no vCPU is nested or `max_vcpus` entries when all are,
+then carries `max_vcpus` optional SSP values; restore requires SSP present
+exactly when CPUID advertises SHSTK and probes SSP availability before writing
+any destination vCPU state.
 
 `RestoreConfig.nested_virtualization` (default `false`) must match the
 snapshot: `false` with a nested snapshot fails with `Unsupported`, and `true`
@@ -993,7 +1003,8 @@ On Linux x86_64,
 imports the files written by `control.export(state_path, memory_path)`.
 The constructor validates both file lengths, machine state, disk and filesystem
 layout, and KVM GPA and slot limits. Before mapping RAM, V4 requires
-`1 ≤ granted < max_vcpus ≤ 64` and V5 requires `1 ≤ granted ≤ max_vcpus ≤ 64`.
+`1 ≤ granted < max_vcpus ≤ 64`, and V5 and V6 require
+`1 ≤ granted ≤ max_vcpus ≤ 64`.
 
 `memory_path` must be a regular file of exactly `ram_len` bytes plus any
 plugged hotplug bytes. By default (or when host THP is
@@ -1211,19 +1222,23 @@ feature leaf on every vCPU.
 
 Set the field to `true` to require nested KVM and the matching vendor
 extension in the supported CPUID. The VM exposes that extension on each vCPU
-and supports `VmControl::export` using V5 snapshots carrying per-vCPU
+and supports `VmControl::export` using V5 or V6 snapshots carrying per-vCPU
 `X86NestedState`.
 
-`cpu_features::vcpu_cpuid(supported, index, count, nesting)` turns KVM's supported
-CPUID into vCPU `index`'s. KVM passes the host's APIC ID through and reports
-no topology, so it sets:
+`cpu_features::vcpu_cpuid(supported, index, count, nesting, shstk_snapshot)` turns
+KVM's supported CPUID into vCPU `index`'s. KVM passes the host's APIC ID through
+and reports no topology, so it sets:
 
 - leaf 1: APIC ID `index`, `count` rounded up to a power of two, a 64-byte
   CLFLUSH line whatever the host reports, HTT when `count > 1`, and the
   hypervisor and TSC-deadline bits;
-- leaf 7 subleaf 0: SHSTK is masked because KVM snapshots do not capture the
-  shadow stack pointer (SSP) via `KVM_GET_ONE_REG`. `boxlite-hypervisor` rejects
-  CPUID that advertises SHSTK with `Unsupported` during capture and restore;
+- leaf 7 subleaf 0: SHSTK is masked unless `shstk_snapshot` is true. The host
+  reports true only after a short-lived probe vCPU with the supported CPUID
+  lists the shadow stack pointer (SSP) in `KVM_GET_REG_LIST`. Capture verifies
+  that list and reads SSP with `KVM_GET_ONE_REG`; restore probes SSP for the
+  snapshot CPUID on a temporary vCPU before writing destination state, then
+  writes it with `KVM_SET_ONE_REG` after CPUID, MSRs and XSAVE. The other CET
+  MSRs KVM advertises follow the ordinary MSR snapshot path;
 - leaf 0xB, and 0x1F when KVM lists it: an SMT level of one thread and a
   core level of `count` cores whose shift of 6 covers every APIC ID up to 64;
 - on AMD and Hygon, 0x8000_001E (APIC and core ID `index`, node 0) and

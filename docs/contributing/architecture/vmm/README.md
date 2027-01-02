@@ -790,27 +790,39 @@ Restore      configure CPUs 0–3 → park 2–3 → restore IRQ chips and PIT �
 
 Following `boxlite-hypervisor`'s capture exclusions, x86 machine state excludes
 Hyper-V SynIC and guest-debug state. When nested virtualization is enabled,
-VMX/SVM state is captured per vCPU as `X86NestedState` in V5 snapshots via
+VMX/SVM state is captured per vCPU as `X86NestedState` in V5 or V6 snapshots via
 `KVM_GET_NESTED_STATE` and restored via `KVM_SET_NESTED_STATE` after
 `set_cpuid2`, `set_sregs`, `set_lapic`, and all `set_msrs`, and before
 `set_xcrs`, `set_xsave`/`set_xsave2`, `set_debug_regs`, `set_regs`,
-`set_mp_state`, and `set_vcpu_events`. Pausing stops vCPUs and quiesces
-userspace devices, but KVM's in-kernel timers continue, so platform capture is
-non-atomic. PIT restore loses sub-tick phase and can re-arm one-shot modes
-(0, 1, and 4).
+`set_mp_state`, and `set_vcpu_events`. Guest CPUID keeps CET shadow stack
+(SHSTK) when a probe vCPU shows KVM lists the shadow stack pointer (SSP) for
+the supported CPUID; each x86 vCPU record then includes optional SSP in V6
+snapshots. Capture checks the vCPU's register list and reads SSP through
+one-register access, restore probes SSP for the snapshot CPUID on a temporary
+vCPU before writing destination state and writes it after CPUID, MSRs, and
+XSAVE. KVM's advertised CET MSRs (`IA32_U_CET`, `IA32_S_CET`, `IA32_PL0_SSP`
+through `IA32_PL3_SSP` and `IA32_INT_SSP_TAB`) stay in the ordinary MSR image,
+so SSP is the only CET register outside those existing paths. Pausing stops
+vCPUs and quiesces userspace devices, but KVM's in-kernel timers continue, so
+platform capture is non-atomic. PIT restore loses sub-tick phase and can re-arm
+one-shot modes (0, 1, and 4).
 
 The state file has a 32-byte little-endian header with eight-byte magic
 `BXLVMST1` and a `u32` version. Remaining fields are `u32` capacity N, `u64`
 boot RAM length and `u64` machine-state length. Postcard encodes the vCPU,
 platform and named device states.
 
-Without nested virtualization, full grants (G = N) use V2 or, with virtio-mem,
-V3 with a required hotplug record; partial grants use V4, which appends an
-optional hotplug record and a `u8` grant (1 ≤ G < N ≤ 64). Nested
-virtualization snapshots always use V5 regardless of grant count, appending an
-optional hotplug record, a `u8` grant (1 ≤ G ≤ N ≤ 64), and N `X86NestedState`
-entries. All versions share the 12-field core `VcpuRecord` prefix
-(`x86_vcpu_core_serde`), keeping V2/V3/V4 non-nested snapshots decodable.
+Without nested virtualization or SSP, full grants (G = N) use V2 or, with
+virtio-mem, V3 with a required hotplug record; partial grants use V4, which
+appends an optional hotplug record and a `u8` grant (1 ≤ G < N ≤ 64). Nested
+virtualization snapshots without SSP use V5 regardless of grant count,
+appending an optional hotplug record, a `u8` grant (1 ≤ G ≤ N ≤ 64), and N
+`X86NestedState` entries. When any x86 vCPU carries SSP, export selects V6:
+after the optional hotplug record, `u8` grant, and nested-state vector (empty
+when no nested state, N entries when nested), V6 appends N optional `u64` SSP
+values. All versions share the 12-field core `VcpuRecord` prefix
+(`x86_vcpu_core_serde`, without `nested_state` or `ssp`) and decode V2–V5 with
+SSP absent, keeping V2/V3/V4 non-nested snapshots decodable.
 
 MMIO permits 4096 bytes plus each device's payload bound, including 64 MiB for
 fs. The complete `MachineState` encoding is capped at 32 MiB on write and read.
@@ -852,7 +864,7 @@ vCPU and IRQ chip order, device configuration, RAM layout, and KVM GPA limit.
 Each file must end at its declared payload boundary.
 
 The constructor checks that `memory_path` is a regular file matching the
-header's `ram_len` (plus any plugged virtio-mem blocks in V3, V4, or V5
+header's `ram_len` (plus any plugged virtio-mem blocks in V3, V4, V5, or V6
 snapshots). By default (or when host THP is `[never]` / unavailable), it opens
 the file read-only and maps its boot RAM prefix with `MAP_PRIVATE`
 (`PROT_READ | PROT_WRITE`) on demand, so multiple restored VMs share clean file
@@ -875,8 +887,12 @@ with a non-nested snapshot fails with `InvalidInput`). For nested snapshots,
 host preflight checks `KVM_CAP_NESTED_STATE` capacity and matching-vendor nested
 KVM via `/sys/module/kvm_{intel,amd}/parameters/nested` and supported CPUID
 (including AMD `LEAF_SVM` `0x8000_000a`), and restores `Lifecycle.nesting` from
-`machine.nesting()` so restored nested VMs support subsequent export rounds. A
-successful import returns a VM in `Created`.
+`machine.nesting()` so restored nested VMs support subsequent export rounds.
+Snapshots advertising CET SHSTK without SSP (including V2–V5) and V6 snapshots
+whose SSP presence disagrees with CPUID fail restore validation. V6 SSP restore
+probes a temporary vCPU with the snapshot CPUID before writing destination
+state and rejects hosts that cannot expose SSP as `Unsupported`. A successful
+import returns a VM in `Created`.
 
 In `MAP_PRIVATE` file-backed mode, because the mapping is demand-paged rather
 than pre-read, underlying I/O errors on later page faults occur at access time
