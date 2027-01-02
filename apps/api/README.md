@@ -951,12 +951,17 @@ out returns `408` internally so the proxy can continue its normal polling.
 
 ## Request idempotency and replay
 
-Inbound PUT and tunnel DELETE share operation keys across REST and MCP.
-Only trusted MCP delegation changes their request fingerprint. Reusing a key
-across sources returns 409.
+The API scopes each key to the organization, user and operation. For both
+inbound and outbound PUTs, identical inputs through REST and MCP produce
+the same request fingerprint. A retry can return the original success even
+if another write has since changed the network settings.
 
-Same-source replay reports the original result.
-A replayed 204 can coexist with a republished tunnel. Use a fresh key per intent.
+Tunnel DELETE shares the reservation key but includes the request source in
+the fingerprint because MCP can revoke only public ports. Switching between
+MCP and REST with the same key returns `409`.
+
+A same-source retry can replay `204` after the port has been republished.
+Use a fresh key for each new intent.
 
 Hosted `/api/v1` writes returning finite JSON or empty responses honour an optional
 `Idempotency-Key` UUID header through `RequestReplayInterceptor`, after authentication,
