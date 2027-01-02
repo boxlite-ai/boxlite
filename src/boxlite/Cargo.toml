@@ -147,3 +147,7 @@ notify = "6.1"
 proptest = "1.4"
 toml = "0.8"
 tokio = { version = "1.37", features = ["test-util"] }
+
+# Reads generated Seatbelt profiles back in the macOS tests.
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+sbpl = "0.2"

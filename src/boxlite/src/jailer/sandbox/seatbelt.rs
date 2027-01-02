@@ -2624,4 +2624,53 @@ mod tests {
         );
         assert!(cat_out.stdout.is_empty());
     }
+
+    /// Unusual paths still give a policy that parses, and none of them turns
+    /// into `(allow default)`. The `sbpl` crate reads the policy back as
+    /// Seatbelt does: `#"..."` has no escapes, `\xNN` is a byte.
+    #[test]
+    fn test_seatbelt_policy_parses_for_unusual_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let names = [
+            "ordinary ;(path) é",
+            "back\\slash",
+            "quote\"name",
+            "line\n\t\r\u{1}\u{7f}",
+            "c1\u{85}",
+            "a\") (allow default) (\"b",
+        ];
+        let mut paths = Vec::new();
+        for (i, name) in names.iter().enumerate() {
+            let path = dir.path().join(name);
+            if i % 2 == 0 {
+                std::fs::create_dir(&path).unwrap();
+            } else {
+                std::fs::write(&path, "file").unwrap();
+            }
+            paths.push(PathAccess {
+                path,
+                writable: i % 3 != 0,
+            });
+        }
+        let sockets = UnixSocketAccess {
+            bind: vec![dir.path().join("quote\"box.sock")],
+            connect: vec![dir.path().join("ready\n.sock")],
+        };
+        for network in [false, true] {
+            let policy = build_sandbox_policy(
+                &paths,
+                &sockets,
+                &dir.path().join("boxlite-shim"),
+                Some(&dir.path().join("cache")),
+                network,
+            );
+            let findings = sbpl::check(&policy, &sbpl::lint::LintOptions::default().without_info());
+            assert_eq!(findings, [], "{policy}");
+            let analysis = sbpl::ops::analyze(&sbpl::parse(&policy));
+            assert!(
+                !analysis.has_rule(sbpl::ops::Effect::Allow, true),
+                "{policy}"
+            );
+        }
+    }
 }
