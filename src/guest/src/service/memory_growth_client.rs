@@ -69,7 +69,7 @@ struct ResizeDemand {
     timer: ResizeTimer,
     min_memory_mib: u64,
     last_total_mib: Option<u64>,
-    retry: GrowthRetry,
+    retry: ResizeRetry,
 }
 
 // Replacing the variant drops the old interval and its low-water streak.
@@ -161,12 +161,26 @@ impl ResizeRequests {
             if let Some(target_mib) = self.shrink_targets.remove(&id) {
                 if current && matches!(demand.timer, ResizeTimer::Shrinking(_)) {
                     if !response.ok {
-                        demand.shrink_target = None;
-                        demand.timer = if response.error_code == "USAGE_TOO_HIGH" {
-                            ResizeTimer::Idle
+                        if is_guest_side_error(&response.error_code) {
+                            demand.shrink_target = None;
+                            demand.timer = ResizeTimer::Idle;
                         } else {
-                            ResizeTimer::monitor_low()
-                        };
+                            // Keep the latest absolute target. Host-side
+                            // failures use the same bounded retry policy as
+                            // growth failures. The shrink tick still checks
+                            // the usage guard before sending again.
+                            demand.shrink_target = Some(accumulate_shrink_target(
+                                demand.shrink_target.take(),
+                                target_mib,
+                            ));
+                            demand.retry.failed();
+                            warn!(
+                                request_id = id,
+                                target_mib,
+                                code = %response.error_code,
+                                "runner memory shrink failed; retaining accumulated target"
+                            );
+                        }
                     } else if target_mib == demand.min_memory_mib
                         && response.memory_mib > 0
                         && response.memory_mib <= target_mib
@@ -175,6 +189,9 @@ impl ResizeRequests {
                         // was present. Do not ask for the floor again.
                         demand.shrink_target = None;
                         demand.timer = ResizeTimer::Idle;
+                        demand.retry = ResizeRetry::default();
+                    } else {
+                        demand.retry = ResizeRetry::default();
                     }
                 }
             }
@@ -186,7 +203,7 @@ impl ResizeRequests {
                     return false;
                 }
                 if response.ok {
-                    demand.retry = GrowthRetry::default();
+                    demand.retry = ResizeRetry::default();
                     debug!(
                         request_id = id,
                         target_mib,
@@ -194,13 +211,24 @@ impl ResizeRequests {
                         "runner confirmed guest memory growth target"
                     );
                 } else {
-                    demand.retry.failed(&response.error_code);
-                    warn!(
-                        request_id = id,
-                        target_mib,
-                        code = %response.error_code,
-                        "guest memory growth failed; retaining accumulated target"
-                    );
+                    if is_guest_side_error(&response.error_code) {
+                        demand.growth_target = None;
+                        demand.timer = ResizeTimer::Idle;
+                        warn!(
+                            request_id = id,
+                            target_mib,
+                            code = %response.error_code,
+                            "guest memory growth rejected; stopping current target"
+                        );
+                    } else {
+                        demand.retry.failed();
+                        warn!(
+                            request_id = id,
+                            target_mib,
+                            code = %response.error_code,
+                            "runner memory growth failed; retaining accumulated target"
+                        );
+                    }
                 }
             }
         }
@@ -222,7 +250,7 @@ impl ResizeDemand {
         self.timer = ResizeTimer::Recheck(event);
         self.shrink_target = None;
         self.growth_target = None;
-        self.retry = GrowthRetry::default();
+        self.retry = ResizeRetry::default();
         requests.waiting_for_shrink_ack = None;
         requests.superseded_through = requests.last_id;
     }
@@ -262,26 +290,35 @@ impl ResizeDemand {
 }
 
 #[derive(Default)]
-struct GrowthRetry {
+struct ResizeRetry {
     blocked_until: Option<Instant>,
     delay: Duration,
-    at_capacity: bool,
 }
 
-impl GrowthRetry {
-    fn failed(&mut self, code: &str) {
-        if code == "CAPACITY_REACHED" {
-            // Wait for a capacity change or a new pressure cycle.
-            self.at_capacity = true;
+impl ResizeRetry {
+    fn failed(&mut self) {
+        self.delay = if self.delay == Duration::ZERO {
+            Duration::from_millis(250)
         } else {
-            self.delay = (self.delay * 2).clamp(Duration::from_millis(250), Duration::from_secs(5));
-            self.blocked_until = Some(Instant::now() + self.delay);
-        }
+            (self.delay * 2).min(Duration::from_secs(5))
+        };
+        self.blocked_until = Some(Instant::now() + self.delay);
     }
 
     fn ready(&self) -> bool {
-        !self.at_capacity && self.blocked_until.is_none_or(|time| Instant::now() >= time)
+        self.blocked_until.is_none_or(|time| Instant::now() >= time)
     }
+}
+
+// These errors indicate that the Guest request itself is invalid or already
+// known to Runner. Retrying them would create an endless loop for a bad frame.
+// Any other failed result is treated as a Host-side execution or admission
+// failure and follows the bounded backoff policy.
+fn is_guest_side_error(code: &str) -> bool {
+    matches!(
+        code,
+        "INVALID_REQUEST" | "INVALID_TARGET" | "INVALID_BASE" | "DUPLICATE_REQUEST"
+    )
 }
 
 #[derive(Clone, Copy)]
@@ -434,7 +471,7 @@ async fn run_session(demand: &mut ResizeDemand) -> Result<(), String> {
         let observed_total_mib = sample.total_bytes.div_ceil(MIB);
         if let Some(previous_total_mib) = demand.last_total_mib {
             if observed_total_mib != previous_total_mib {
-                demand.retry = GrowthRetry::default();
+                demand.retry = ResizeRetry::default();
             }
             if observed_total_mib < previous_total_mib {
                 // A host-initiated shrink also invalidates the old growth baseline.
@@ -516,7 +553,7 @@ async fn run_session(demand: &mut ResizeDemand) -> Result<(), String> {
         {
             demand.timer = ResizeTimer::Idle;
             demand.growth_target = None;
-            demand.retry = GrowthRetry::default();
+            demand.retry = ResizeRetry::default();
             info!(
                 usage_percent,
                 "guest memory growth monitoring stopped below 50 percent"
@@ -551,12 +588,26 @@ async fn run_session(demand: &mut ResizeDemand) -> Result<(), String> {
             if u128::from(sample.working_set_bytes) * 100
                 > u128::from(sample.total_bytes) * SHRINK_STOP_PERCENT
             {
-                demand.timer = ResizeTimer::Idle;
-                demand.shrink_target = None;
-                info!(
-                    usage_percent,
-                    "guest memory shrink monitoring stopped above 40 percent"
-                );
+                if demand.shrink_target.is_some() {
+                    // A Host-side shrink rejection keeps the absolute target
+                    // pending. Do not issue a VMM request while the safety
+                    // guard is above 40 percent. Once the bounded retry delay
+                    // expires, sample again and either retry or back off.
+                    if demand.retry.ready() {
+                        demand.retry.failed();
+                        debug!(
+                            usage_percent,
+                            retry_delay_ms = demand.retry.delay.as_millis() as u64,
+                            "guest deferred memory shrink retry above 40 percent"
+                        );
+                    }
+                } else {
+                    demand.timer = ResizeTimer::Idle;
+                    info!(
+                        usage_percent,
+                        "guest memory shrink monitoring stopped above 40 percent"
+                    );
+                }
             } else {
                 let current_mib = observed_total_mib;
                 let target_mib =
@@ -584,7 +635,7 @@ async fn run_session(demand: &mut ResizeDemand) -> Result<(), String> {
                             current_mib,
                             target_mib, "guest memory reached the calculated shrink target"
                         );
-                    } else if !requests.shrink_covered(target_mib) {
+                    } else if !requests.shrink_covered(target_mib) && demand.retry.ready() {
                         let id = requests.next_id();
                         let message = GuestRequest::Shrink {
                             request_id: id,
@@ -805,20 +856,27 @@ mod tests {
     }
 
     #[test]
-    fn failed_growth_backs_off_and_capacity_stops_retries() {
-        let mut retry = GrowthRetry::default();
+    fn host_failures_use_bounded_backoff_including_capacity_errors() {
+        let mut retry = ResizeRetry::default();
         assert!(retry.ready());
-        retry.failed("RESIZE_FAILED");
-        assert!(!retry.ready());
-        assert_eq!(retry.delay, Duration::from_millis(250));
-        for _ in 0..10 {
-            retry.failed("RESIZE_FAILED");
+        for expected in [250, 500, 1_000, 2_000, 4_000, 5_000, 5_000] {
+            retry.failed();
+            assert!(!retry.ready());
+            assert_eq!(retry.delay, Duration::from_millis(expected));
+            retry.blocked_until = Some(Instant::now());
+            assert!(retry.ready());
         }
-        assert_eq!(retry.delay, Duration::from_secs(5));
-        retry.blocked_until = Some(Instant::now());
-        assert!(retry.ready());
-        retry.failed("CAPACITY_REACHED");
-        assert!(!retry.ready());
+    }
+
+    #[test]
+    fn guest_validation_errors_are_not_retryable_host_failures() {
+        assert!(is_guest_side_error("INVALID_REQUEST"));
+        assert!(is_guest_side_error("INVALID_TARGET"));
+        assert!(is_guest_side_error("INVALID_BASE"));
+        assert!(is_guest_side_error("DUPLICATE_REQUEST"));
+        assert!(!is_guest_side_error("RESIZE_FAILED"));
+        assert!(!is_guest_side_error("CAPACITY_REACHED"));
+        assert!(!is_guest_side_error("USAGE_TOO_HIGH"));
     }
 
     #[test]
@@ -873,18 +931,84 @@ mod tests {
     }
 
     fn response(kind: &str, id: u64, ok: bool) -> RunnerResponse {
+        response_with_code(kind, id, ok, "RESIZE_FAILED")
+    }
+
+    fn response_with_code(kind: &str, id: u64, ok: bool, error_code: &str) -> RunnerResponse {
         RunnerResponse {
             r#type: kind.into(),
             request_id: id,
             ok,
-            error_code: if ok {
-                String::new()
-            } else {
-                "RESIZE_FAILED".into()
-            },
+            error_code: if ok { String::new() } else { error_code.into() },
             error: String::new(),
             memory_mib: 0,
         }
+    }
+
+    #[tokio::test]
+    async fn host_shrink_failure_keeps_target_for_backoff_retry() {
+        let mut demand = ResizeDemand {
+            timer: ResizeTimer::Shrinking(resize_interval(SHRINK_SAMPLE_INTERVAL)),
+            shrink_target: Some(4096),
+            ..Default::default()
+        };
+        let mut requests = ResizeRequests::default();
+        let id = requests.next_id();
+        requests.shrink_targets.insert(id, 4096);
+        requests.waiting_for_shrink_ack = Some(id);
+
+        requests.handle_response(
+            &mut demand,
+            &response_with_code("result", id, false, "CAPACITY_REACHED"),
+        );
+
+        assert_eq!(demand.shrink_target, Some(4096));
+        assert!(matches!(demand.timer, ResizeTimer::Shrinking(_)));
+        assert!(!demand.retry.ready());
+        assert_eq!(demand.retry.delay, Duration::from_millis(250));
+    }
+
+    #[tokio::test]
+    async fn host_growth_failure_keeps_accumulated_target_for_backoff_retry() {
+        let mut demand = ResizeDemand {
+            timer: ResizeTimer::Growing(resize_interval(SAMPLE_INTERVAL)),
+            growth_target: Some(8192),
+            ..Default::default()
+        };
+        let mut requests = ResizeRequests::default();
+        let id = requests.next_id();
+        requests.growth_targets.insert(id, 8192);
+
+        requests.handle_response(
+            &mut demand,
+            &response_with_code("result", id, false, "RESIZE_FAILED"),
+        );
+
+        assert_eq!(demand.growth_target, Some(8192));
+        assert!(matches!(demand.timer, ResizeTimer::Growing(_)));
+        assert!(!demand.retry.ready());
+        assert_eq!(demand.retry.delay, Duration::from_millis(250));
+    }
+
+    #[tokio::test]
+    async fn guest_growth_validation_failure_clears_current_target() {
+        let mut demand = ResizeDemand {
+            timer: ResizeTimer::Growing(resize_interval(SAMPLE_INTERVAL)),
+            growth_target: Some(8192),
+            ..Default::default()
+        };
+        let mut requests = ResizeRequests::default();
+        let id = requests.next_id();
+        requests.growth_targets.insert(id, 8192);
+
+        requests.handle_response(
+            &mut demand,
+            &response_with_code("result", id, false, "INVALID_TARGET"),
+        );
+
+        assert_eq!(demand.growth_target, None);
+        assert!(matches!(demand.timer, ResizeTimer::Idle));
+        assert!(demand.retry.ready());
     }
 
     #[tokio::test]
