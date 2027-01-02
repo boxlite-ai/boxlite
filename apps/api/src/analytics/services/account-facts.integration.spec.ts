@@ -3,7 +3,9 @@ import { createServer, type Server } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { randomUUID } from 'node:crypto'
 import { ConfigService } from '@nestjs/config'
+import { ExecutionContextHost } from '@nestjs/core/helpers/execution-context-host'
 import Redis from 'ioredis'
+import { lastValueFrom, of } from 'rxjs'
 import { DataSource } from 'typeorm'
 import { readPostHogRequest } from '../../../test/posthog-request'
 import { configuration } from '../../config/configuration'
@@ -13,6 +15,8 @@ import { AddSignupClaim1795996800000 } from '../../migrations/pre-deploy/1795996
 import { AddRecordingPreference1797800000000 } from '../../migrations/pre-deploy/1797800000000-add-recording-preference-migration'
 import { RestrictLegacyGrants1797868800000 } from '../../migrations/pre-deploy/1797868800000-restrict-legacy-grants-migration'
 import { CommerceInternalClient } from '../../commerce/commerce-internal.client'
+import { recordOutcomes } from '../../common/utils/business-event.util'
+import { MetricsInterceptor } from '../../interceptors/metrics.interceptor'
 import {
   AccountFactsService,
   accountFactsKey,
@@ -218,6 +222,45 @@ databaseSuite('Account facts on delivered analytics events', () => {
   const organizationFacts = () =>
     received.filter(({ event }) => event === '$groupidentify').map(({ properties }) => properties.$group_set)
 
+  const rename = async (name: string) => {
+    const [[saved]] = await db.query('UPDATE organization SET name = $2 WHERE id = $1 RETURNING id, name', [org, name])
+    const request = {
+      method: 'PATCH',
+      route: { path: '/api/organizations/:organizationId/name' },
+      params: { organizationId: org },
+      user: { userId: ana },
+    }
+    const metrics = new MetricsInterceptor(analytics)
+    return lastValueFrom(metrics.intercept(new ExecutionContextHost([request, {}]), { handle: () => of(saved) }))
+  }
+
+  it('identifies the new default organization as soon as registration commits', async () => {
+    const id = randomUUID()
+    await recordOutcomes(
+      { name: 'user.registration', correlationId: 'creator' },
+      () =>
+        db.transaction(async (manager) => {
+          await manager.query('INSERT INTO organization VALUES ($1, $2, $3)', [id, 'creator', 'New workspace'])
+          await manager.query('INSERT INTO organization_user VALUES ($1, $2, $3, true)', [id, 'creator', 'owner'])
+          await Promise.all(analytics['pending'])
+          expect(organizationFacts()).toHaveLength(0)
+          return id
+        }),
+      () => 'registration_failed',
+      (saved) => saved,
+    )
+    await Promise.all(analytics['pending'])
+    expect(organizationFacts()).toEqual([
+      {
+        name: 'New workspace',
+        created_at: '2026-01-01T00:00:00.000Z',
+        is_default_for_creator: true,
+        environment: 'test',
+      },
+    ])
+    expect(received.find(({ event }) => event === '$groupidentify')?.properties.$group_key).toBe(id)
+  })
+
   it('names an active organization once a day and picks up a rename in the next window', async () => {
     const facts = {
       name: 'Acme',
@@ -257,15 +300,6 @@ databaseSuite('Account facts on delivered analytics events', () => {
     }
   })
 
-  it.each([ana, 'creator'])('sends no saved use case while %s has usage analytics off', async (person) => {
-    await consent.setPreference(person, 'usage', false)
-    analytics.groupIdentify({ groupType: 'organization', groupKey: org, properties: { use_case: 'coding-agent' } }, [
-      ana,
-    ])
-    await Promise.all(analytics['pending'])
-    expect(received).toHaveLength(0)
-  })
-
   it('sends nothing for an organization that no longer exists, and does not use up its window', async () => {
     const deleted = randomUUID()
     const deliver = jest.fn(async () => true)
@@ -297,6 +331,46 @@ databaseSuite('Account facts on delivered analytics events', () => {
       }
     })
 
+    it('refreshes every rename inside both daily windows and leaves those windows in place', async () => {
+      await active()
+      const windows = [organizationFactsKey(org), organizationPlanKey(org)]
+      for (const key of windows) expect(await redis.expire(key, 60)).toBe(1)
+      const original = names()[0] as object
+      const answer = { useCase: 'coding-agent', note: 'private-note', submittedBy: ana }
+      await db.query('UPDATE organization SET onboarding = $2 WHERE id = $1', [org, answer])
+      try {
+        for (const name of ['First edit', 'Second edit']) {
+          await rename(name)
+          await Promise.all(analytics['pending'])
+          expect(names().at(-1)).toEqual({
+            ...original,
+            name,
+            use_case: 'coding-agent',
+          })
+        }
+        await active()
+        expect(names()).toHaveLength(3)
+        expect(plans()).toHaveLength(3)
+        expect(planRequests).toEqual(Array(3).fill(`/api/billing/organization/${org}/plan`))
+        for (const key of windows) {
+          const ttl = await redis.ttl(key)
+          expect(ttl).toBeGreaterThan(0)
+          expect(ttl).toBeLessThanOrEqual(60)
+        }
+      } finally {
+        await db.query('UPDATE organization SET onboarding = NULL WHERE id = $1', [org])
+      }
+    })
+
+    it('drains an immediate refresh on shutdown even when Commerce fails', async () => {
+      plan = { status: 503, body: {} }
+      await rename('Last save')
+      await analytics.onApplicationShutdown()
+      expect(names()).toEqual([expect.objectContaining({ name: 'Last save' })])
+      expect(planRequests).toHaveLength(1)
+      expect(plans()).toHaveLength(0)
+    })
+
     it('sends the plan of an active organization once a day', async () => {
       await Promise.all([active(), active()])
       await active()
@@ -319,11 +393,16 @@ databaseSuite('Account facts on delivered analytics events', () => {
       expect(plans()).toEqual([{ plan: 'none', plan_status: 'none', environment: 'test' }])
     })
 
-    it.each([ana, 'creator'])('does not ask billing while %s has usage analytics off', async (person) => {
+    it.each([ana, 'creator'])('skips edits and activity while %s has usage analytics off', async (person) => {
       await consent.setPreference(person, 'usage', false)
+      await rename('Private')
       await active()
       expect(planRequests).toEqual([])
-      expect(organizationFacts()).toHaveLength(0)
+      expect(received).toHaveLength(0)
+      await consent.setPreference(person, 'usage', true)
+      await active()
+      expect(names()).toEqual([expect.objectContaining({ name: 'Private' })])
+      expect(plans()).toHaveLength(1)
     })
   })
 

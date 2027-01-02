@@ -17,6 +17,7 @@ export type AccountFacts = {
 }
 
 export type OrganizationFacts = { name: string; created_at: Date; is_default_for_creator: boolean; use_case?: string }
+export type OrganizationRefresh = 'activity' | 'change'
 
 type OrganizationRow = Omit<OrganizationFacts, 'use_case'> & { use_case: string | null }
 
@@ -34,7 +35,7 @@ export const accountFactsKey = (userId: string) => `analytics:account-facts:${us
 export const organizationFactsKey = (organizationId: string) => `analytics:organization-facts:${organizationId}`
 export const organizationPlanKey = (organizationId: string) => `analytics:organization-plan:${organizationId}`
 
-/** Keeps PostHog people and organizations named without a browser, each about once a day. */
+/** Reads the account and organization properties approved for PostHog. */
 @Injectable()
 export class AccountFactsService {
   constructor(
@@ -56,8 +57,12 @@ export class AccountFactsService {
   }
 
   /** Hands the organization's current facts to `deliver`, which reports whether PostHog accepted them. */
-  identifyOrganization(organizationId: string, deliver: (facts: OrganizationFacts) => Promise<boolean>): Promise<void> {
-    return this.consent.deliverOnce(organizationFactsKey(organizationId), windowSeconds, async () => {
+  identifyOrganization(
+    organizationId: string,
+    deliver: (facts: OrganizationFacts) => Promise<boolean>,
+    trigger: OrganizationRefresh = 'activity',
+  ): Promise<void> {
+    return this.refresh(trigger, organizationFactsKey(organizationId), async () => {
       const [row]: OrganizationRow[] = await this.consent.withSqlSlot(() =>
         this.db.query(
           `SELECT o.name, o."createdAt" AS created_at, coalesce(m."isDefaultForUser", false) AS is_default_for_creator,
@@ -79,13 +84,20 @@ export class AccountFactsService {
   async identifyPlan(
     organizationId: string,
     deliver: (facts: OrganizationPlanFacts) => Promise<boolean>,
+    trigger: OrganizationRefresh = 'activity',
   ): Promise<void> {
     if (!this.commerce.isConfigured()) return
-    await this.consent.deliverOnce(organizationPlanKey(organizationId), windowSeconds, async () => {
+    await this.refresh(trigger, organizationPlanKey(organizationId), async () => {
       // The client has logged the failure. Reporting it undelivered lets a later event ask again.
       const facts = await this.commerce.organizationPlan(organizationId).catch(() => undefined)
       return facts ? deliver(facts) : false
     })
+  }
+
+  /** A committed edit bypasses the activity window without moving its next retry. */
+  private async refresh(trigger: OrganizationRefresh, key: string, deliver: () => Promise<boolean>): Promise<void> {
+    if (trigger === 'activity') return this.consent.deliverOnce(key, windowSeconds, deliver)
+    await deliver()
   }
 
   /** The facts when this event is the first in the window. A failed read never blocks the event. */

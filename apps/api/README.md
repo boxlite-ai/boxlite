@@ -2685,19 +2685,31 @@ Nothing deletes the PostHog person when an account is deleted. Whoever handles t
 
 ### Organization names
 
-The first approved `org.active` event per organization every 24 hours also sends `$groupidentify`. PostHog then shows names instead of bare IDs.
+The API starts a PostHog group refresh as soon as a change succeeds. Requests finish without waiting for PostHog.
 
-The group properties are `name`, `created_at`, `is_default_for_creator`, `use_case` and `environment`. They are read from PostgreSQL at that moment, so renames arrive too.
+| Change | Organization to refresh |
+| --- | --- |
+| Registration commits | The new default organization |
+| `POST /api/organizations` or `PATCH /api/organizations/<id>/name` succeeds | The organization in the response |
+| `PUT /api/organizations/<id>/onboarding` succeeds | The organization in the route |
+| Linking accounts changes the creator | Each reassigned organization after the API clears the cached creator |
 
-`use_case` is the organization's saved [onboarding answer](#console-onboarding-analytics). It is left out when there is none.
+The actor and creator must both allow usage analytics. The API reads `name`, `created_at`, `is_default_for_creator` and the optional [onboarding answer](#console-onboarding-analytics) (`use_case`) from PostgreSQL. It sends them with `environment` in `$groupidentify`, keyed by organization ID. Explicit creation also sends `is_default_for_authenticated_user`.
 
-Redis key `analytics:organization-facts:<organization id>` marks the window. If the database read or the delivery fails, the API deletes the key and later activity tries again. If Redis cannot claim the key, no name is sent.
+The first approved `org.active` event in each 24-hour window refreshes the same profile. Immediate updates bypass this window and leave its expiry unchanged.
 
-`org.active` needs a member request, so an organization with only tunnel traffic can stay unnamed. `POST /api/organizations` also identifies the new organization right after creating it.
+```text
+Write commits     → check actor and creator → read saved profile → PostHog
+Member activity   → check actor and creator → claim daily window → read saved profile → PostHog
+```
+
+For activity, Redis key `analytics:organization-facts:<organization id>` marks the window. A failed read or delivery releases the claim so later activity can retry.
+
+Delivery is best effort. Concurrent sends can arrive out of order. Repair needs a member request, so an inactive organization or one with only tunnel traffic can stay stale after a missed update.
 
 #### Organization plan
 
-With billing configured, the same event also asks Commerce for the organization's plan and sets two more group properties.
+With billing configured, each refresh also asks Commerce for the organization's plan and sets two more group properties. A change made only in Commerce appears on the next successful refresh.
 
 | Commerce answers | `plan` | `plan_status` |
 | --- | --- | --- |
@@ -2708,7 +2720,7 @@ With billing configured, the same event also asks Commerce for the organization'
 
 - The request has two seconds and holds no database connection.
 - Redis key `analytics:organization-plan:<organization id>` marks its own 24-hour window, so a billing failure never delays the name.
-- An error or a malformed answer sends nothing and deletes the key. PostHog keeps the earlier value until later activity succeeds.
+- An error or a malformed answer leaves the previous plan in PostHog. A failed activity refresh releases its plan claim so later activity can retry.
 - An organization that leaves keeps its last plan. Filter a chart to active organizations before comparing plans.
 
 ### Console onboarding analytics
@@ -2720,7 +2732,7 @@ down the deployment mode, SDK tab or template. The Quickstart template picker re
 The Console's welcome dialog records no clicks. Saving its answer with `PUT /api/organizations/<id>/onboarding` sets `use_case` on the organization group. Break down a chart by that property to compare groups.
 
 - The value is one of the [fixed use cases](../shared/onboarding-use-cases.ts). The free-text note never leaves PostgreSQL.
-- Nothing is sent when the saving member or the creator has turned usage analytics off.
+- The save triggers no delivery if the saving member or creator has turned usage analytics off. A later refresh checks the member who triggered it and the creator. It can include the organization's current use case without identifying who saved it.
 - If someone changes an answer during the daily refresh, PostHog can show the old one until the next refresh.
 
 Welcome actions such as `org_name_submit_click`,

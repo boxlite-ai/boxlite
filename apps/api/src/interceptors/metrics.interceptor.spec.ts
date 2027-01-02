@@ -33,7 +33,7 @@ import { MetricsInterceptor } from './metrics.interceptor'
 import { AnalyticsConsentService } from '../analytics/services/analytics-consent.service'
 import { grantedAnalyticsConsent } from '../../test/granted-analytics-consent'
 import { noAccountFacts } from '../../test/no-account-facts'
-import { AccountFactsService } from '../analytics/services/account-facts.service'
+import { AccountFactsService, type OrganizationFacts } from '../analytics/services/account-facts.service'
 import { AnalyticsService } from '../analytics/services/analytics.service'
 import { AuthGuard } from '@nestjs/passport'
 import { of, lastValueFrom } from 'rxjs'
@@ -68,6 +68,7 @@ describe('MetricsInterceptor', () => {
   let app: INestApplication
   let catalog: { delete: jest.Mock; deleteAlias: jest.Mock }
   let saveOnboarding: jest.Mock
+  let updateName: jest.Mock
   let deleteVolume: jest.Mock
 
   beforeEach(async () => {
@@ -75,7 +76,22 @@ describe('MetricsInterceptor', () => {
     catalog = { delete: jest.fn().mockResolvedValue(undefined), deleteAlias: jest.fn().mockResolvedValue(undefined) }
 
     deleteVolume = jest.fn().mockResolvedValue(undefined)
-    saveOnboarding = jest.fn(async (_org, submittedBy, input) => ({ ...input, submittedBy, submittedAt: 'now' }))
+    const saved: OrganizationFacts = { name: 'Acme', created_at: new Date(2), is_default_for_creator: true }
+    saveOnboarding = jest.fn(async (_org, submittedBy, input) => {
+      saved.use_case = input.useCase
+      return { ...input, submittedBy, submittedAt: 'now' }
+    })
+    updateName = jest.fn(async (id, name) => {
+      saved.name = name.trim()
+      return { id, name: saved.name, createdBy: 'user-1', createdAt: saved.created_at }
+    })
+    const accountFacts = {
+      ...noAccountFacts,
+      async identifyOrganization(id: string, deliver: (facts: OrganizationFacts) => Promise<boolean>) {
+        if (id === ORGANIZATION.id) await deliver(saved)
+        if (id === 'new-org') await deliver({ name: 'Example', created_at: new Date(1), is_default_for_creator: false })
+      },
+    }
 
     const moduleRef = await Test.createTestingModule({
       controllers: [
@@ -89,7 +105,7 @@ describe('MetricsInterceptor', () => {
       providers: [
         AnalyticsService,
         { provide: AnalyticsConsentService, useValue: grantedAnalyticsConsent },
-        { provide: AccountFactsService, useValue: noAccountFacts },
+        { provide: AccountFactsService, useValue: accountFacts },
         { provide: TypedConfigService, useValue: { get: (key: string) => CONFIG[key] } },
         { provide: ImageCatalogService, useValue: catalog },
         { provide: OnboardingService, useValue: { saveOnboarding } },
@@ -100,6 +116,7 @@ describe('MetricsInterceptor', () => {
         {
           provide: OrganizationService,
           useValue: {
+            updateName,
             create: jest.fn(async (input) => ({
               id: 'new-org',
               name: input.name,
@@ -153,15 +170,10 @@ describe('MetricsInterceptor', () => {
       .useValue({ canActivate: () => true })
       .compile()
 
-    const configService = {
-      get: (key: string) => CONFIG[key],
-      getOrThrow: (key: string) => CONFIG[key],
-    } as unknown as TypedConfigService
-
     app = moduleRef.createNestApplication()
     app.setGlobalPrefix('api')
     app.useGlobalPipes(new ValidationPipe({ transform: true }))
-    app.useGlobalInterceptors(new MetricsInterceptor(configService, moduleRef.get(AnalyticsService)))
+    app.useGlobalInterceptors(new MetricsInterceptor(moduleRef.get(AnalyticsService)))
     await app.listen(0)
   })
 
@@ -306,7 +318,7 @@ describe('MetricsInterceptor', () => {
     })
   }
 
-  it('identifies a created organization through the shared analytics client', async () => {
+  it('sends the created organization profile with both default flags', async () => {
     const address = app.getHttpServer().address() as AddressInfo
     const response = await fetch(`http://127.0.0.1:${address.port}/api/organizations`, {
       method: 'POST',
@@ -314,16 +326,56 @@ describe('MetricsInterceptor', () => {
       body: JSON.stringify({ name: 'Example', defaultRegionId: 'us' }),
     })
     expect(response.status).toBe(201)
-    expect(mockCapture).toHaveBeenCalledWith(
-      expect.objectContaining({
-        event: '$groupidentify',
-        properties: expect.objectContaining({
-          $group_type: 'organization',
-          $group_key: 'new-org',
-          $group_set: expect.objectContaining({ name: 'Example', environment: 'test' }),
-        }),
-      }),
-    )
+    expect(mockCapture).toHaveBeenCalledTimes(1)
+    const [event] = mockCapture.mock.calls[0]
+    expect(event).toMatchObject({
+      event: '$groupidentify',
+      properties: { $group_type: 'organization', $group_key: 'new-org' },
+    })
+    expect(event.properties.$group_set).toEqual({
+      name: 'Example',
+      created_at: new Date(1),
+      is_default_for_creator: false,
+      is_default_for_authenticated_user: false,
+      environment: 'test',
+    })
+  })
+
+  describe('renaming an organization', () => {
+    const rename = async () =>
+      fetch(`${await app.getUrl()}/api/organizations/${ORGANIZATION.id}/name`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: '  Acme Labs  ' }),
+      })
+
+    it('sends the saved name and creator profile after checking the actor and organization', async () => {
+      const dispatch = jest.spyOn(grantedAnalyticsConsent, 'dispatch')
+      try {
+        expect((await rename()).status).toBe(200)
+        expect(mockCapture).toHaveBeenCalledTimes(1)
+        const [event] = mockCapture.mock.calls[0]
+        expect(event).toMatchObject({
+          event: '$groupidentify',
+          properties: { $group_type: 'organization', $group_key: ORGANIZATION.id },
+        })
+        expect(event.properties.$group_set).toEqual({
+          name: 'Acme Labs',
+          created_at: new Date(2),
+          is_default_for_creator: true,
+          environment: 'test',
+        })
+        expect(dispatch.mock.calls[0][0]).toEqual({ users: ['user-1'], organizations: [ORGANIZATION.id] })
+      } finally {
+        dispatch.mockRestore()
+      }
+    })
+
+    it('sends no profile when the rename fails', async () => {
+      updateName.mockRejectedValueOnce(new ConflictException())
+      expect((await rename()).status).toBe(409)
+      expect(mockCapture).not.toHaveBeenCalled()
+    })
   })
 
   describe('saving the onboarding answer', () => {
@@ -343,7 +395,13 @@ describe('MetricsInterceptor', () => {
         event: '$groupidentify',
         properties: { $group_type: 'organization', $group_key: ORGANIZATION.id },
       })
-      expect(event.properties.$group_set).toEqual({ use_case: 'coding-agent', environment: 'test' })
+      expect(event.properties.$group_set).toEqual({
+        name: 'Acme',
+        created_at: new Date(2),
+        is_default_for_creator: true,
+        use_case: 'coding-agent',
+        environment: 'test',
+      })
       expect(JSON.stringify(event)).not.toContain('private-note')
       // The creator is checked through the organization, and the member who saved by ID.
       expect(dispatch.mock.calls[0][0]).toEqual({ users: ['user-1'], organizations: [ORGANIZATION.id] })
@@ -363,7 +421,7 @@ describe('MetricsInterceptor', () => {
       getOrThrow: (key: string) => CONFIG[key],
     }
     const disabled = new AnalyticsService(config as never, grantedAnalyticsConsent, noAccountFacts)
-    const interceptor = new MetricsInterceptor(config as never, disabled)
+    const interceptor = new MetricsInterceptor(disabled)
     const next = { handle: jest.fn(() => of('response')) }
     const context = {
       switchToHttp: () => {
@@ -373,7 +431,7 @@ describe('MetricsInterceptor', () => {
     expect(disabled.enabled).toBe(false)
     await expect(lastValueFrom(interceptor.intercept(context as never, next))).resolves.toBe('response')
     disabled.capture({ event: 'ignored', distinctId: 'user-1' }, { users: ['user-1'], organizations: [] })
-    disabled.groupIdentify({ groupType: 'organization', groupKey: 'ignored' })
+    disabled.organizationChanged({ organizationId: 'ignored', userId: 'user-1' })
     await disabled.onApplicationShutdown()
     expect(mockCapture).not.toHaveBeenCalled()
   })

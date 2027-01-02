@@ -139,7 +139,7 @@ async function bootstrap() {
   app.set('trust proxy', true)
   app.useGlobalFilters(new AllExceptionsFilter(failedAuthTracker))
   app.useGlobalInterceptors(new LoggerErrorInterceptor())
-  app.useGlobalInterceptors(new MetricsInterceptor(configService, app.get(AnalyticsService)))
+  app.useGlobalInterceptors(new MetricsInterceptor(app.get(AnalyticsService)))
   app.useGlobalInterceptors(app.get(AuditInterceptor))
   app.useGlobalInterceptors(app.get(RequestReplayInterceptor))
   app.useGlobalPipes(

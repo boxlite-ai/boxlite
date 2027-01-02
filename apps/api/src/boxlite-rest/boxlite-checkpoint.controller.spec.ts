@@ -188,10 +188,7 @@ describe('Hosted Box and Checkpoint REST authentication and request admission', 
     app.setGlobalPrefix('api')
     app.useGlobalInterceptors(
       new RequestReplayInterceptor(replay as never),
-      new MetricsInterceptor(
-        { getOrThrow: () => 'test', get: () => undefined } as never,
-        { enabled: true, capture } as never,
-      ),
+      new MetricsInterceptor({ enabled: true, capture } as never),
     )
     app.useGlobalFilters(new AllExceptionsFilter({ incrementFailedAuth: jest.fn() } as never))
     await app.listen(0, '127.0.0.1')
