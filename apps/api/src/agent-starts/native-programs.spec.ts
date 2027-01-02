@@ -236,6 +236,16 @@ fi
     expect(run()).toEqual(['--no-daemon', 'resume', '--last'])
   })
 
+  it.each([
+    ['claude', ['--continue']],
+    ['muse', ['resume', '--last']],
+  ] as const)('opens %s without a task and resumes a conversation started there', async (agent, resume) => {
+    const files = await prepareNative({ agent, cwd: '/workspace' }, jest.fn())
+    save(files)
+    expect(run()).toEqual([''])
+    expect(run()).toEqual(resume)
+  })
+
   it('restores the linked Codex model after sleep without replaying a task or persisting CLI history', async () => {
     const install = jest.fn()
     const files = await prepareNative({ ...linked, task: 'Explain it' }, install)
