@@ -1,5 +1,6 @@
 // Copyright 2026 BoxLite AI · SPDX-License-Identifier: AGPL-3.0
 import type { AxiosInstance } from 'axios'
+import { z } from 'zod'
 import { readLatestTurn, type ReadPage } from './agent-history'
 import type { AgentEvent } from './agent-live'
 import { BoxliteError } from './errors'
@@ -19,6 +20,7 @@ export type AgentEntry = {
   /** The agent can never use an account again, even one that is connected again. */
   key_revoked?: boolean
 }
+export const isClaudeChat = (entry: AgentEntry) => entry.provider === 'claude' && entry.agent_id.startsWith('claude_')
 export type AgentRequest = {
   id: string
   turn_id?: string
@@ -68,7 +70,22 @@ export type AgentModels = { models: AgentModel[]; current: SendOptions }
 export type AgentItemPage = { items: AgentItem[]; turns: AgentTurn[]; next_page_token: string | null }
 
 export type KeyScope = 'personal' | 'organization'
-export type KeyUsage = { remaining?: number; limit?: number; reset_at?: string }
+type ClaudeConnection = { id?: string; scope: KeyScope; label: string }
+type ClaudeProof = { attempt_id: string; code: string } | { token: string }
+const claudeAttempt = z.object({
+  id: z.string().min(1),
+  url: z.string().regex(/^https:\/\/claude\.ai\/oauth\/authorize\?[^\s#]+$/),
+  expires_at: z.string().refine((value) => Date.parse(value) > Date.now()),
+})
+export type ClaudeAttempt = z.infer<typeof claudeAttempt>
+export type UsageWindow = { utilization: number; reset_at?: string }
+export type KeyUsage = {
+  remaining?: number
+  limit?: number
+  reset_at?: string
+  five_hour?: UsageWindow
+  seven_day?: UsageWindow
+}
 export type NamedKey = {
   id?: string
   provider: string
@@ -90,7 +107,7 @@ export type SessionKey = {
 }
 export type AgentAccount = {
   provider: string
-  /** Only named keys have an ID. A provider alone identifies a personal connection. */
+  /** Named keys and Claude plans have an ID. Other accounts use the provider alone. */
   id?: string
   label?: string
   scope?: KeyScope
@@ -176,6 +193,7 @@ const segment = encodeURIComponent
 
 export function agentsApi(http: AxiosInstance, org: string) {
   const base = '/v1/' + segment(org)
+  const claude = base + '/agent-accounts/claude-plan'
   const box = (id: string) => `${base}/boxes/${segment(id)}`
   const agent = (boxId: string, id: string) => `${box(boxId)}/agents/${segment(id)}`
   const get = async <T>(url: string, signal?: AbortSignal, params?: object) =>
@@ -243,7 +261,44 @@ export function agentsApi(http: AxiosInstance, org: string) {
       post(`${agent(boxId, id)}/requests/${segment(request)}/respond`, { response }),
 
     accounts: (signal?: AbortSignal) =>
-      get<{ items: AgentAccount[]; can_manage?: boolean; shared?: boolean }>(base + '/agent-accounts', signal),
+      get<{ items: AgentAccount[]; can_manage?: boolean; shared?: boolean; claude_personal_only?: boolean }>(
+        base + '/agent-accounts',
+        signal,
+      ),
+    claudePolicy: (personal_only: boolean) => post<void>(claude + '/policy', { personal_only }),
+    removeClaude: async (id: string) => (await http.delete<void>(claude + '/' + segment(id))).data,
+    completeClaude: (connection: ClaudeConnection, proof: ClaudeProof) =>
+      post<{ id: string }>(claude + '/complete', { ...connection, ...proof }),
+    // The replica that owns the sign-in stays alive while this response is open.
+    connectClaude: async (
+      connection: ClaudeConnection,
+      signal: AbortSignal,
+      ready: (attempt: ClaudeAttempt) => void,
+    ) => {
+      const { data } = await http.post<ReadableStream<Uint8Array>>(claude + '/connect', connection, {
+        adapter: 'fetch',
+        responseType: 'stream',
+        signal,
+        headers: { Accept: 'application/x-ndjson' },
+      })
+      const reader = data.pipeThrough(new TextDecoderStream()).getReader()
+      let first: string | undefined = ''
+      try {
+        while (true) {
+          const { done, value } = await reader.read()
+          if (done) return
+          if (first === undefined) continue
+          first += value
+          if (first.length > 16_384) throw Error('Sign-in response too large')
+          if (first.includes('\n')) {
+            ready(claudeAttempt.parse(JSON.parse(first.split('\n')[0])))
+            first = undefined
+          }
+        }
+      } finally {
+        await reader.cancel()
+      }
+    },
     addKey: (input: NamedKey) => post(base + '/agent-keys', input),
     testKey: (id: string) => post(`${base}/agent-keys/${segment(id)}/test`),
     removeKey: async (id: string) =>

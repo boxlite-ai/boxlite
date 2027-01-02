@@ -2993,6 +2993,36 @@ This login lasts until the Box stops.
 
 Check [device code permissions](https://learn.chatgpt.com/docs/auth#login-on-headless-devices) if the option is unavailable.
 
+### Connect a Claude subscription for chat
+
+When the operator enables Claude subscriptions for chat, connect once without opening a terminal.
+
+1. In **Agent accounts**, choose **Connect** beside **Claude subscription**. Give the plan a name.
+2. A personal plan follows you across organizations. Only you can select it. Owners can choose
+   **Share with the organization** to let members start agents with the plan.
+3. Choose **Continue in browser**, then **Open Claude**. Approve in the new tab and paste the
+   authorization code into the original dialog. Closing the dialog cancels sign-in.
+   If you already have a Claude Code setup token, choose **Use a setup token** and paste it instead.
+4. Choose **Connect**. In **Agents**, select **Claude Code**, the saved account and a model.
+   Check who pays, enter the task and choose **Start**.
+
+Anyone with access to the Box can spend on its plan, even a personal one.
+The chat shows teammates whether the organization or the workspace owner pays.
+If the Dashboard cannot confirm who pays, you can edit your draft and retry the check before sending.
+
+Check **Agent accounts** or the chat you started to see how much of each 5-hour and 7-day limit
+you’ve used. The Dashboard shows reset times in your local time and leaves out any window or
+reset time Claude hasn’t reported.
+
+**Agent accounts** shows the next sign-in date when known. Imported setup tokens have no known expiry date.
+Use **Renew** to sign in again under the same name and scope. Both **Renew** and **Remove** end access
+for agents that use the plan, including as a fallback. Their Boxes and files stay. Start a new agent to use the renewed plan.
+
+An owner can turn on **Require personal Claude subscriptions for this organization**. This ends access
+for agents with an organization plan, including as a fallback. Owners can still remove saved organization plans.
+
+**Claude in terminal** uses a separate sign-in inside each Box.
+
 ### Choose who pays
 
 Open **Agent accounts** from **Agents** or the profile menu. You can also choose **Manage agent accounts** in the task's account picker.
@@ -3011,12 +3041,12 @@ For an OpenAI-compatible server, choose **Chat Completions** or
 - Use **Test** to check access and **Replace** to rotate a key with the same settings. Removing a key
   ends access for agents that rely on it, including as a fallback. The Box and files stay.
 
-**Fallback** starts off. For a named API key, select up to four other keys in the order to try on quota exhaustion.
-The picker shows only keys approved by the server for the same provider, model, endpoint and API format.
+**Fallback** starts off. For a named API key or a Claude subscription, select up to four other accounts
+in the order to try on quota exhaustion. The server checks the provider, model, endpoint and API format.
 
 Changing the model clears your selection. Two Foundry keys can match for one deployment and use different APIs for another.
 
-Personal subscriptions and OpenCode Go do not offer fallback. Use **Turn off fallback** to clear the list before launch.
+ChatGPT and OpenCode Go do not offer fallback. Use **Turn off fallback** to clear the list before launch.
 
 The person who started the agent can see which named key is active, any switch and any usage or reset
 time the provider reports. If quota runs out, return to the same chat or terminal after reset.
@@ -3052,22 +3082,27 @@ The page reads the hosted agent routes above and these. [Agent accounts](../api/
 | `GET /agent-accounts` | Personal and shared accounts, the end of a one-time code sign-in or its `sign_in_error`, available models by program, `fallback_ids_by_model` for each named key and permission to manage shared keys |
 | `POST /agent-accounts/{provider}/connect` | Saves the `key` it is given, or answers with a sign-in address and, for a one-time code, the `code` |
 | `POST /agent-accounts/chatgpt/complete` | Finishes the sign-in when ChatGPT sends the person back to **Agent accounts** |
+| `POST /agent-accounts/claude-plan/connect` | Starts an NDJSON stream for the name and scope. Keep it open after receiving the attempt ID, Claude URL and expiry. Include the account ID to renew. |
+| `POST /agent-accounts/claude-plan/complete` | Submit the same account details with the attempt ID and code, or a setup token. Returns the saved account ID. |
+| `DELETE /agent-accounts/claude-plan/{id}` | Remove one Claude subscription |
+| `POST /agent-accounts/claude-plan/policy` | An owner sets `personal_only`. The account list returns `claude_personal_only` when Claude chat is enabled. |
 | `POST /agent-accounts/{provider}/test`, `DELETE /agent-accounts/{provider}` | **Test** and **Remove** |
 | `POST /agent-keys`, `POST /agent-keys/{id}/test`, `DELETE /agent-keys/{id}` | Add, replace, test and remove a named key |
-| `GET /agent-keys/boxes/{boxId}` | Active named key, recovery status and any next fallback for the person who started the agent |
+| `GET /agent-keys/boxes/{boxId}` | Current payer, recovery status and any next fallback for the person who started the agent. Claude chat teammates see payer scope and status. |
 | `POST /agent-keys/boxes/{boxId}/switch` | Switch to the fallback shown for this `revision`. A stale choice returns 409 |
 | `POST /agent-starts/terminal` | Open a private terminal. Send `account` and `model` together to use the connected ChatGPT plan with Codex. Omit both for in-terminal sign-in |
 | `POST /agent-starts`, `GET /agent-starts/{id}` | Start an agent, then follow its phase until `done` or `error` |
 
-The Dashboard never receives an account's token. The person signs in on the provider's own page, or enters a key
-that the page sends once and does not keep.
+The API never returns saved credentials. The Dashboard sends each entered key, code or setup token once
+and does not save it.
 
 How the page reads `GET /agents`:
 
 - **`account`:** only the person who started the agent gets it. The Dashboard looks up the named key by Box
   when this field is present. An empty answer means there is no named key.
-- **`agent_id`:** `terminal` opens the native program. Both keyed agents and personal sign-ins can use this view.
-- **After a new sign-in:** a running agent works again without a change to its Box.
+- **`agent_id`:** `terminal` opens the native program. Claude chat uses `provider: claude` and a `claude_` ID.
+  The Dashboard checks its payer even when the viewer does not receive `account`.
+- **After a new sign-in:** existing agents can resume unless the connection requires a new grant, as Claude subscriptions do.
 - **`key_revoked`:** when it is `true`, the agent has lost its account for good, so the page offers a new agent.
 
 ### Radix versions

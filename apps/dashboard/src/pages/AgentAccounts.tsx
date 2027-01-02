@@ -3,8 +3,13 @@ import { useEffect, useRef, useState } from 'react'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { Link, useSearchParams } from 'react-router-dom'
 import type { AgentAccount, SignInAnswer } from '@/api/agents'
-import { accountId, day, payer, problem, provider, usageText } from '@/components/agents/catalog'
-import { ConnectAccountDialog, NamedKeyDialog, useAccountDialogFocus } from '@/components/agents/ConnectAccountDialog'
+import { accountId, accountProvider, day, payer, problem, provider, usageText } from '@/components/agents/catalog'
+import {
+  ClaudePlanDialog,
+  ConnectAccountDialog,
+  NamedKeyDialog,
+  useAccountDialogFocus,
+} from '@/components/agents/ConnectAccountDialog'
 import {
   AlertDialog,
   AlertDialogAction,
@@ -31,7 +36,8 @@ function describe(account: AgentAccount, use: string, used?: number) {
   const agents = used ? `Used by ${used} agent${used > 1 ? 's' : ''}` : used === 0 && 'No agents yet'
   const since = account.status === 'connected' && account.connected_at && 'Connected ' + day(account.connected_at)
   const until = account.status === 'connected' && account.expires_at && 'Sign in again by ' + day(account.expires_at)
-  const details = account.id && (account.allowed_models?.join(', ') || 'All models')
+  const details =
+    account.id && account.provider !== 'claude-plan' && (account.allowed_models?.join(', ') || 'All models')
   const scope =
     account.provider === 'chatgpt' && account.status === 'connected' && 'For every Box here where you choose ChatGPT'
   return [scope, since, until, account.is_default && 'Default', details, usageText(account.usage), agents]
@@ -41,18 +47,21 @@ function describe(account: AgentAccount, use: string, used?: number) {
 
 function AccountRow({
   account,
+  accounts,
   used,
   connect,
   readOnly,
 }: {
   account: AgentAccount
+  accounts?: AgentAccount[]
   used?: number
   connect: () => void
   readOnly: boolean
 }) {
   const { api, org } = useAgentsApi()
   const cache = useQueryClient()
-  const { Mark, name: kind, short, use, key } = provider(account.provider, account.name)
+  const { Mark, name: kind, short, use, key } = accountProvider(account, accounts)
+  const plan = account.provider === 'claude-plan'
   const name = account.id ? `${payer(account)} · ${short}` : kind
   const [removing, setRemoving] = useState(false)
   const { focus, forgetTrigger } = useAccountDialogFocus()
@@ -62,8 +71,15 @@ function AccountRow({
     onSettled: () => (account.id ? cache.invalidateQueries({ queryKey: agentKeys.accounts(org) }) : undefined),
   })
   const remove = useMutation({
-    mutationFn: () => (account.id ? api.removeKey(account.id) : api.disconnect(account.provider)),
-    onSuccess: () => cache.invalidateQueries({ queryKey: agentKeys.accounts(org) }),
+    mutationFn: async () => {
+      if (!account.id) return api.disconnect(account.provider)
+      if (!plan) return api.removeKey(account.id)
+      await api.removeClaude(account.id)
+    },
+    onSuccess: () => {
+      if (plan) void cache.invalidateQueries({ queryKey: ['agent-session-key'] })
+      return cache.invalidateQueries({ queryKey: plan ? ['agent-accounts'] : agentKeys.accounts(org) })
+    },
   })
   /** What a test or a removal said is about the sign-in this one replaces. */
   const signIn = () => {
@@ -120,8 +136,8 @@ function AccountRow({
               </span>
             )}
             {account.id && usable && (
-              <Button size="sm" variant="outline" aria-label={'Replace ' + name} onClick={signIn}>
-                Replace
+              <Button size="sm" variant="outline" aria-label={(plan ? 'Renew ' : 'Replace ') + name} onClick={signIn}>
+                {plan ? 'Renew' : 'Replace'}
               </Button>
             )}
             {account.status === 'expired' && !account.id ? (
@@ -129,7 +145,8 @@ function AccountRow({
                 {key ? 'Replace' : 'Sign in'}
               </Button>
             ) : (
-              usable && (
+              usable &&
+              !plan && (
                 <Button
                   size="sm"
                   variant="outline"
@@ -168,9 +185,11 @@ function AccountRow({
             <AlertDialogDescription>
               {account.provider === 'chatgpt'
                 ? 'Every agent using this connection loses access to ChatGPT. Your Boxes and files stay.'
-                : account.id
-                  ? 'Agents using this key, even as a fallback, lose access. Their Boxes and files stay.'
-                  : 'Agents that use it stop for good. Their Boxes and files stay.'}
+                : plan
+                  ? 'Agents using this subscription lose access to Claude. Their Boxes and files stay.'
+                  : account.id
+                    ? 'Agents using this key, even as a fallback, lose access. Their Boxes and files stay.'
+                    : 'Agents that use it stop for good. Their Boxes and files stay.'}
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
@@ -190,6 +209,53 @@ function AccountRow({
         </AlertDialogContent>
       </AlertDialog>
     </li>
+  )
+}
+
+function ClaudePolicy({ personalOnly }: { personalOnly: boolean }) {
+  const { api, org } = useAgentsApi()
+  const cache = useQueryClient()
+  const [confirming, setConfirming] = useState(false)
+  const { focus } = useAccountDialogFocus()
+  const policy = useMutation({
+    mutationFn: api.claudePolicy,
+    onSuccess: () => {
+      void cache.invalidateQueries({ queryKey: ['agent-session-key', org] })
+      return cache.invalidateQueries({ queryKey: agentKeys.accounts(org) })
+    },
+  })
+  return (
+    <div className="mb-4 text-body">
+      <label className="flex min-h-7 items-center gap-2">
+        <input
+          type="checkbox"
+          checked={personalOnly}
+          disabled={policy.isPending}
+          onChange={(event) => (event.target.checked ? setConfirming(true) : policy.mutate(false))}
+        />
+        Require personal Claude subscriptions for this organization
+      </label>
+      <AlertDialog open={confirming} onOpenChange={setConfirming}>
+        <AlertDialogContent className="sm:max-w-md" {...focus}>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Require personal Claude subscriptions?</AlertDialogTitle>
+            <AlertDialogDescription>
+              Agents with an organization plan, even as a fallback, lose access. Members must start new agents with
+              their own plans.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>Cancel</AlertDialogCancel>
+            <AlertDialogAction onClick={() => policy.mutate(true)}>Require personal plans</AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+      {policy.isError && (
+        <p role="alert" className="text-destructive-foreground">
+          Could not change this setting. Try again.
+        </p>
+      )}
+    </div>
   )
 }
 
@@ -239,6 +305,7 @@ function answerIn(query: URLSearchParams): SignInAnswer | { error: string } | un
 
 export default function AgentAccounts() {
   usePageTitle('Agent accounts')
+  const { org } = useAgentsApi()
   const title = useRef<HTMLHeadingElement>(null)
   const accounts = useAgentAccounts()
   const { agents } = useAgentList()
@@ -250,7 +317,7 @@ export default function AgentAccounts() {
   const managed = accounts.data?.items.filter((account) => !account.name || account.id)
   const keys = managed?.filter((account) => !account.id && provider(account.provider).key)
   const providers = keys?.filter((account) => account.status !== 'unavailable').map((account) => account.provider) ?? []
-  const named = managed?.filter((account) => account.id)
+  const named = managed?.filter((account) => account.id && account.provider !== 'claude-plan')
   const canManage = !!accounts.data?.can_manage
   const groups = [
     { title: 'Subscriptions', items: managed?.filter((account) => !provider(account.provider).key) },
@@ -280,6 +347,9 @@ export default function AgentAccounts() {
           ? 'Members can use organization keys. Anyone with access to a Box can spend on its key.'
           : 'Choose which account pays when starting an agent.'}
       </p>
+      {canManage && accounts.data?.claude_personal_only !== undefined && (
+        <ClaudePolicy key={'policy-' + org} personalOnly={accounts.data.claude_personal_only} />
+      )}
       {answer && <FinishSignIn answer={answer} clear={() => setQuery({}, { replace: true })} />}
       {accounts.isError && !managed ? (
         <div role="alert" className="flex flex-wrap items-center gap-3 text-body">
@@ -309,13 +379,19 @@ export default function AgentAccounts() {
                       <AccountRow
                         key={accountId(account)}
                         account={account}
+                        accounts={managed}
                         readOnly={account.scope === 'organization' && !canManage}
                         used={
+                          account.provider === 'claude-plan' ||
                           named?.some((item) => item.provider === account.provider)
                             ? undefined
                             : agents?.filter((agent) => agent.account === account.provider && !agent.key_revoked).length
                         }
-                        connect={() => (account.id ? setEditing(account) : setConnecting(account.provider))}
+                        connect={() =>
+                          account.id || account.provider === 'claude-plan'
+                            ? setEditing(account)
+                            : setConnecting(account.provider)
+                        }
                       />
                     ))}
                   </ul>
@@ -325,13 +401,22 @@ export default function AgentAccounts() {
         </div>
       )}
       <ConnectAccountDialog account={connecting} close={() => setConnecting(null)} />
-      {editing && (
-        <NamedKeyDialog
-          providers={providers}
-          account={editing === 'new' ? undefined : editing}
-          canManage={canManage}
+      {editing && editing !== 'new' && editing.provider === 'claude-plan' ? (
+        <ClaudePlanDialog
+          key={org}
+          account={editing.id ? editing : undefined}
+          canManage={canManage && !accounts.data?.claude_personal_only}
           close={() => setEditing(undefined)}
         />
+      ) : (
+        editing && (
+          <NamedKeyDialog
+            providers={providers}
+            account={editing === 'new' ? undefined : editing}
+            canManage={canManage}
+            close={() => setEditing(undefined)}
+          />
+        )
       )}
     </main>
   )

@@ -10,8 +10,8 @@ import { Input } from '@/components/ui/input'
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
 import { RoutePath } from '@/enums/RoutePath'
 import { useAgentAccounts, useAgentsApi } from '@/hooks/useAgents'
-import { ConnectAccountDialog } from './ConnectAccountDialog'
-import { accountId, harness, HARNESSES, payer, problem, provider } from './catalog'
+import { ClaudePlanDialog, ConnectAccountDialog } from './ConnectAccountDialog'
+import { accountId, accountProvider, harness, HARNESSES, payer, problem } from './catalog'
 import { modelName, ModelPicker, Option, Picker, PickerButton } from './pickers'
 
 const NO_REPOSITORY = 'No repository'
@@ -89,8 +89,15 @@ const accountNote: Record<AgentAccount['status'], string> = {
   in_box: '',
   unavailable: 'Not available yet',
 }
-function choicesFor(agent: string, accounts: AgentAccount[]) {
+function choicesFor(agent: string, accounts: AgentAccount[], canManage: boolean) {
   const known = accounts.filter((account) => {
+    if (account.provider === 'claude-plan')
+      return (
+        agent === 'claude' &&
+        (account.status === 'none' ||
+          (account.status === 'expired' && (account.scope === 'personal' || canManage)) ||
+          (account.status === 'connected' && !!account.models.claude?.length))
+      )
     if (account.status === 'connected')
       return !!account.models[agent] || (agent === 'opencode' && !Object.keys(account.models).length)
     return !account.id && harness(agent).accounts.includes(account.provider)
@@ -98,8 +105,9 @@ function choicesFor(agent: string, accounts: AgentAccount[]) {
   const offered = known.filter((account) => account.status !== 'unavailable' || account.message)
   const rank = (account: AgentAccount) => {
     if (account.status === 'connected')
-      return 4 + Number(account.scope !== 'organization') + 2 * Number(!!account.is_default)
+      return 5 + Number(account.scope !== 'organization') + 2 * Number(!!account.is_default)
     if (account.status === 'unavailable') return 0
+    if (account.provider === 'claude-plan') return account.status === 'expired' ? 4 : 3
     if (agent === 'codex' && account.provider === 'chatgpt') return 3
     return account.status === 'in_box' ? 2 : 1
   }
@@ -127,7 +135,9 @@ function FallbackKeys({
           : 'Off'}
       </summary>
       <fieldset disabled={disabled} className="grid gap-1 px-1.5">
-        <legend className="py-1 text-muted-foreground">On quota, try up to four keys in the order you select.</legend>
+        <legend className="py-1 text-muted-foreground">
+          On quota, try up to four accounts in the order you select.
+        </legend>
         {options.map((item) => {
           const id = accountId(item)
           const position = ids.indexOf(id)
@@ -160,7 +170,7 @@ export type StartDraft = { draft?: Draft }
 
 export function AgentPrompt() {
   const { draft } = (useLocation().state ?? {}) as StartDraft
-  const { api } = useAgentsApi()
+  const { api, org } = useAgentsApi()
   const navigate = useNavigate()
   const { data: accounts, isError, error, isFetching, refetch } = useAgentAccounts()
   const [task, setTask] = useState(draft?.task ?? '')
@@ -170,10 +180,11 @@ export function AgentPrompt() {
   const [chosenModel, setModel] = useState(draft ? modelName(draft.model, draft.agent) : '')
   const [repository, setRepository] = useState(draft?.repository ?? '')
   const [linked, setLinked] = useState(draft?.terminal === true && draft.account === 'chatgpt')
-  const [connecting, setConnecting] = useState<string | null>(null)
+  const [connecting, setConnecting] = useState<AgentAccount | null>(null)
 
   const { Mark: AgentMark, name } = harness(agent)
-  const choices = choicesFor(agent, accounts?.items ?? [])
+  const available = (name: string) => choicesFor(name, accounts?.items ?? [], !!accounts?.can_manage)
+  const choices = available(agent)
   const selected = choices.find((choice) => accountId(choice) === picked)
   const account = selected ?? choices[0]
   const inBox = account?.status === 'in_box'
@@ -183,7 +194,8 @@ export function AgentPrompt() {
   const ready = account?.status === 'connected'
   const unlisted = ready && !models.length
   const codexPlan = agent === 'codex' && account?.provider === 'chatgpt' && !account.id
-  const needsSignIn = codexPlan && (account.status === 'none' || account.status === 'expired')
+  const claudePlan = account?.provider === 'claude-plan'
+  const needsSignIn = (codexPlan || claudePlan) && (account.status === 'none' || account.status === 'expired')
   const canLink =
     codexPlan &&
     ready &&
@@ -257,21 +269,21 @@ export function AgentPrompt() {
     if (ready || inBox) begin()
     else {
       setPicked(accountId(account))
-      setConnecting(account.provider)
+      setConnecting(account)
     }
   }
   /** A choice made while a start is on its way could send a second one. */
   const disabled = start.isPending
   const startAfterSignIn = ready && !blocked && !codexPlan
   const prefix = account?.status === 'expired' ? 'Sign in to ' : account?.status === 'none' ? 'Connect ' : ''
-  const action = needsSignIn ? prefix + 'ChatGPT' : terminal ? 'Open' : 'Start'
+  const action = needsSignIn ? prefix + (claudePlan ? 'Claude' : 'ChatGPT') : terminal ? 'Open' : 'Start'
   /** A new choice clears what went wrong with the last one. */
   const choose = (pick: () => void) => () => {
     start.reset()
     setFallback([])
     pick()
   }
-  const shown = account && provider(account.provider, account.name)
+  const shown = account && accountProvider(account, accounts?.items)
   const pickModel = (item: string) => {
     setPicked(accountId(account))
     setModel(modelName(item, agent))
@@ -315,13 +327,9 @@ export function AgentPrompt() {
                 key={id}
                 on={id === agent}
                 Icon={item.Mark}
-                disabled={
-                  !choicesFor(id, accounts?.items ?? []).some(
-                    (entry) => entry.status !== 'unavailable' || entry.message,
-                  )
-                }
+                disabled={!available(id).some((entry) => entry.status !== 'unavailable' || entry.message)}
                 onSelect={choose(() => {
-                  const options = choicesFor(id, accounts?.items ?? [])
+                  const options = available(id)
                   setPicked(options.some((entry) => accountId(entry) === picked) ? picked : '')
                   if (id !== agent) setLinked(false)
                   setAgent(id)
@@ -347,7 +355,7 @@ export function AgentPrompt() {
               Icon={shown.Mark}
             >
               {choices.map((choice) => {
-                const item = provider(choice.provider, choice.name)
+                const item = accountProvider(choice, accounts?.items)
                 return (
                   <Option
                     key={accountId(choice)}
@@ -413,7 +421,11 @@ export function AgentPrompt() {
           <p className="px-1.5 pt-2 text-meta text-muted-foreground [overflow-wrap:anywhere]">
             Model usage · {payer(account)} · {shown.short}
             {accounts?.shared && !inBox && (
-              <span className="block">Members with Box access can spend on this key.</span>
+              <span className="block">
+                {claudePlan
+                  ? 'Anyone with access to this Box can spend on this plan.'
+                  : 'Members with Box access can spend on this key.'}
+              </span>
             )}
           </p>
         )}
@@ -449,13 +461,23 @@ export function AgentPrompt() {
           </Button>
         </p>
       )}
-      <ConnectAccountDialog
-        account={connecting}
-        close={() => setConnecting(null)}
-        // An account whose models could not be read cannot start an agent yet; the page then says so.
-        connected={() => startAfterSignIn && begin()}
-        next={startAfterSignIn ? 'Connected. Starting your agent…' : undefined}
-      />
+      {connecting?.provider === 'claude-plan' ? (
+        <ClaudePlanDialog
+          key={org}
+          account={connecting.id ? connecting : undefined}
+          canManage={!!accounts?.can_manage && !accounts.claude_personal_only}
+          connected={setPicked}
+          close={() => setConnecting(null)}
+        />
+      ) : (
+        <ConnectAccountDialog
+          account={connecting?.provider ?? null}
+          close={() => setConnecting(null)}
+          // An account whose models could not be read cannot start an agent yet; the page then says so.
+          connected={() => startAfterSignIn && begin()}
+          next={startAfterSignIn ? 'Connected. Starting your agent…' : undefined}
+        />
+      )}
     </>
   )
 }

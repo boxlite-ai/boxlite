@@ -15,6 +15,7 @@ import {
   agentsApi,
   agentStatus,
   isBusy,
+  isClaudeChat,
   readAgentEvents,
   type AgentAccount,
   type AgentEntry,
@@ -101,7 +102,7 @@ export function useSessionKey(agent: ListedAgent) {
   return useQuery({
     queryKey: ['agent-session-key', org, agent.box_id],
     queryFn: ({ signal }) => api.sessionKey(agent.box_id, signal),
-    enabled: !!org && !!agent.account && !agent.key_revoked,
+    enabled: !!org && (!!agent.account || isClaudeChat(agent)) && !agent.key_revoked,
     refetchInterval: ({ state }) => (state.data === null || state.data?.status === 'revoked' ? false : 5000),
   })
 }
@@ -148,12 +149,19 @@ export function useAgentAccounts(poll?: number) {
     // A stale shared subscription can be removed, but never tested, replaced or selected.
     select: (data) => ({
       ...data,
-      items: data.items.map(
-        (account): AgentAccount =>
-          account.provider === 'opencode-go' && account.scope === 'organization'
-            ? { ...account, status: 'unavailable', models: {}, message: 'OpenCode Go keys are personal.' }
-            : account,
-      ),
+      items: data.items.map((account): AgentAccount => {
+        if (account.scope !== 'organization') return account
+        if (account.provider === 'opencode-go')
+          return { ...account, status: 'unavailable', models: {}, message: 'OpenCode Go keys are personal.' }
+        if (account.provider === 'claude-plan' && data.claude_personal_only)
+          return {
+            ...account,
+            status: 'unavailable',
+            models: {},
+            message: 'This organization requires personal plans.',
+          }
+        return account
+      }),
     }),
     enabled: !!org,
     refetchInterval: poll,

@@ -5,6 +5,7 @@ import { generatePath, Link, useLocation, useNavigate, useParams } from 'react-r
 import { readNewest, type History } from '@/api/agent-history'
 import {
   agentStatus,
+  isClaudeChat,
   isUnanswered,
   type AgentStatus,
   type AgentTurn,
@@ -220,7 +221,7 @@ function Views({
 /** Shows the program, and starts it when it does not run. The program runs on when nobody looks. */
 const OPEN_PROGRAM = 'exec sh /home/boxlite/.boxlite-agent/open'
 
-function KeyNotice({ info, children }: { info: SessionKey; children?: ReactNode }) {
+function KeyNotice({ info, plan, children }: { info: SessionKey; plan?: boolean; children?: ReactNode }) {
   const reset = info.reset_at ?? info.usage?.reset_at
   const time = reset && new Date(reset).toLocaleString()
   return (
@@ -229,15 +230,25 @@ function KeyNotice({ info, children }: { info: SessionKey; children?: ReactNode 
       {payer(info)}. {info.status === 'active' && usageText(info.usage)}
       {info.status === 'quota' &&
         (time ? `Quota reached. Continue here after ${time}.` : 'Quota reached. Continue here when the quota resets.')}
-      {info.status === 'expired' && (
-        <>
-          Key rejected. {info.scope === 'organization' && 'The organization owner can '}
-          <Link className="underline focus-visible:outline-ring" to={RoutePath.AGENT_ACCOUNTS}>
-            {info.scope === 'organization' ? 'replace the key' : 'Replace the key'}
-          </Link>{' '}
-          to continue.
-        </>
-      )}
+      {plan && info.status === 'quota' && info.usage && ' ' + usageText({ ...info.usage, reset_at: undefined })}
+      {info.status === 'expired' &&
+        (plan ? (
+          <>
+            Sign-in expired. The owner can renew this plan in{' '}
+            <Link className="underline focus-visible:outline-ring" to={RoutePath.AGENT_ACCOUNTS}>
+              Agent accounts
+            </Link>
+            .
+          </>
+        ) : (
+          <>
+            Key rejected. {info.scope === 'organization' && 'The organization owner can '}
+            <Link className="underline focus-visible:outline-ring" to={RoutePath.AGENT_ACCOUNTS}>
+              {info.scope === 'organization' ? 'replace the key' : 'Replace the key'}
+            </Link>{' '}
+            to continue.
+          </>
+        ))}
       {info.status === 'revoked' && 'Key revoked. Start a new agent.'}
       {children}
     </div>
@@ -491,8 +502,12 @@ function OpenAgent({ agent }: { agent: ListedAgent }) {
     },
   }
 
+  const plan = isClaudeChat(agent)
+  const missingPayer = plan && (!session.data || session.isError)
   const account =
-    session.data === null ? accounts.data?.items.find((item) => !item.id && item.provider === agent.account) : undefined
+    !plan && session.data === null
+      ? accounts.data?.items.find((item) => !item.id && item.provider === agent.account)
+      : undefined
   const { short, key } = provider(agent.account ?? '', account?.name)
   const accountName = session.data ? payer(session.data) : agent.account ? short : null
   // The agent itself may only say that it could not finish.
@@ -582,7 +597,13 @@ function OpenAgent({ agent }: { agent: ListedAgent }) {
         >
           <AgentChat
             inputRef={inputRef}
-            sendDisabled={status === 'unavailable' || attempt?.pending || awaitingPayer}
+            sendDisabled={
+              status === 'unavailable' ||
+              attempt?.pending ||
+              awaitingPayer ||
+              missingPayer ||
+              (plan && session.data?.status === 'expired')
+            }
             messages={shown}
             queues={queues}
             queue={queue}
@@ -654,8 +675,21 @@ function OpenAgent({ agent }: { agent: ListedAgent }) {
                       <Link to={RoutePath.AGENTS}>New agent</Link>
                     </Button>
                   </section>
+                ) : missingPayer ? (
+                  <p role="status" className="mb-2 text-meta">
+                    {session.isFetching ? (
+                      'Checking who pays…'
+                    ) : (
+                      <>
+                        Could not confirm who pays.{' '}
+                        <Button variant="outline" size="sm" onClick={() => void session.refetch()}>
+                          Try again
+                        </Button>
+                      </>
+                    )}
+                  </p>
                 ) : session.data ? (
-                  <KeyNotice info={session.data}>
+                  <KeyNotice info={session.data} plan={plan}>
                     {canSwitch && (
                       <div className="mt-2 flex flex-wrap items-center gap-2">
                         <p className="min-w-0 flex-1 basis-56">

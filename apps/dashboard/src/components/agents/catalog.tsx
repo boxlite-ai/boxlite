@@ -1,6 +1,6 @@
 // Copyright 2026 BoxLite AI · SPDX-License-Identifier: AGPL-3.0
 import type { ComponentType } from 'react'
-import type { AgentAccount, AgentStatus, KeyScope, KeyUsage } from '@/api/agents'
+import type { AgentAccount, AgentStatus, KeyScope, KeyUsage, UsageWindow } from '@/api/agents'
 import {
   AnthropicMark,
   BedrockMark,
@@ -162,6 +162,7 @@ const PROVIDERS: Record<string, Provider> = {
     key: { page: 'https://platform.openai.com/api-keys' },
   },
   ...KEYS,
+  'claude-plan': { name: 'Claude subscription', short: 'Claude', Mark: ClaudeMark, use: 'Claude Code chat' },
   claude: { name: 'Claude subscription', short: 'Claude', Mark: ClaudeMark, use: 'Claude Code' },
   google: { name: 'Google subscription', short: 'Google', Mark: GoogleMark, use: 'Antigravity' },
   'muse-plan': { name: 'Muse subscription', short: 'Muse', Mark: MetaMark, use: 'Muse Code' },
@@ -169,6 +170,13 @@ const PROVIDERS: Record<string, Provider> = {
 }
 export const provider = (id: string, name = id): Provider =>
   PROVIDERS[id] ?? { name, short: name, Mark: Cpu, use: 'OpenCode' }
+
+export function accountProvider(account: AgentAccount, accounts?: AgentAccount[]): Provider {
+  const item = provider(account.provider, account.name)
+  return account.provider === 'claude' && accounts?.some((entry) => entry.provider === 'claude-plan')
+    ? { ...item, name: 'Claude in terminal', short: 'Claude in terminal' }
+    : item
+}
 
 type Harness = {
   name: string
@@ -195,8 +203,8 @@ export const HARNESSES: Record<string, Harness> = {
   claude: {
     name: 'Claude Code',
     Mark: ClaudeMark,
-    accounts: ['claude'],
-    queues: false,
+    accounts: ['claude-plan', 'claude'],
+    queues: true,
   },
   pi: { name: 'Pi', Mark: PiMark, accounts: [], queues: false },
   gemini: { name: 'Gemini', Mark: GoogleMark, accounts: ['google'], queues: false },
@@ -206,13 +214,31 @@ export const HARNESSES: Record<string, Harness> = {
 export const harness = (id: string): Harness => HARNESSES[id] ?? { name: id, Mark: Cpu, accounts: [], queues: false }
 
 export const accountId = (account: AgentAccount) => account.id ?? account.provider
-export const payer = ({ label, scope }: { label?: string; scope?: KeyScope }) =>
-  [label, scope === 'organization' ? 'Organization' : 'Personal'].filter(Boolean).join(' · ')
+export function payer({ label, scope }: { label?: string; scope?: KeyScope }) {
+  const owner = scope === 'organization' ? 'Organization' : 'Personal'
+  return label && label !== owner ? `${label} · ${owner}` : owner
+}
+const percent = new Intl.NumberFormat('en', { style: 'percent', maximumFractionDigits: 1 })
+function windowText(label: string, period?: UsageWindow) {
+  if (!period || !Number.isFinite(period.utilization) || period.utilization < 0 || period.utilization > 1) return
+  const used = `${label} · ${percent.format(period.utilization)} used`
+  const reset = period.reset_at && new Date(period.reset_at)
+  return reset && Number.isFinite(reset.getTime())
+    ? used + ' · Resets ' + reset.toLocaleString(undefined, { dateStyle: 'short', timeStyle: 'short' })
+    : used
+}
 export function usageText(usage?: KeyUsage) {
   if (!usage) return ''
   const { remaining, limit, reset_at } = usage
   const left = remaining !== undefined && (limit === undefined ? `${remaining} left` : `${remaining} of ${limit} left`)
-  return [left, reset_at && 'Resets ' + new Date(reset_at).toLocaleString()].filter(Boolean).join(' · ')
+  return [
+    left,
+    reset_at && 'Resets ' + new Date(reset_at).toLocaleString(),
+    windowText('5 hours', usage.five_hour),
+    windowText('7 days', usage.seven_day),
+  ]
+    .filter(Boolean)
+    .join(' · ')
 }
 
 export const STATUS: Record<AgentStatus, { name: string; dot: string }> = {
