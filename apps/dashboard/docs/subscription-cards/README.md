@@ -46,6 +46,10 @@ separate running cap.
 The organization limits above the table use the same detail query as New Box.
 An organization override can exceed the published size.
 
+For CPU, memory and disk, a nonpositive limit means the organization has no cap
+on that resource. A missing value appears as unknown. For example, a zero CPU
+limit and an omitted disk limit appear as **No CPU cap** and **disk unknown**.
+
 A failed refresh identifies the last known values for that organization. Switching organizations
 clears the previous values while the new limits load.
 

@@ -5,12 +5,14 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { screen, within } from '@testing-library/dom'
 import userEvent from '@testing-library/user-event'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { queryKeys } from '@/hooks/queries/queryKeys'
 import { WelcomeDialog } from '../first-run/WelcomeDialog'
 
 const state = vi.hoisted(() => ({
   role: 'owner' as string,
   verified: true,
   orgId: 'org',
+  orgName: 'Default org',
   redeemCoupon: vi.fn(),
   save: vi.fn(),
   saved: vi.fn(),
@@ -43,7 +45,7 @@ vi.mock('react-router-dom', () => ({ useNavigate: () => state.navigate }))
 vi.mock('@/hooks/useConfig', () => ({ useConfig: () => ({ billingApiUrl: state.billingApiUrl }) }))
 vi.mock('@/hooks/useSelectedOrganization', () => ({
   useSelectedOrganization: () => ({
-    selectedOrganization: { id: state.orgId, name: 'Default org' },
+    selectedOrganization: state.orgId ? { id: state.orgId, name: state.orgName } : undefined,
     organizationMembersStatus: 'ready',
     authenticatedUserOrganizationMember: { userId: 'user', role: state.role },
   }),
@@ -74,6 +76,7 @@ vi.mock('@/hooks/queries/usePlansQuery', () => ({ usePlansQuery: () => ({ data: 
 
 let root: Root
 let host: HTMLDivElement
+let client: QueryClient
 beforeEach(() => {
   globalThis.IS_REACT_ACT_ENVIRONMENT = true
   localStorage.clear()
@@ -82,6 +85,7 @@ beforeEach(() => {
   Object.assign(state, { role: 'owner', billingApiUrl: undefined, wallet: undefined, offers: [] })
   state.verified = true
   state.orgId = 'org'
+  state.orgName = 'Default org'
   state.walletStatus = 'success'
   state.redeemCoupon.mockReset().mockResolvedValue('Coupon redeemed')
   state.save.mockReset().mockResolvedValue(undefined)
@@ -102,14 +106,15 @@ beforeEach(() => {
   host = document.createElement('div')
   document.body.append(host)
   root = createRoot(host)
+  client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
 })
 afterEach(async () => {
   vi.unstubAllGlobals()
   await act(async () => root.unmount())
+  client.clear()
   document.body.innerHTML = ''
 })
 async function mount() {
-  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
   await act(async () =>
     root.render(
       <QueryClientProvider client={client}>
@@ -386,6 +391,30 @@ it('lets an unverified owner skip the card prompt without exposing redemption', 
   expect(screen.getByRole('button', { name: 'Add payment method' })).toBeTruthy()
 })
 
+it('waits for an organization before offering a card or coupon', async () => {
+  billingWithoutCard()
+  state.orgId = ''
+  await mount()
+  expect(dialog()).toBeNull()
+  state.orgId = 'org'
+  await remount()
+  expect(screen.getByRole('button', { name: 'Redeem code' })).toBeTruthy()
+})
+
+it('returns from coupon entry to the selected use case without submitting', async () => {
+  billingWithoutCard()
+  state.orgName = ''
+  await mount()
+  await click('Coding agent')
+  await click('Redeem code')
+  expect(dialog()?.textContent).toContain('Apply wallet credit to this organization')
+  await click('Back')
+  expect(screen.getByRole('radio', { name: 'Coding agent', checked: true })).toBeTruthy()
+  expect(state.redeemCoupon).not.toHaveBeenCalled()
+  expect(state.save).not.toHaveBeenCalled()
+  expect(state.connectCard).not.toHaveBeenCalled()
+})
+
 async function enterCoupon() {
   billingWithoutCard()
   state.offers = [{ name: 'Starter', eligible: true, durationSeconds: 259_200 }]
@@ -422,11 +451,37 @@ it('retains a rejected code and redeems on explicit retry without starting a tri
   expect(dialog()).toBeNull()
 })
 
+it('clears a coupon rejection on edit and submits the corrected code only once', async () => {
+  state.redeemCoupon.mockRejectedValueOnce('Invalid code')
+  const field = await enterCoupon()
+  await click('Redeem')
+  expect(screen.getByRole('alert').textContent).toBe('Invalid code')
+  expect(field.getAttribute('aria-invalid')).toBe('true')
+  await act(async () => userEvent.type(field, 'A'))
+  expect(screen.queryByRole('alert')).toBeNull()
+  expect(field.getAttribute('aria-invalid')).toBe('false')
+  expect(state.redeemCoupon).toHaveBeenCalledTimes(1)
+
+  await act(async () => {
+    field.form?.requestSubmit()
+    field.form?.requestSubmit()
+  })
+  expect(state.redeemCoupon.mock.calls).toEqual([
+    ['org', 'Team#20'],
+    ['org', 'Team#20A'],
+  ])
+  expect(dialog()).toBeNull()
+})
+
 it.each(['dismissal', 'verification loss', 'organization switch'])(
   'keeps redemption exclusive and ignores a late confirmation after %s',
   async (reason) => {
     const redemption = Promise.withResolvers<string>()
     state.redeemCoupon.mockReturnValueOnce(redemption.promise)
+    const original = queryKeys.organization.wallet('org')
+    const other = queryKeys.organization.wallet('other')
+    client.setQueryData(original, { ongoingBalanceCents: 0 })
+    client.setQueryData(other, { ongoingBalanceCents: 100 })
     await enterCoupon()
     await click('Redeem')
     await click('Redeem')
@@ -444,6 +499,8 @@ it.each(['dismissal', 'verification loss', 'organization switch'])(
       expect(screen.queryByRole('textbox', { name: 'Coupon code' })).toBeNull()
     }
     await act(async () => redemption.resolve('Coupon redeemed'))
+    expect(client.getQueryState(original)?.isInvalidated).toBe(true)
+    expect(client.getQueryState(other)?.isInvalidated).toBe(false)
     if (reason === 'dismissal') expect(dialog()).toBeNull()
     else expect(dialog()?.textContent).toContain('What are you building?')
     expect(state.toast).not.toHaveBeenCalled()
@@ -501,15 +558,24 @@ it('checks that the wallet still needs a card before starting a Welcome purchase
   expect(state.remember).not.toHaveBeenCalled()
 })
 
-it('stops trial checkout if credit arrives during the wallet check', async () => {
-  billingWithoutCard()
-  state.offers = [{ name: 'Starter', eligible: true, durationSeconds: 259_200 }]
-  state.refetch.mockResolvedValue({ data: { creditCardConnected: false, ongoingBalanceCents: 1 } })
-  await mount()
-  await click('Start free trial')
-  expect(state.upgrade).not.toHaveBeenCalled()
-  expect(state.navigate).not.toHaveBeenCalled()
-})
+it.each([true, false])(
+  'stops checkout if credit arrives during the wallet check (first visit: %s)',
+  async (firstVisit) => {
+    const key = 'boxlite:welcome:user:org'
+    if (!firstVisit) localStorage.setItem(key, JSON.stringify({ completedAt: 1 }))
+    billingWithoutCard()
+    state.offers = [{ name: 'Starter', eligible: true, durationSeconds: 259_200 }]
+    state.refetch.mockResolvedValue({ data: { creditCardConnected: false, ongoingBalanceCents: 1 } })
+    await mount()
+    await click('Start free trial')
+    expect(state.upgrade).not.toHaveBeenCalled()
+    expect(state.navigate).not.toHaveBeenCalled()
+    expect(dialog()).toBeNull()
+    const { completedAt } = JSON.parse(localStorage.getItem(key) ?? '{}')
+    if (firstVisit) expect(completedAt).toBeGreaterThan(0)
+    else expect(completedAt).toBe(1)
+  },
+)
 
 it('billing recovery abandons a trial dismissed during the wallet check', async () => {
   billingWithoutCard()
