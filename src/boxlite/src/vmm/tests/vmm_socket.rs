@@ -468,6 +468,12 @@ fn http_runs_under_the_production_vmm_filter() {
     let reply = raw_http(&path, "POST", RESIZE_PATH, GROW);
     assert!(reply.starts_with("HTTP/1.1 200 "), "{reply}");
     println!("{DONE}");
+    drop(dir);
+    let _ = std::io::Write::flush(&mut std::io::stdout());
+    // Skip atexit handlers: under `-C instrument-coverage` (cargo-llvm-cov),
+    // LLVM's `lprofSuspendSigKill` calls `prctl(PR_GET_PDEATHSIG)`, which the
+    // narrowed production VMM seccomp filter intentionally traps with SIGSYS.
+    unsafe { libc::_exit(0) };
 }
 
 const CHECKPOINT_BODY: &[u8] = br#"{"op":"pause"}"#;

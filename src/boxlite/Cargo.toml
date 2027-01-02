@@ -136,6 +136,9 @@ cc = "1"  # Compile C helpers (KVM smoke test)
 seccompiler = { version = "0.4", features = ["json"] }  # Compile JSON filters to BPF at build time
 bincode = "2.0"  # Serialize compiled BPF filters
 
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+seccompiler = { version = "0.4", features = ["json"] }  # Compile all 4 JSON profiles in tests
+
 [dev-dependencies]
 boxlite-test-utils = { path = "../test-utils" }
 # The native engine's error-mapping tests build host errors directly.

@@ -46,6 +46,20 @@ impl Default for JailerBuilder {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn select_platform_sandbox_with(
+    jailer_enabled: bool,
+    try_new: impl FnOnce() -> Result<PlatformSandbox, crate::jailer::JailerError>,
+) -> Result<PlatformSandbox, crate::jailer::JailerError> {
+    if jailer_enabled {
+        try_new()
+    } else {
+        Ok(PlatformSandbox::with_linux_mode(
+            super::sandbox::LinuxSandboxMode::Bwrap,
+        ))
+    }
+}
+
 impl JailerBuilder {
     /// Create a new JailerBuilder with default settings.
     pub fn new() -> Self {
@@ -334,16 +348,28 @@ impl JailerBuilder {
 
     /// Build with the platform-default sandbox.
     ///
-    /// On Linux: [`BwrapSandbox`](super::sandbox::BwrapSandbox)
+    /// On Linux: [`CompositeSandbox`](super::sandbox::CompositeSandbox) selecting
+    /// [`BwrapSandbox`](super::sandbox::BwrapSandbox) (default) or native
+    /// [`LandlockSandbox`](super::sandbox::LandlockSandbox) via `BOXLITE_LINUX_SANDBOX`
+    /// (skipped when `jailer_enabled` is false).
     /// On macOS: [`SeatbeltSandbox`](super::sandbox::SeatbeltSandbox)
     /// On other: [`NoopSandbox`](super::sandbox::NoopSandbox)
     ///
     /// # Errors
     ///
-    /// Returns [`JailerError::Config`](super::JailerError) with
-    /// [`ConfigError::InvalidConfig`](super::ConfigError) if `box_id` or `box_dir` was not set.
+    /// Returns [`JailerError::Config`](super::JailerError) if `box_id` or `layout`
+    /// is missing or `BOXLITE_LINUX_SANDBOX` is invalid, or
+    /// [`JailerError::Isolation`](super::JailerError) if native Landlock is
+    /// required by `BOXLITE_LINUX_SANDBOX` on a kernel below ABI v6.
     pub fn build(self) -> Result<Jailer<PlatformSandbox>, crate::jailer::JailerError> {
-        self.build_with(PlatformSandbox::platform_new())
+        #[cfg(target_os = "linux")]
+        let sandbox = select_platform_sandbox_with(
+            self.security.jailer_enabled,
+            PlatformSandbox::try_platform_new,
+        )?;
+        #[cfg(not(target_os = "linux"))]
+        let sandbox = PlatformSandbox::platform_new();
+        self.build_with(sandbox)
     }
 
     /// Build with a custom sandbox implementation.
@@ -696,5 +722,28 @@ mod tests {
         assert!(std_p.security().jailer_enabled);
         // Preset wholesale-replaces, so the uid=0 set above is gone.
         assert_ne!(std_p.security().uid, Some(0));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn builder_disabled_skips_platform_sandbox_resolution() {
+        let mut called = false;
+        let sandbox = select_platform_sandbox_with(false, || {
+            called = true;
+            Err(crate::jailer::JailerError::Config(
+                crate::jailer::ConfigError::InvalidConfig("should not be called".into()),
+            ))
+        })
+        .expect("jailer_enabled=false must skip try_platform_new");
+        assert!(!called);
+        assert!(sandbox.is_bwrap_only());
+
+        let err = select_platform_sandbox_with(true, || {
+            Err(crate::jailer::JailerError::Config(
+                crate::jailer::ConfigError::InvalidConfig("invalid mode".into()),
+            ))
+        })
+        .expect_err("jailer_enabled=true must propagate try_platform_new errors");
+        assert!(err.to_string().contains("invalid mode"));
     }
 }
