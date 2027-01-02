@@ -97,8 +97,19 @@ export function buildMockConfig(billingApiUrl: string): BoxliteConfiguration {
 
 const mockQuery = new URLSearchParams(globalThis.location?.search)
 
-export const mockMultipleOrganizations =
-  import.meta.env.VITE_MOCK_MULTIPLE_ORGANIZATIONS === 'true' || mockQuery.get('organizations') === 'multiple'
+const mockMultipleOrganizationsKey = 'boxlite:mock-multiple-organizations'
+function readMockMultipleOrganizations() {
+  const requested = mockQuery.get('organizations') === 'multiple'
+  const enabled = import.meta.env.VITE_MOCK_MULTIPLE_ORGANIZATIONS === 'true'
+  try {
+    if (requested) sessionStorage.setItem(mockMultipleOrganizationsKey, '1')
+    return enabled || requested || sessionStorage.getItem(mockMultipleOrganizationsKey) === '1'
+  } catch {
+    return enabled || requested
+  }
+}
+
+export const mockMultipleOrganizations = readMockMultipleOrganizations()
 
 export const MOCK_ORGANIZATION: Organization = {
   id: MOCK_ORGANIZATION_ID,
