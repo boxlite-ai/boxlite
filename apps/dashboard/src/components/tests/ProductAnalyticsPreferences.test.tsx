@@ -81,6 +81,8 @@ async function mount(path = '/dashboard/boxes?secret=raw-query') {
             <div data-console-tab-selections>
               <button role="tab">Raw SDK click</button>
             </div>
+            <button>Unnamed button</button>
+            <a href="https://docs.example.invalid/private-page">Other site</a>
             <Link to="/dashboard/boxes/private-box-id?utm_source=private-referrer">Open private box</Link>
             <div className="xterm">
               <button>terminal content</button>
@@ -194,6 +196,20 @@ it('shows all four switches on by default, ignores the old browser choice, and s
   expect(JSON.stringify(events)).not.toMatch(
     /raw-query|private-box-id|private-referrer|Private project name|terminal content/,
   )
+})
+it('sends a click only when it names an action or opens another Console page', async () => {
+  await mount()
+  http.post.mockClear()
+  await click('Unnamed button')
+  await click('Other site', 'link')
+  expect(http.post).not.toHaveBeenCalled()
+  await click('Private project name')
+  await click('Open private box', 'link')
+  const clicks = http.post.mock.calls.map(([, e]) => e).filter((e) => e.event === 'console_control_click')
+  expect(clicks.map(({ action, destination }) => [action, destination])).toEqual([
+    ['new_box', undefined],
+    [undefined, '/dashboard/boxes/:boxId'],
+  ])
 })
 it('requires an affirmative organization decision before recording, reporting or attributing a signup', async () => {
   window.history.replaceState(null, '', '/?utm_source=docs')

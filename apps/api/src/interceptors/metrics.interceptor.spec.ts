@@ -199,9 +199,8 @@ describe('MetricsInterceptor', () => {
       body: JSON.stringify(body),
     })
     expect(response.status).toBe(status)
-    const events = mockCapture.mock.calls
-      .map(([event]) => event)
-      .filter((event) => event.event === 'cloud.api.operation')
+    const events = mockCapture.mock.calls.map(([event]) => event)
+    expect(events.map(({ event }) => event)).toEqual(['cloud.api.operation'])
     expect(events.map((event) => event.properties)).toEqual([
       {
         'api.operation': 'volume.create',
@@ -275,7 +274,10 @@ describe('MetricsInterceptor', () => {
 
   const deleteImage = async (encodedRef: string): Promise<Response> => {
     const address = app.getHttpServer().address() as AddressInfo
-    return fetch(`http://127.0.0.1:${address.port}/api/images/${encodedRef}`, { method: 'DELETE' })
+    return fetch(`http://127.0.0.1:${address.port}/api/images/${encodedRef}`, {
+      method: 'DELETE',
+      headers: { 'x-test-member': '1' },
+    })
   }
 
   it('identifies a created organization through the shared analytics client', async () => {
@@ -351,38 +353,22 @@ describe('MetricsInterceptor', () => {
     expect(mockCapture).not.toHaveBeenCalled()
   })
 
-  it('captures a removed image under the reference the caller named', async () => {
+  it.each([
+    ['a removal', undefined, 204, '2xx'],
+    ['a refused removal', new ConflictException('still in use by box-1'), 409, '4xx'],
+  ])('sends %s of an image once, without its reference', async (_name, failure, status, statusClass) => {
+    if (failure) catalog.delete.mockRejectedValue(failure)
     const response = await deleteImage('quay.io%2Facme%2Fapp')
 
-    expect(response.status).toBe(204)
+    expect(response.status).toBe(status)
+    expect(catalog.delete).toHaveBeenCalledWith(ORGANIZATION, 'quay.io/acme/app')
     expect(mockCapture).toHaveBeenCalledTimes(1)
-    const [captured] = mockCapture.mock.calls[0]
-    expect(captured).toMatchObject({
+    expect(mockCapture.mock.calls[0][0]).toMatchObject({
       distinctId: 'user-1',
-      event: 'api_image_deleted',
+      event: 'cloud.api.operation',
       groups: { organization: ORGANIZATION.id },
-      properties: { image_id_or_ref: 'quay.io/acme/app', status_code: 204, boxlite_version: '0.0.0-test' },
+      properties: { 'api.operation': 'image.delete', 'http.status_class': statusClass },
     })
-    // Every `/images` route used to be flagged deprecated. The catalog is the
-    // current API, so the flag must not come back on its events.
-    expect(captured.properties).not.toHaveProperty('is_deprecated')
-  })
-
-  it('captures a refused removal as a failed deletion with its status', async () => {
-    catalog.delete.mockRejectedValue(new ConflictException('still in use by box-1'))
-
-    const response = await deleteImage('quay.io%2Facme%2Fapp')
-
-    expect(response.status).toBe(409)
-    expect(JSON.stringify(mockCapture.mock.calls)).not.toContain('still in use by box-1')
-    expect(mockCapture).toHaveBeenCalledWith(
-      expect.objectContaining({
-        event: 'api_image_deletion_failed',
-        properties: expect.objectContaining({
-          image_id_or_ref: 'quay.io/acme/app',
-          status_code: 409,
-        }),
-      }),
-    )
+    expect(JSON.stringify(mockCapture.mock.calls)).not.toMatch(/quay\.io|still in use/)
   })
 })
