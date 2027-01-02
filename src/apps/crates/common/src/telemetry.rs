@@ -1,9 +1,13 @@
 //! W3C trace context and OTLP/HTTP JSON export. The queue accepts typed
 //! measurements and fixed span names. Audit payloads never enter this path.
 mod export;
+mod metrics;
 #[cfg(test)]
 mod recovery;
+mod transport;
 use crate::error::{Error, Kind};
+pub use metrics::Latency;
+use opentelemetry::metrics::Meter;
 use std::{
     sync::{
         Arc,
@@ -15,6 +19,7 @@ use tokio::{
     sync::{mpsc, oneshot},
     task::JoinHandle,
 };
+pub use transport::{SdkShutdown, trace_transport};
 use uuid::Uuid;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -156,6 +161,7 @@ pub struct Stats {
 
 #[derive(Debug, Clone)]
 pub struct Telemetry {
+    meter: Meter,
     tx: mpsc::Sender<Point>,
     sample_per_mille: u16,
     counters: Arc<Counters>,
@@ -163,21 +169,28 @@ pub struct Telemetry {
 
 #[derive(Debug)]
 pub struct Exporter {
+    metrics: SdkShutdown,
     close: oneshot::Sender<()>,
     task: JoinHandle<()>,
 }
 
 impl Exporter {
-    /// Close admission, flush queued points and join the exporter within a budget.
+    /// After business work drains, give both exporters one shared deadline.
     pub async fn shutdown(mut self, timeout: Duration) -> Result<(), Error> {
+        let deadline = tokio::time::Instant::now() + timeout.min(Duration::from_secs(3));
         let _ = self.close.send(());
-        match tokio::time::timeout(timeout, &mut self.task).await {
-            Ok(joined) => {
-                joined.map_err(|e| Error::new(Kind::Permanent, "join exporter").with_source(e))
+        let metrics = self.metrics.shutdown();
+        let flush = async { tokio::join!(metrics, &mut self.task) };
+        match tokio::time::timeout_at(deadline, flush).await {
+            Ok((result, joined)) => {
+                joined.map_err(|e| Error::new(Kind::Permanent, "join exporter").with_source(e))?;
+                if !matches!(result, Ok(true)) {
+                    return Err(Error::new(Kind::Permanent, "metrics export incomplete"));
+                }
+                Ok(())
             }
             Err(_) => {
                 self.task.abort();
-                let _ = self.task.await;
                 Err(Error::new(Kind::Permanent, "export shutdown timed out"))
             }
         }
@@ -209,14 +222,34 @@ pub fn otlp_client(endpoint: &str) -> Result<(reqwest::Url, reqwest::Client), Er
 }
 
 impl Telemetry {
-    /// Call inside the Tokio runtime. One worker owns a process-wide HTTP pool.
+    /// Initialize once inside the service runtime, before constructing clients.
     pub fn init(
         service: Service,
         endpoint: &str,
         sample_per_mille: u16,
         capacity: usize,
     ) -> Result<(Self, Exporter), Error> {
-        if sample_per_mille > 1000 || !(1..=tokio::sync::Semaphore::MAX_PERMITS).contains(&capacity)
+        Self::init_with_interval(
+            service,
+            endpoint,
+            sample_per_mille,
+            capacity,
+            metrics::interval()?,
+        )
+    }
+
+    /// Explicit interval for embedded services and isolated tests.
+    pub fn init_with_interval(
+        service: Service,
+        endpoint: &str,
+        sample_per_mille: u16,
+        capacity: usize,
+        interval: Duration,
+    ) -> Result<(Self, Exporter), Error> {
+        if sample_per_mille > 1000
+            || !(1..=tokio::sync::Semaphore::MAX_PERMITS).contains(&capacity)
+            || interval.as_millis() == 0
+            || Instant::now().checked_add(interval).is_none()
         {
             return Err(Error::new(Kind::Permanent, "invalid OTLP settings"));
         }
@@ -224,15 +257,32 @@ impl Telemetry {
         let (tx, rx) = mpsc::channel(capacity);
         let (close, stop) = oneshot::channel();
         let counters = Arc::new(Counters::default());
+        let (meter, metrics) = metrics::start(
+            service,
+            url.clone(),
+            http.clone(),
+            interval,
+            counters.clone(),
+        )?;
         let task = tokio::spawn(export::run(service, url, http, rx, stop, counters.clone()));
         Ok((
             Self {
+                meter,
                 tx,
                 counters,
                 sample_per_mille,
             },
-            Exporter { close, task },
+            Exporter {
+                metrics,
+                close,
+                task,
+            },
         ))
+    }
+
+    /// Build instruments once and reuse them across requests and reconnects.
+    pub fn meter(&self) -> &Meter {
+        &self.meter
     }
 
     pub fn stats(&self) -> Stats {
