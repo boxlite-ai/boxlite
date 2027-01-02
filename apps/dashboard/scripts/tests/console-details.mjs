@@ -1,6 +1,7 @@
 /* Copyright 2026 BoxLite AI · SPDX-License-Identifier: AGPL-3.0 */
 import assert from 'node:assert/strict'
 import { createRequire } from 'node:module'
+import { checkDialogReturn } from './dialog-return.mjs'
 
 const require = createRequire(import.meta.url)
 const phone = { width: 320, height: 740 }
@@ -286,6 +287,68 @@ async function checkTabs(page, base, failures) {
   await page.getByRole('tab', { name: /Backups/, selected: true }).waitFor()
 }
 
+async function checkReverseFocus(page, base, failures) {
+  async function backTo(control, label) {
+    await page.keyboard.press('Shift+Tab')
+    await control.and(page.locator(':focus-visible')).waitFor()
+    const exposed = await control.evaluate(async (el) => {
+      await new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done)))
+      const bounds = (el.closest('.resource-filter') ?? el).getBoundingClientRect()
+      const header = document.querySelector('.workspace-navigation').getBoundingClientRect()
+      const hit = document.elementFromPoint(bounds.left + bounds.width / 2, bounds.top + bounds.height / 2)
+      return bounds.top >= header.bottom && el.contains(hit)
+    })
+    if (!exposed) failures.push('Header obscures ' + label + ' at ' + page.viewportSize().width)
+  }
+
+  for (const size of [phone, { width: 568, height: 320 }]) {
+    await page.setViewportSize(size)
+    await page.goto(new URL('images?preview=resource-error', base).href)
+    const retry = page.getByRole('button', { name: 'Retry', exact: true })
+    await retry.nth(1).focus()
+    await backTo(retry.first(), 'Retry')
+
+    await page.goto(new URL('apps/demo-shop?tab=deployments&preview=fleet', base).href)
+    await page.getByRole('button', { name: 'All', exact: true }).focus()
+    await backTo(page.getByPlaceholder('Filter deployments…'), 'Filter deployments')
+    await page.keyboard.press('Shift+Tab')
+    const section = page.getByRole('tablist', { name: 'Section' })
+    await backTo(section.getByRole('tab', { selected: true }), 'Deployments section')
+
+    await page.goto(new URL('apps/demo-shop?tab=database&section=connection&preview=fleet', base).href)
+    const connection = section.getByRole('tab', { name: 'Connection', selected: true })
+    await connection.focus()
+    await page.evaluate(() => document.fonts.ready)
+    await page.keyboard.press('Tab')
+    const scroll = await section.evaluate((el) => el.scrollLeft)
+    if (size === phone) assert.ok(scroll > 0, 'Expected a horizontally scrolled section list')
+    await backTo(connection, 'Connection')
+    assert.equal(await section.evaluate((el) => el.scrollLeft), scroll)
+    await page.keyboard.press('ArrowLeft')
+    const backups = section.getByRole('tab', { name: /Backups/, selected: true })
+    await backups.waitFor()
+    if (!(await fitsPanel(backups))) failures.push('Hidden Backups tab after ArrowLeft')
+  }
+
+  await page.setViewportSize(desktop)
+  await page.goto(new URL('audit?preview=fleet', base).href)
+  const details = page.getByRole('button', { name: /^View details for / })
+  await details.last().focus()
+  const count = await details.count()
+  assert.ok(count > 10, 'Expected a scrollable page of audit events')
+  for (let index = count - 2; index >= 0; index--) {
+    await page.keyboard.press('Shift+Tab')
+    const visible = await details.nth(index).evaluate((el) => {
+      const rect = el.getBoundingClientRect()
+      return (
+        el.matches(':focus-visible') &&
+        el.contains(document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2))
+      )
+    })
+    if (!visible) failures.push('Audit table obscures row ' + (index + 1))
+  }
+}
+
 async function checkActions(page, base, failures) {
   await page.addInitScript({ path: require.resolve('axe-core/axe.min.js') })
   async function checkBackground(label) {
@@ -365,5 +428,7 @@ export async function checkDetails(page, base, failures) {
   await checkBillingTabs(page, base, failures)
   await checkRuntimeLog(page, base, failures)
   await checkTabs(page, base, failures)
+  await checkReverseFocus(page, base, failures)
+  await checkDialogReturn(page, base, failures)
   await checkActions(page, base, failures)
 }

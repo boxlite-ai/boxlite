@@ -185,7 +185,7 @@ function OrganizationRegistries() {
   const [filter, setFilter] = useState('')
   const [searchParams, setSearchParams] = useSearchParams()
   const { selectedOrganization, organizationMembers, authenticatedUserHasPermission } = useSelectedOrganization()
-  const { data: inventory, error: listError, isFetching, refetch } = useRegistriesQuery()
+  const { data: inventory, error: listError, isLoading, isFetching, refetch } = useRegistriesQuery()
   const credentials = inventory ?? []
   const { byId } = useBoxesByImageQuery()
   const createRegistry = useCreateRegistryMutation()
@@ -200,10 +200,15 @@ function OrganizationRegistries() {
   const canWrite = authenticatedUserHasPermission(OrganizationRolePermissionsEnum.WRITE_REGISTRIES)
   const canDelete = authenticatedUserHasPermission(OrganizationRolePermissionsEnum.DELETE_REGISTRIES)
 
-  // A deploy without a secret store answers 501: not a failure to show as one.
-  const unsupported = listError instanceof BoxliteError && /not configured|unsupported/i.test(listError.message)
+  const unsupported =
+    listError instanceof BoxliteError &&
+    (listError.code === 'unsupported' ||
+      listError.statusCode === 501 ||
+      /not configured|unsupported/i.test(listError.message))
 
   const [formOpen, setFormOpen] = useState(false)
+  const connectButton = useRef<HTMLButtonElement>(null)
+  const results = useRef<HTMLDivElement>(null)
   const [credential, setCredential] = useState<(RegistryCredential & { fixedScope: boolean }) | null>(null)
   const [form, setForm] = useState(EMPTY_FORM)
   const [pendingDelete, setPendingDelete] = useState<RegistryCredential | null>(null)
@@ -216,12 +221,17 @@ function OrganizationRegistries() {
   // A box's pull error links here with the host it failed on.
   useEffect(() => {
     const host = searchParams.get('connect')?.trim().toLowerCase()
-    if (host && canWrite && REGISTRY_HOSTNAME.test(host)) {
-      setForm({ ...EMPTY_FORM, registryHost: host })
-      setFormOpen(true)
-      setSearchParams({}, { replace: true })
+    if (!host || !canWrite || !REGISTRY_HOSTNAME.test(host) || isLoading) return
+    setSearchParams({}, { replace: true })
+    if (unsupported) {
+      if (document.activeElement === document.body) results.current?.focus()
+      return
     }
-  }, [searchParams, canWrite, setSearchParams])
+    // The pull-error link unmounts on navigation. Give the dialog a local opener for focus return.
+    if (document.activeElement === document.body) connectButton.current?.focus({ preventScroll: true })
+    setForm({ ...EMPTY_FORM, registryHost: host })
+    setFormOpen(true)
+  }, [searchParams, canWrite, isLoading, unsupported, setSearchParams])
 
   const membersById = useMemo(
     () => new Map(organizationMembers.map((member) => [member.userId, member.name || member.email])),
@@ -339,14 +349,19 @@ function OrganizationRegistries() {
             disabled={inventory === undefined}
           />
           {canWrite && (
-            <AsciiButton variant="primary" data-console-action="new_registry" onClick={() => setFormOpen(true)}>
+            <AsciiButton
+              ref={connectButton}
+              variant="primary"
+              data-console-action="new_registry"
+              onClick={() => setFormOpen(true)}
+            >
               Connect a registry
             </AsciiButton>
           )}
         </div>
       )}
 
-      <div className="resource-content scroll-edge">
+      <div className="resource-content scroll-edge" ref={results} tabIndex={unsupported ? -1 : undefined}>
         {listError && inventory !== undefined && (
           <ResourceErrorNotice
             title="Could not refresh registries. Showing previously loaded data."

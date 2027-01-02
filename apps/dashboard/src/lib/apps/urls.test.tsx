@@ -471,6 +471,32 @@ describe('cloud App URL availability', () => {
     },
   )
 
+  it('keeps Auth settings open and restores the gear when a refresh changes the default section', async () => {
+    render('/dashboard/apps/demo?tab=auth')
+    await settled()
+    const gear = () => screen.getByRole('button', { name: 'Auth settings' })
+    await act(async () => gear().click())
+    const dialog = screen.getByRole('dialog', { name: 'Auth settings' })
+    users = [
+      {
+        id: 'one',
+        email: null,
+        name: 'Alice',
+        provider: 'github',
+        firstSeen: null,
+        lastSeen: null,
+        sessions: 1,
+        blocked: false,
+      },
+    ]
+    await act(async () => cache.invalidateQueries())
+    await settled()
+    expect(host.textContent).toContain('Alice')
+    expect(dialog.contains(document.activeElement)).toBe(true)
+    await act(async () => userEvent.keyboard('{Escape}'))
+    await vi.waitFor(() => expect(document.activeElement).toBe(gear()))
+  })
+
   it('keeps sign-in times and session actions with the right user when filtering', async () => {
     const firstSeen = new Date(Date.now() - 3_600_000).toISOString()
     const lastSeen = new Date().toISOString()

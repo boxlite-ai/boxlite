@@ -33,7 +33,7 @@ def tunnelable_box(image: str, **options) -> boxlite.BoxOptions:
 
 async def _get_over_tunnel(box: boxlite.Box, port: int, marker: bytes) -> bytes:
     tunnel = await box.network.tunnel(("127.0.0.1", port))
-    return await _request(tunnel, b"GET /marker.txt HTTP/1.0\r\nHost: tunnel.test\r\n\r\n")
+    return await _request(tunnel, b"GET /marker.txt HTTP/1.0\r\nHost: tunnel.test\r\n\r\n", marker)
 
 
 async def _start_service(box, port: int, marker: bytes) -> str:
@@ -60,31 +60,55 @@ async def _stop_service(box, pid: str) -> None:
     assert rc.exit_code == 0, err
 
 
-async def _request(tunnel, request: bytes, *, read_delay: float = 0, read_eof=False) -> bytes:
+async def _read(connection, size: int, timeout: int, context: str) -> bytes:
+    try:
+        return await asyncio.wait_for(connection.read(size), timeout=timeout)
+    except TimeoutError as error:
+        raise TimeoutError(f"{context}: read timed out") from error
+    except (OSError, RuntimeError) as error:
+        raise RuntimeError(f"{context}: {error}") from error
+
+
+async def _request(
+    tunnel, request: bytes, expected_body: bytes, *, read_delay: float = 0, read_eof=False
+) -> bytes:
+    method, target, _ = request.split(b" ", 2)
+    label = (method + b" " + target.partition(b"?")[0]).decode("ascii")
+    context = f"{label}: declared=unknown received=0"
     connection = await tunnel.connect()
     try:
         await connection.write(request)
         if read_delay:
             await asyncio.sleep(read_delay)
         response = bytearray()
-        while True:
-            chunk = await asyncio.wait_for(
-                connection.read(64 * 1024), timeout=10
-            )
+        size = None
+        while size is None or len(response) < size:
+            chunk = await _read(connection, 64 * 1024, 10, context)
             if not chunk:
-                raise AssertionError("tunnel closed before the complete HTTP response")
+                raise AssertionError(f"{context}: tunnel closed before the complete HTTP response")
             response.extend(chunk)
-            size = response_size(response)
-            if size is not None and len(response) >= size:
-                assert len(response) == size, "unexpected bytes after the HTTP response"
-                if read_eof:
-                    try:
-                        assert not await asyncio.wait_for(connection.read(1), timeout=5)
-                    except RuntimeError as error:
-                        if "without sending TLS close_notify" in str(error):
-                            raise UnexpectedTunnelEOF("complete response followed by missing TLS close_notify") from None
-                        raise
-                return bytes(response)
+            if size is None:
+                try:
+                    size = response_size(response)
+                except AssertionError as error:
+                    raise AssertionError(f"{context}: {error}") from error
+                if size is None:
+                    continue
+                body_start = response.index(b"\r\n\r\n") + 4
+            context = f"{label}: declared={size - body_start} received={len(response) - body_start}"
+
+        if len(response) != size:
+            raise AssertionError(f"{context}: unexpected bytes after the HTTP response")
+        if response[body_start:] != expected_body:
+            raise AssertionError(f"{context}: body mismatch (expected={len(expected_body)})")
+        if read_eof:
+            try:
+                assert not await _read(connection, 1, 5, context), f"{context}: expected EOF"
+            except RuntimeError as error:
+                if "without sending TLS close_notify" in str(error):
+                    raise UnexpectedTunnelEOF(f"{context}: missing TLS close_notify") from error
+                raise
+        return bytes(response)
     finally:
         await connection.close()
 
@@ -102,8 +126,8 @@ async def _websocket_echo(tunnel, marker: bytes) -> bytes:
         )
         headers = bytearray()
         while b"\r\n\r\n" not in headers:
-            chunk = await asyncio.wait_for(connection.read(4096), timeout=5)
-            assert chunk, "WebSocket closed before upgrade"
+            chunk = await _read(connection, 4096, 5, "GET /ws: upgrade")
+            assert chunk, "GET /ws: closed before upgrade"
             headers.extend(chunk)
             assert len(headers) <= 65536, "WebSocket headers exceed probe limit"
         assert headers.startswith(b"HTTP/1.1 101")
@@ -121,11 +145,9 @@ async def _websocket_echo(tunnel, marker: bytes) -> bytes:
         async def recv_exact(size: int) -> bytes:
             data = bytearray()
             while len(data) < size:
-                chunk = await asyncio.wait_for(
-                    connection.read(size - len(data)), timeout=5
-                )
+                chunk = await _read(connection, size - len(data), 5, "GET /ws: echo")
                 if not chunk:
-                    raise ConnectionError("WebSocket closed before the frame was complete")
+                    raise ConnectionError("GET /ws: closed before the frame was complete")
                 data.extend(chunk)
             return bytes(data)
 
@@ -143,10 +165,7 @@ async def _wait_for_http(box: boxlite.Box, port: int, marker: bytes) -> bytes:
     last_error: Exception | None = None
     while asyncio.get_running_loop().time() < deadline:
         try:
-            response = await _get_over_tunnel(box, port, marker)
-            if marker in response:
-                return response
-            last_error = AssertionError(f"unexpected HTTP response: {response!r}")
+            return await _get_over_tunnel(box, port, marker)
         except (OSError, RuntimeError, asyncio.TimeoutError) as exc:
             last_error = exc
         await asyncio.sleep(0.25)
@@ -175,35 +194,37 @@ async def test_python_sdk_tunnel_proxies_http_from_rest_box(rt, image):
                 other not in response for _, other in SERVICES if other != marker
             )
 
-        prepared_response = await _request(
+        marker = SERVICES[0][1]
+        await _request(
             prepared_tunnel,
             b"GET / HTTP/1.0\r\nHost: tunnel.test\r\n\r\n",
+            marker,
         )
-        assert SERVICES[0][1] in prepared_response
 
         post_body = b"python-post" * 32768
-        post_response = await _request(
+        await _request(
             await box.network.tunnel(("127.0.0.1", SERVICES[0][0])),
             b"POST / HTTP/1.0\r\nHost: tunnel.test\r\nContent-Length: "
             + str(len(post_body)).encode()
             + b"\r\n\r\n"
             + post_body,
+            marker + b":" + hashlib.sha256(post_body).hexdigest().encode(),
         )
-        assert hashlib.sha256(post_body).hexdigest().encode() in post_response
 
-        large_response = await _request(
+        large_body = marker + b":" + b"x" * (2 * 1024 * 1024)
+        await _request(
             await box.network.tunnel(("127.0.0.1", SERVICES[0][0])),
             b"GET /large HTTP/1.0\r\nHost: tunnel.test\r\n\r\n",
+            large_body,
         )
-        assert len(large_response) > 2 * 1024 * 1024
         await _websocket_echo(await box.network.tunnel(("127.0.0.1", SERVICES[0][0])), SERVICES[0][1])
 
-        slow_response = await _request(
+        await _request(
             await box.network.tunnel(("127.0.0.1", SERVICES[0][0])),
             b"GET /slow HTTP/1.0\r\nHost: tunnel.test\r\n\r\n",
+            large_body,
             read_delay=1,
         )
-        assert len(slow_response) > 2 * 1024 * 1024
 
         cancelled = await (await box.network.tunnel(("127.0.0.1", SERVICES[0][0]))).connect()
         await cancelled.close()
@@ -216,11 +237,11 @@ async def test_python_sdk_tunnel_proxies_http_from_rest_box(rt, image):
         await _stop_service(box, pids[0])
         pids[0] = await _start_service(box, *SERVICES[0])
         await _wait_for_http(box, *SERVICES[0])
-        restart_response = await _request(
+        await _request(
             await box.network.tunnel(("127.0.0.1", SERVICES[0][0])),
             b"GET / HTTP/1.0\r\nHost: tunnel.test\r\n\r\n",
+            marker,
         )
-        assert SERVICES[0][1] in restart_response
     finally:
         await rt.remove(box.id, force=True)
 
@@ -289,7 +310,7 @@ async def test_python_sdk_tunnel_connect_wakes_stopped_box(rt, image):
         assert await _box_status(rt, box.id) == "stopped"
 
         response = await _request(
-            tunnel, b"GET / HTTP/1.0\r\nHost: tunnel.test\r\n\r\n"
+            tunnel, b"GET / HTTP/1.0\r\nHost: tunnel.test\r\n\r\n", marker
         )
         assert response.startswith((b"HTTP/1.0 200", b"HTTP/1.1 200")), response[:200]
         assert marker in response
@@ -379,7 +400,7 @@ async def test_python_sdk_tunnel_tls_shutdown(rt, image):
         await _start_service(box, *SERVICES[0])
         await _wait_for_http(box, *SERVICES[0])
         tunnel = await box.network.tunnel(("127.0.0.1", SERVICES[0][0]))
-        await _request(tunnel, b"GET / HTTP/1.0\r\nHost: tunnel.test\r\n\r\n", read_eof=True)
+        await _request(tunnel, b"GET / HTTP/1.0\r\nHost: tunnel.test\r\n\r\n", SERVICES[0][1], read_eof=True)
     finally:
         await rt.remove(box.id, force=True)
 

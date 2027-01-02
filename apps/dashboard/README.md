@@ -13,7 +13,15 @@ Use **Reload page** for script failures or **Try again** for missing or invalid 
 If another attempt fails, keyboard focus stays on **Try again** unless you moved it.
 Blocked storage limits theme changes to the current page.
 
-Dialogs return focus to the opener when available.
+Tab and Shift+Tab keep focused controls below the top bar and announcement banner.
+Use the arrow keys to move between tabs, including when the list scrolls sideways.
+
+Dialogs return focus to the opener when available. In **Auth settings**, Escape and **Close** return to the gear.
+Settings stay open if the user list finishes loading and changes the default Auth section.
+
+When a failed image pull opens the registry form on another page, dismissing it returns focus to **Connect a registry** there.
+If the registry list reports that private registries are unavailable, focus moves to the explanation.
+
 Press Alt+T to expand notifications, then Tab to reach earlier actions.
 
 Repeated failures to load members share one notification per organization. A successful lookup clears it.
