@@ -85,7 +85,7 @@ jobs:
                 || '' }}
         run: |
           [[ -n "$BOXLITE_E2E_API_KEY" ]] ||
-            { echo "::error::Repository secret BOXLITE_${STAGE^^}_API_KEY is not set"; exit 1; }
+            { echo "::error::Repository secret BOXLITE_$(tr '[:lower:]' '[:upper:]' <<< "$STAGE")_API_KEY is not set"; exit 1; }
           python3 apps/e2e/sweep.py --name-prefix perf-cloud- --idle-minutes 1 --apply
 
       - uses: actions/setup-node@v4

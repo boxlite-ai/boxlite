@@ -402,7 +402,8 @@ test('each stage gets only its own key and URL', () => {
 })
 
 test('a missing key stops the run before any box is created', () => {
-  const { status, stdout } = spawnSync('bash', ['-eo', 'pipefail', '-c', sweep.run], {
+  // macOS ships bash 3.2 here, even when PATH offers a newer one.
+  const { status, stdout } = spawnSync('/bin/bash', ['-eo', 'pipefail', '-c', sweep.run], {
     encoding: 'utf8',
     env: { PATH: process.env.PATH, STAGE: 'prod', BOXLITE_E2E_API_KEY: '' },
   })
