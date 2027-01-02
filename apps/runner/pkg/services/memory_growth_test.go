@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -291,6 +292,151 @@ func TestGuestVSOCKSessionIsDeduplicatedByBoxID(t *testing.T) {
 	}
 	_ = firstGuest.Close()
 	_ = secondGuest.Close()
+}
+
+func TestGuestVSOCKHandshakeRejectsNonHello(t *testing.T) {
+	server := NewMemoryGrowthServer(MemoryGrowthServerConfig{Boxlite: &memoryGrowthRuntimeStub{}})
+	host, guest := net.Pipe()
+	defer guest.Close()
+	done := make(chan struct{})
+	go func() {
+		server.serveGuest(context.Background(), host, "box-1")
+		close(done)
+	}()
+
+	if err := json.NewEncoder(guest).Encode(guestMessage{Type: "expand", RequestID: 1}); err != nil {
+		t.Fatal(err)
+	}
+	response := readGuestMessage(t, guest)
+	if response.Type != "hello_ack" || response.ErrorCode != "INVALID_HELLO" {
+		t.Fatalf("invalid hello response = %#v", response)
+	}
+	<-done
+}
+
+func TestGuestVSOCKRejectsInvalidResizeFrames(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		request   guestMessage
+		wantCode  string
+		wantReqID bool
+	}{
+		{name: "unknown operation", request: guestMessage{Type: "probe", RequestID: 1, BaseMemoryMiB: 1024}, wantCode: "INVALID_REQUEST"},
+		{name: "zero request id", request: guestMessage{Type: "expand", RequestID: 0, BaseMemoryMiB: 1024, TargetMemoryMiB: 2048}, wantCode: "INVALID_REQUEST"},
+		{name: "zero expansion", request: guestMessage{Type: "expand", RequestID: 1, BaseMemoryMiB: 1024}, wantCode: "INVALID_TARGET", wantReqID: true},
+		{name: "zero shrink target", request: guestMessage{Type: "shrink", RequestID: 1, BaseMemoryMiB: 1024}, wantCode: "INVALID_TARGET", wantReqID: true},
+		{name: "zero base", request: guestMessage{Type: "expand", RequestID: 1, TargetMemoryMiB: 2048}, wantCode: "INVALID_BASE", wantReqID: true},
+		{name: "target over supported range", request: guestMessage{Type: "expand", RequestID: 1, BaseMemoryMiB: 1024, TargetMemoryMiB: maxMemorySpecMiB + 1}, wantCode: "INVALID_TARGET", wantReqID: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := NewMemoryGrowthServer(MemoryGrowthServerConfig{Boxlite: &memoryGrowthRuntimeStub{}})
+			host, guest := net.Pipe()
+			defer guest.Close()
+			done := make(chan struct{})
+			go func() {
+				server.serveGuest(context.Background(), host, "box-1")
+				close(done)
+			}()
+			encoder := json.NewEncoder(guest)
+			if err := encoder.Encode(guestMessage{Type: "hello"}); err != nil {
+				t.Fatal(err)
+			}
+			if ack := readGuestMessage(t, guest); !ack.OK {
+				t.Fatalf("hello failed: %#v", ack)
+			}
+			if err := encoder.Encode(tc.request); err != nil {
+				t.Fatal(err)
+			}
+			response := readGuestMessage(t, guest)
+			if response.ErrorCode != tc.wantCode || (tc.wantReqID && response.RequestID != tc.request.RequestID) {
+				t.Fatalf("invalid resize response = %#v, want code %s", response, tc.wantCode)
+			}
+			_ = guest.Close()
+			<-done
+		})
+	}
+}
+
+func TestGuestVSOCKAcceptsFramesLargerThanSixteenKiB(t *testing.T) {
+	runtime := &memoryGrowthRuntimeStub{info: sdkboxlite.BoxInfo{MemoryMiB: 2048}}
+	server := NewMemoryGrowthServer(MemoryGrowthServerConfig{Boxlite: runtime})
+	host, guest := net.Pipe()
+	defer guest.Close()
+	decoder := json.NewDecoder(bufio.NewReader(guest))
+	done := make(chan struct{})
+	go func() {
+		server.serveGuest(context.Background(), host, "box-1")
+		close(done)
+	}()
+	encoder := json.NewEncoder(guest)
+	if err := encoder.Encode(guestMessage{Type: "hello"}); err != nil {
+		t.Fatal(err)
+	}
+	var ack guestResponse
+	if err := decoder.Decode(&ack); err != nil || !ack.OK {
+		t.Fatalf("hello response = %#v, err=%v", ack, err)
+	}
+
+	request := map[string]any{
+		"type":              "expand",
+		"request_id":        1,
+		"base_memory_mib":   1024,
+		"target_memory_mib": 2048,
+		"padding":           strings.Repeat("x", 32*1024),
+	}
+	if err := encoder.Encode(request); err != nil {
+		t.Fatal(err)
+	}
+	var accepted, result guestResponse
+	if err := decoder.Decode(&accepted); err != nil || accepted.Type != "accepted" || !accepted.OK {
+		t.Fatalf("large frame accepted response = %#v, err=%v", accepted, err)
+	}
+	if err := decoder.Decode(&result); err != nil || result.Type != "result" || !result.OK {
+		t.Fatalf("large frame result = %#v, err=%v", result, err)
+	}
+	_ = guest.Close()
+	<-done
+}
+
+func TestGuestVSOCKRejectsDuplicateRequestID(t *testing.T) {
+	runtime := &memoryGrowthRuntimeStub{info: sdkboxlite.BoxInfo{MemoryMiB: 2048}}
+	server := NewMemoryGrowthServer(MemoryGrowthServerConfig{Boxlite: runtime})
+	host, guest := net.Pipe()
+	defer guest.Close()
+	decoder := json.NewDecoder(bufio.NewReader(guest))
+	done := make(chan struct{})
+	go func() {
+		server.serveGuest(context.Background(), host, "box-1")
+		close(done)
+	}()
+	encoder := json.NewEncoder(guest)
+	if err := encoder.Encode(guestMessage{Type: "hello"}); err != nil {
+		t.Fatal(err)
+	}
+	var ack guestResponse
+	if err := decoder.Decode(&ack); err != nil || !ack.OK {
+		t.Fatalf("hello response = %#v, err=%v", ack, err)
+	}
+	request := guestMessage{Type: "expand", RequestID: 1, BaseMemoryMiB: 1024, TargetMemoryMiB: 2048}
+	if err := encoder.Encode(request); err != nil {
+		t.Fatal(err)
+	}
+	var accepted, result guestResponse
+	if err := decoder.Decode(&accepted); err != nil || accepted.Type != "accepted" {
+		t.Fatalf("first accepted response = %#v, err=%v", accepted, err)
+	}
+	if err := decoder.Decode(&result); err != nil || result.Type != "result" || !result.OK {
+		t.Fatalf("first result = %#v, err=%v", result, err)
+	}
+	if err := encoder.Encode(request); err != nil {
+		t.Fatal(err)
+	}
+	duplicate := readGuestMessage(t, guest)
+	if duplicate.ErrorCode != "DUPLICATE_REQUEST" || duplicate.RequestID != request.RequestID {
+		t.Fatalf("duplicate response = %#v", duplicate)
+	}
+	_ = guest.Close()
+	<-done
 }
 
 func TestGuestResizeUsesHostRoute(t *testing.T) {

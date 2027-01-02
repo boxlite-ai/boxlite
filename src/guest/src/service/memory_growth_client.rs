@@ -404,14 +404,21 @@ async fn run(min_memory_mib: u64) {
     loop {
         let start = Instant::now();
         if let Err(error) = run_session(&mut demand).await {
-            if start.elapsed() >= Duration::from_secs(60) {
-                backoff = Duration::from_secs(1);
-            }
-            warn!(%error, ?backoff, "reconnecting guest memory resize session");
-            tokio::time::sleep(backoff).await;
-            backoff = (backoff * 2).min(Duration::from_secs(60));
+            let (sleep_for, next_backoff) = reconnect_backoff(backoff, start.elapsed());
+            warn!(%error, backoff = ?sleep_for, "reconnecting guest memory resize session");
+            tokio::time::sleep(sleep_for).await;
+            backoff = next_backoff;
         }
     }
+}
+
+fn reconnect_backoff(current: Duration, session_elapsed: Duration) -> (Duration, Duration) {
+    let sleep_for = if session_elapsed >= Duration::from_secs(60) {
+        Duration::from_secs(1)
+    } else {
+        current
+    };
+    (sleep_for, (sleep_for * 2).min(Duration::from_secs(60)))
 }
 
 async fn run_session(demand: &mut ResizeDemand) -> Result<(), String> {
@@ -1009,6 +1016,22 @@ mod tests {
             retry.blocked_until = Some(Instant::now());
             assert!(retry.ready());
         }
+    }
+
+    #[test]
+    fn reconnect_backoff_doubles_and_resets_after_a_stable_session() {
+        assert_eq!(
+            reconnect_backoff(Duration::from_secs(1), Duration::from_secs(5)),
+            (Duration::from_secs(1), Duration::from_secs(2))
+        );
+        assert_eq!(
+            reconnect_backoff(Duration::from_secs(60), Duration::from_secs(5)),
+            (Duration::from_secs(60), Duration::from_secs(60))
+        );
+        assert_eq!(
+            reconnect_backoff(Duration::from_secs(60), Duration::from_secs(60)),
+            (Duration::from_secs(1), Duration::from_secs(2))
+        );
     }
 
     #[test]
