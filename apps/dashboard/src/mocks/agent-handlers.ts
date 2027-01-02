@@ -9,6 +9,7 @@ import type {
   StartInput,
   TerminalInput,
 } from '@/api/agents'
+import { harness } from '@/components/agents/catalog'
 import { mockAccounts, mockAgentModels, mockAgents, mockMessage, mockModels, type MockAgent } from './agent-fixtures'
 import { MOCK_BOXES } from './fixtures'
 
@@ -204,8 +205,11 @@ export function createAgentHandlers() {
       return addStart(input, ['codex', 'opencode'].includes(input.agent) ? `ses_mock${nextId++}` : TERMINAL)
     }),
     http.post('*/v1/:organizationId/agent-starts/terminal', async ({ request }) => {
-      const { agent, task, repository, account = '', model = '' } = (await request.json()) as TerminalInput
-      return addStart({ task: task || agent, agent, repository, account, model }, TERMINAL)
+      const { agent, task, repository } = (await request.json()) as TerminalInput
+      const choices = harness(agent).accounts
+      if (!accounts.some((item) => item.status === 'in_box' && choices.includes(item.provider)))
+        return HttpResponse.json({ message: 'This agent is not available yet.' }, { status: 400 })
+      return addStart({ task: task || agent, agent, repository, account: '', model: '' }, TERMINAL)
     }),
     // Each read moves the start one phase on, so the progress shows without a timer.
     http.get('*/v1/:organizationId/agent-starts/:startId', ({ params }) => {

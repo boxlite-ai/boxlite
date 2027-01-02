@@ -376,7 +376,7 @@ No response or log contains a credential. For example, Ana's list shows `"status
 | `OPENAI_DEVICE_SIGN_IN` | `true` connects ChatGPT with a [one-time code](#chatgpt-with-a-one-time-code) instead of the browser flow. Off by default |
 | `OPENAI_SIGN_IN_REDIRECT_URI` | This API's `/api/agent-accounts/chatgpt/callback`, for the browser flow |
 | `OPENAI_SIGN_IN_CLIENT_ID` | The client ID OpenAI approved. Needed unless the redirect address is `http://127.0.0.1` with a port, such as `:3000` |
-| `AGENT_ACCOUNT_TYPES` | Comma-separated types to offer besides `chatgpt` and `openai`, such as `openrouter,grok`. Disabled types show "Not available yet" except `codex-cli`, which stays hidden |
+| `AGENT_ACCOUNT_TYPES` | Comma-separated types to offer besides `chatgpt` and `openai`, such as `openrouter,grok`. Disabled types show "Not available yet" |
 | `AGENT_ACCOUNT_PAIRS` | Extra [agent and provider combinations](#agent-rollout), disabled by default |
 | `OPENAI_API_URL` | Where OpenAI keys are used, by default `https://api.openai.com/v1`. A ChatGPT token always goes to OpenAI |
 
@@ -472,7 +472,7 @@ allow two more combinations. The picker and launch service both use [the model m
 | --- | --- | --- |
 | Codex | ChatGPT, OpenAI | `codex:foundry` for OpenAI deployments, `codex:openai-compatible` with Responses, `codex:ollama` |
 | Claude Code | Personal sign-in with type `claude` | `claude:anthropic`, `claude:anthropic-compatible`, `claude:bedrock`, `claude:foundry`, `claude:ollama`. Messages models only |
-| OpenCode | Enabled key providers, ChatGPT | `opencode:openai-compatible` with Responses, `opencode:ollama` for custom servers or models |
+| OpenCode | Enabled key providers, ChatGPT via browser sign-in | `opencode:openai-compatible` with Responses, `opencode:ollama` for custom servers or models |
 | Pi | None | `pi:opencode-go`, `pi:aster`, `pi:openrouter`, `pi:openai-compatible` with Responses, `pi:ollama` |
 | Muse Code | None | `muse:muse` for an API key, or type `muse-plan` for sign-in |
 | Gemini through Antigravity | None | Type `google` for sign-in. Verify personal and Google Cloud accounts separately |
@@ -665,6 +665,10 @@ For provider-level accounts with `blm_` keys, the relay passes the body through 
 }
 ```
 
+Codex and OpenCode start in managed chat. Send a nonblank `task` and a model listed for the selected account and agent.
+For `"account": "chatgpt"`, browser sign-in supports both agents. A [one-time code](#chatgpt-with-a-one-time-code) connects the plan for Codex only.
+Each Box gets its own [relay key](#agent-model-relay).
+
 The job moves through `box`, `install`, `repository`, `agent` and `done`. It calls the public Box and agent routes as that
 person through `McpDispatcher`, so quotas, billing, permissions and audit apply.
 
@@ -725,8 +729,13 @@ Open it to approve edits and check the result of the task.
 
 ### Agents with their own sign-in
 
-`POST /v1/{org}/agent-starts/terminal` takes `{"agent":"claude","repository":"octocat/Hello-World","task":"Explain the build"}`.
-The repository and task are optional. You can also sign in through `gemini`, `muse`, `copilot` or `codex`.
+`POST /v1/{org}/agent-starts/terminal` opens a private terminal for sign-in inside the Box.
+Set `agent` to `claude`, `gemini`, `muse` or `copilot`. Only `repository` and `task` are optional.
+An unsupported agent or an extra field returns `400` before the API creates a Box.
+
+```json
+{"agent":"claude","repository":"octocat/Hello-World","task":"Explain the build"}
+```
 
 ```text
 Ana opens Claude Code -> Box + tmux + Claude Code -> Ana signs in inside the terminal
@@ -734,7 +743,7 @@ Ana closes the page   -> Claude Code keeps working -> Ana comes back to the same
 the Box stops         -> Claude Code and its sign-in are gone, the files stay
 ```
 
-With in-terminal sign-in, the provider's program handles authentication. The following rules protect personal terminals, including [terminals linked to a dashboard account](#codex-cli).
+The provider's program handles authentication. The following rules protect personal terminals.
 
 - **Memory only:** the program's settings folder is in `/dev/shm`, so no disk, disk checkpoint or Runner move holds the sign-in. Full checkpoints answer `400`, because they hold memory.
 - **Conversations:** Claude Code, Muse Code and GitHub Copilot keep them on the Box's disk, without the sign-in. `/dev/shm` is too small for them. Whoever opens a disk checkpoint of the Box can read them.
@@ -742,7 +751,7 @@ With in-terminal sign-in, the provider's program handles authentication. The fol
 - **Joining:** accepting an invitation first stops every running marked Box and answers `409` until they have stopped. The invitation stays open. A Box that is being recovered meanwhile is stopped again.
 - **Waking:** `auto_resume` is off, so only the person wakes the Box.
 - **Idle stop:** the Box stops 8 hours after its last terminal closes. An open terminal counts as activity.
-- Before reverting personal Box protection, remove `claude`, `google`, `muse-plan`, `copilot` and `codex-cli` from `AGENT_ACCOUNT_TYPES` on every replica. Have owners save their work and delete each Box listed by `SELECT box_id FROM agent_terminal`. The migration refuses rollback until they are deleted.
+- Before reverting personal Box protection, remove `claude`, `google`, `muse-plan` and `copilot` from `AGENT_ACCOUNT_TYPES` on every replica. Have owners save their work and delete each Box listed by `SELECT box_id FROM agent_terminal`. The migration refuses rollback until they are deleted.
 
 The [terminal installer](src/agent-starts/terminal-programs.ts) pins the version, address and checksum of each program it downloads. The Box refuses a mismatch.
 To update Claude Code, verify the extracted executable against the checksums in the release manifest.
@@ -769,32 +778,6 @@ Before adding `copilot` to `AGENT_ACCOUNT_TYPES`:
 1. Confirm that your use fits the [CLI license](https://github.com/github/copilot-cli/blob/main/LICENSE.md) and GitHub's terms.
 2. Sign in with a real plan, then search the Box's disk for the sign-in, and expect nothing.
 3. Stop and wake the Box. Expect a new sign-in, and then the last conversation.
-
-#### Codex CLI
-
-The optional `codex-cli` account lets a sole member open the [Runner's pinned program](../infra/mdeploy/runner-codex/codex.json).
-Choose how the terminal gets model access when calling `POST /v1/{org}/agent-starts/terminal`.
-
-| Request | Behavior |
-| --- | --- |
-| `{"agent":"codex","account":"chatgpt","model":"gpt-6"}` | Use a model offered by the connected ChatGPT account. Each Box gets its own relay key |
-| `{"agent":"codex"}` | Sign in inside this Box. The CLI receives no relay key |
-
-The linked launch checks the plan and model before creating a Box and marks the Box private before issuing its key.
-The account belongs to this user and organization.
-
-Removing it invalidates every linked Box key, including those for managed chat.
-Signing in again to renew an existing connection preserves those keys.
-
-The CLI home holds session history, any in-terminal login and the pending first prompt in memory.
-
-- If setup closes before the CLI saves a conversation, reopening the terminal retries the prompt.
-- After a session is saved, reopening resumes it.
-- Stopping the Box clears the CLI home and preserves workspace files. A linked terminal restores its relay settings on wake. A standalone terminal needs a fresh login.
-
-Before adding `codex-cli` to `AGENT_ACCOUNT_TYPES`, confirm provider requirements for your deployment.
-[OpenAI restricts hosted app-server authentication](https://learn.chatgpt.com/docs/app-server#auth-endpoints).
-Verify that only a standalone terminal asks for another login after stop and wake.
 
 ## Box lookup cache and exec admission snapshots
 

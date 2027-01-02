@@ -1,14 +1,7 @@
 // Copyright 2026 BoxLite AI
 // SPDX-License-Identifier: AGPL-3.0
 
-import {
-  BadRequestException,
-  ConflictException,
-  Injectable,
-  Logger,
-  NotFoundException,
-  ServiceUnavailableException,
-} from '@nestjs/common'
+import { ConflictException, Injectable, Logger, NotFoundException, ServiceUnavailableException } from '@nestjs/common'
 import { Cron, CronExpression } from '@nestjs/schedule'
 import { randomUUID } from 'node:crypto'
 import { buffer } from 'node:stream/consumers'
@@ -118,37 +111,22 @@ export class AgentStartsService {
     return this.begin(who, input, sleep, (job) => this.setUp(who, input, job))
   }
 
-  /** Only an explicit account selection may spend the person's connected plan. */
   async open(
     who: OrganizationAuthContext,
     agent: TerminalAgent,
-    {
-      task,
-      repository,
-      account,
-      model,
-    }: { task?: string; repository?: string; account?: 'chatgpt'; model?: string } = {},
+    { task, repository }: { task?: string; repository?: string } = {},
   ): Promise<{ id: string }> {
     const { name, account: type } = TERMINAL_PROGRAMS[agent]
     if (!this.config.get('agentAccounts.types')?.includes(type))
       throw new ServiceUnavailableException('This agent is not available yet.')
     await this.terminals.requireOnlyMember(who)
-    let linked: StartInput | undefined
-    if (account !== undefined || model !== undefined) {
-      if (agent !== 'codex' || account !== 'chatgpt' || !model)
-        throw new BadRequestException('Select ChatGPT and a model for the Codex terminal.')
-      linked = { agent, account, model, repository, task: task ?? '' }
-      await this.checkStart(who, linked)
-    }
     const sleep = { auto_stop: TERMINAL_IDLE_SECONDS, auto_resume: false }
     return this.begin(who, { task: task ?? name, agent }, sleep, async (job) => {
       // Somebody may have joined while the Box was made.
       await this.terminals.mark(who, job.boxId, agent).catch((error) => {
         throw error instanceof ConflictException ? new StartFailed(error.message) : error
       })
-      if (linked) return this.setUp(who, linked, job, 'terminal')
       await job.save({ phase: 'install' })
-      if (agent === 'codex') await checkProgram(job.exec, agent)
       const files = await prepareNative({ agent, task, cwd: workspace(repository) }, installer(job, name))
       await this.workspaceFiles(job, files, repository)
       return TERMINAL_ID
@@ -264,11 +242,12 @@ export class AgentStartsService {
     }
   }
 
-  private async setUp(who: OrganizationAuthContext, input: StartInput, job: Job, view?: 'terminal') {
+  private async setUp(who: OrganizationAuthContext, input: StartInput, job: Job) {
     const { boxId, call, exec, save } = job
     await save({ phase: 'install' })
     const { agent: program, account, repository, task } = input
-    if (managed(program)) await checkProgram(exec, program)
+    const chat = managed(program)
+    if (chat) await checkProgram(exec, program)
     const named = input.credential_id && { ...input, credential_id: input.credential_id }
     const { api, fields } = named ? await this.keys.prepare(who, named) : await this.accounts.credential(who, account)
     const key = named ? await this.keys.issue(who, boxId, named) : await this.models.issueKey(who, boxId, account)
@@ -277,7 +256,6 @@ export class AgentStartsService {
     const model = modelId(input)
     // A named key allows one model. With a personal account the agent may switch to any other of its models.
     const models = named ? [model] : await this.accounts.models(who, account)
-    const chat = program === 'opencode' || (program === 'codex' && view !== 'terminal')
     const files = chat
       ? settingsFiles(program, { key, url, account, fields, models, api, cwd })
       : await prepareNative(
@@ -288,7 +266,6 @@ export class AgentStartsService {
             model,
             key,
             url,
-            provider: account,
             format: wireFormat(program, account, model, fields),
           },
           installer(job, program),
@@ -296,7 +273,7 @@ export class AgentStartsService {
     await this.workspaceFiles(job, files, repository)
 
     await save({ phase: 'agent' })
-    if (!managed(program)) await exec('Could not start the agent.', 'sh /home/boxlite/.boxlite-agent/open start', [])
+    if (!chat) await exec('Could not start the agent.', 'sh /home/boxlite/.boxlite-agent/open start', [])
     const agent = chat
       ? await call<{ id: string }>('POST', '/agents', {
           agent: input.agent,
@@ -316,7 +293,7 @@ export class AgentStartsService {
         who.userId,
         account,
         repository ?? null,
-        chat || !task ? null : titleOf(task),
+        chat ? null : titleOf(task),
       ],
     )
     if (!chat) return agent.id

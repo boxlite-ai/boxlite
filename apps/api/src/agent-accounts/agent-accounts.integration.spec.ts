@@ -541,17 +541,13 @@ describeIfDatabase('agent accounts (real PostgreSQL, an OpenAI on localhost)', (
     })
   })
 
-  it('lists the Codex CLI only when enabled for a sole member, without a hosted account', async () => {
-    const cli = async () => (await service.list(ana)).filter((item) => item.provider === 'codex-cli')
-    expect(await cli()).toEqual([])
-    service = instance({
-      'agentAccounts.types': ['codex-cli'] as never,
-      'agentAccounts.encryptionKeys': undefined,
-      'agentAccounts.openaiRedirectUri': undefined,
-    })
-    expect(await cli()).toEqual([{ provider: 'codex-cli', status: 'in_box', models: {} }])
-    await db.query(`INSERT INTO organization_user VALUES ($1, 'ben')`, [org])
-    expect(await cli()).toEqual([])
+  it('offers one ChatGPT subscription and only supported in-Box sign-ins', async () => {
+    service = instance({ 'agentAccounts.types': ['codex-cli', 'claude'] as never })
+    const accounts = await service.list(ana)
+    expect(accounts.filter((item) => item.status === 'in_box').map((item) => item.provider)).toEqual(['claude'])
+    expect(accounts.filter((item) => item.provider === 'chatgpt')).toEqual([
+      expect.objectContaining({ status: 'none' }),
+    ])
   })
 
   it('connects ChatGPT for one person, and never shows or stores a readable token', async () => {

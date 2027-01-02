@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0
 
 import type { Format } from '../agent-accounts/key-providers'
-import { codexConfig, KEY_FILE, PROGRAMS } from './agent-settings'
+import { KEY_FILE } from './agent-settings'
 import { INSTALL_PROGRAM, INSTALL_TMUX, programArgs, TERMINAL_AGENTS, type TerminalAgent } from './terminal-programs'
 
 export const NATIVE_AGENTS = ['claude', 'pi', 'muse'] as const
@@ -17,7 +17,6 @@ type Launch = {
   key?: string
   url?: string
   format?: Format
-  provider?: string
 }
 
 const PI_API: Record<Format, string> = {
@@ -26,13 +25,11 @@ const PI_API: Record<Format, string> = {
   messages: 'anthropic-messages',
 }
 
-function settings({ agent, model, key, url, format, provider }: Launch): Record<string, string> {
-  const standalone = [key, model, url, format, provider].every((value) => value === undefined)
+function settings({ agent, model, key, url, format }: Launch): Record<string, string> {
+  const standalone = [key, model, url, format].every((value) => value === undefined)
   if (standalone && TERMINAL_AGENTS.some((name) => agent === name)) return {}
   if (!key || !model || /^[-!]|[\s\0]/.test(model) || !format || !url || !/^https?:\/\/[^\s?#@]+\/v1$/.test(url))
     throw new Error('Invalid agent relay settings.')
-  if (agent === 'codex' && provider === 'chatgpt' && format === 'responses')
-    return { [KEY_FILE]: key, '.boxlite-agent/codex.toml': codexConfig(url, model) }
   // Both Anthropic clients append /v1/messages to the base URL themselves.
   const baseUrl = format === 'messages' ? url.slice(0, -3) : url
   if (agent === 'claude' && format === 'messages')
@@ -84,7 +81,6 @@ mkdir -p "$COPILOT_HOME" "$dir/session-state"
 ln -sfn "$dir/session-state" "$COPILOT_HOME/session-state"
 [ -e "$COPILOT_HOME/settings.json" ] || echo '{"storeTokenPlaintext":true}' > "$COPILOT_HOME/settings.json"`,
   gemini: '',
-  codex: '',
 }
 
 // Claude must start interactively so an edit can wait for approval in tmux.
@@ -97,7 +93,6 @@ function firstTurn(agent: Launch['agent'], key?: string) {
     copilot: '--interactive ',
     pi: '',
     claude: '-- ',
-    codex: '-- ',
     muse: '-- ',
   }[agent]
   return `task=$(cat "$dir/started")
@@ -114,35 +109,6 @@ const SAVED = {
 
 // tmux runs a fixed argv. Task text is data, never shell syntax or terminal keystrokes.
 function run({ agent, key }: Launch) {
-  // Cancelling Codex onboarding exits successfully. Keep the prompt until a session exists,
-  // in the same temporary home so a fresh boot cannot replay it after history disappears.
-  if (agent === 'codex') {
-    // A fresh boot loses CODEX_HOME. Never fall back to personal login if the relay files are missing.
-    const restore = key
-      ? `test -s "$1/model-key"
-cp "$1/codex.toml" "$CODEX_HOME/config.toml"
-grep -Fqx 'model_provider = "boxlite"' "$CODEX_HOME/config.toml"`
-      : ''
-    return `export CODEX_HOME="$HOME/.codex"
-mkdir -p "$CODEX_HOME"
-${restore}
-dir=$CODEX_HOME
-if [ -f "$1/task" ]; then
-  mv "$1/task" "$dir/started"
-fi
-set -- "$2" --no-daemon
-for session in "$dir"/sessions/*/*/*/*.jsonl "$dir"/archived_sessions/*.jsonl; do
-  if [ -f "$session" ]; then
-    rm -f "$dir/started"
-    exec "$@" resume --last
-  fi
-done
-if [ -f "$dir/started" ]; then
-  ${firstTurn(agent)}
-fi
-exec "$@"
-`
-  }
   const lines = ['dir=$1', 'set -- "$2"']
   if (agent === 'claude') {
     lines.push('export DISABLE_AUTOUPDATER=1')
@@ -198,10 +164,6 @@ exec "$@"
 type Install = (script: string, args: string[]) => Promise<void>
 
 async function prepareProgram(agent: Launch['agent'], install: Install) {
-  if (agent === 'codex') {
-    await install(INSTALL_TMUX, [])
-    return PROGRAMS.codex
-  }
   const args = programArgs(agent)
   await Promise.all([install(INSTALL_TMUX, []), install(INSTALL_PROGRAM, args)])
   return agent === 'pi' ? `${args[0]}/pi` : args[0]
@@ -213,7 +175,7 @@ export async function prepareNative(input: Launch, install: Install): Promise<Re
     throw new Error('Invalid workspace or task.')
   const files = settings(input)
   const program = await prepareProgram(agent, install)
-  const home = agent === 'pi' || (key && agent !== 'codex') ? '' : `${PERSONAL_HOME}\n${HISTORY[agent]}`
+  const home = agent === 'pi' || key ? '' : `${PERSONAL_HOME}\n${HISTORY[agent]}`
   return {
     ...files,
     ...(task && { '.boxlite-agent/task': task }),

@@ -13,7 +13,7 @@ const antigravity = (cpu: string) =>
 const copilot = (cpu: string) =>
   `https://github.com/github/copilot-cli/releases/download/v1.0.129/copilot-linux-${cpu}.tar.gz`
 
-const DOWNLOADS = {
+export const TERMINAL_PROGRAMS = {
   claude: {
     account: 'claude',
     name: 'Claude Code',
@@ -62,14 +62,8 @@ const DOWNLOADS = {
   },
 } as const
 
-/** Each entry enables a private terminal. Codex also accepts a connected ChatGPT plan. */
-export const TERMINAL_PROGRAMS = {
-  ...DOWNLOADS,
-  codex: { account: 'codex-cli', name: 'Codex CLI' },
-} as const
-
 const PROGRAMS = {
-  ...DOWNLOADS,
+  ...TERMINAL_PROGRAMS,
   pi: {
     builds: {
       x86_64: [pi('x64'), '993e539ef8b49a0b90e6ea2bf343521af1f340917e4bbeef66c30b71711a0966'],

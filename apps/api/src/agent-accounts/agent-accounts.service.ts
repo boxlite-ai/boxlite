@@ -183,8 +183,6 @@ export class AgentAccountsService {
         }
       return { provider, status: offered ? 'in_box' : 'unavailable', models: {} }
     })
-    // ChatGPT already has a separate account entry. Only show the CLI when it can open.
-    if (!shared && types?.includes('codex-cli')) plans.push({ provider: 'codex-cli', status: 'in_box', models: {} })
     return [
       ...accounts,
       ...plans,
