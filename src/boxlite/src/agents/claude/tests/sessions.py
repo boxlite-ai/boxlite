@@ -1,7 +1,7 @@
 """Exercise the worker with a deterministic stream-json process and loopback relay."""
-import http.server
+import faulthandler
+import io
 import tempfile
-import threading
 import time
 
 FAKE_CLI = """#!{python}
@@ -50,17 +50,6 @@ send(type="user", message={"content":[dict(type="tool_result", tool_use_id="tool
 send(type="stream_event", api_message_id="a", event=dict(index=0, delta=dict(type="text_delta", text="yes")))
 send(type="result",subtype="success",result="yes")
 """
-
-
-class Relay(http.server.BaseHTTPRequestHandler):
-    def do_GET(self):
-        assert self.path == "/v1/models"
-        assert self.headers["Authorization"] == "Bearer synthetic"
-        reset = self.server.replies.pop(0)
-        self.send_response(401 if reset == "revoked" else 200)
-        if type(reset) is int:
-            self.send_header("x-boxlite-quota-reset", str(reset))
-        self.end_headers()
 
 
 async def exercise():
@@ -143,11 +132,32 @@ async def exercise():
     assert items[0]["tool"]["output"] == "finished"
     assert items[1]["id"] == receipt["id"]
     assert items[1]["text"] == "use the new instructions"
-    with http.server.HTTPServer(("127.0.0.1", 0), Relay) as relay:
-        threading.Thread(target=relay.serve_forever, daemon=True).start()
-        (ROOT / "base").write_text(f"http://127.0.0.1:{relay.server_port}")
-        reset = int(time.time()) + 60
-        relay.replies = [reset, None, reset, "revoked", reset, reset]
+    reset = int(time.time()) + 60
+    replies = [reset, None, reset, "revoked", reset, reset]
+    expected = len(replies)
+    requests = []
+
+    async def relay(reader, writer):
+        try:
+            request = io.BytesIO(await reader.readuntil(b"\r\n\r\n"))
+            line = request.readline()
+            headers = http.client.parse_headers(request)
+            requests.append((line, headers.get_all("Authorization")))
+            reply = replies.pop(0)
+            writer.write(b"HTTP/1.0 401 Unauthorized\r\n" if reply == "revoked" else b"HTTP/1.0 200 OK\r\n")
+            if type(reply) is int:
+                writer.write(f"x-boxlite-quota-reset: {reply}\r\n".encode())
+            writer.write(b"\r\n")
+            await writer.drain()
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    # An HTTPServer does a synchronous reverse lookup even on loopback.
+    # Keep startup and shutdown inside the exercise's asyncio deadline.
+    async with await asyncio.start_server(relay, "127.0.0.1", 0) as server:
+        port = server.sockets[0].getsockname()[1]
+        (ROOT / "base").write_text(f"http://127.0.0.1:{port}")
         resumed = await call("send", model=None, text="reset", reject=False)
         assert (await done(resumed["id"]))["result"]["text"] == "resumed"
         for text in ("wait", "revoked"):
@@ -169,12 +179,15 @@ async def exercise():
             assert (await done(turn["id"]))["status"] == "cancelled"
         assert (await permission())["active_turn_id"] == new["id"]
         await call("interrupt", turn=new["id"])
-        assert relay.replies == []
-        relay.shutdown()
+    assert replies == []
+    assert requests == [(b"GET /v1/models HTTP/1.1\r\n", ["Bearer synthetic"])] * expected
     service.history.db.close()
     print(json.dumps(dict(state=state, result=result, page=before, events=events)))
 
 
+# Dump the isolated test interpreter's stacks if a synchronous call stalls
+# the event loop or its shutdown beyond the normal 20-second deadline.
+faulthandler.dump_traceback_later(30, exit=True)
 with tempfile.TemporaryDirectory() as directory:
     os.chdir(directory)
     ROOT = Path(directory) / "private"
@@ -194,3 +207,4 @@ with tempfile.TemporaryDirectory() as directory:
     for name, value in [("model-key", "synthetic"), ("base", "http://localhost"), ("model", "sonnet")]:
         (ROOT / name).write_text(value)
     asyncio.run(asyncio.wait_for(exercise(), 20))
+faulthandler.cancel_dump_traceback_later()
