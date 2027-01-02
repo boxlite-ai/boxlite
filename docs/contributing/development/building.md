@@ -211,3 +211,25 @@ extraction. A checksum mismatch stops the build immediately.
 An unset or empty `BOXLITE_CACHE` keeps downloaded firmware in the caller's build output directory.
 The build hashes archive contents directly. Cache paths can contain backslashes
 and, on Linux, non-UTF-8 bytes.
+
+## Linux seccomp profile selection
+
+On Linux targets (`CARGO_CFG_TARGET_OS == "linux"`), `src/boxlite/build.rs`
+resolves the seccomp JSON policy from `src/boxlite/resources/seccomp/` in this
+order:
+
+1. Exact target triple match: `resources/seccomp/<TARGET>.json`.
+2. Canonical `x86_64` LP64 fallback: `resources/seccomp/x86_64-unknown-linux-<env>.json`
+   when `CARGO_CFG_TARGET_ARCH == "x86_64"`, `CARGO_CFG_TARGET_ENV` is non-empty,
+   `CARGO_CFG_TARGET_ABI` is empty (excluding `x32`), and
+   `CARGO_CFG_TARGET_POINTER_WIDTH == "64"` (for example,
+   `x86_64-alpine-linux-musl`).
+3. Fail closed: if no matching profile exists, the build panics instead of
+   compiling an allow-all fallback. Non-Linux cross-compilation targets skip
+   Linux seccomp compilation.
+
+`aarch64` vendor triples intentionally do not fall back to
+`aarch64-unknown-linux-{gnu,musl}.json` because the shipped ARM64 profiles do
+not yet have full shim syscall parity (missing `socketpair` and `SIGTERM`
+`rt_sigaction`). To build for an unmatched target triple, add a complete
+profile under `src/boxlite/resources/seccomp/<TARGET>.json`.

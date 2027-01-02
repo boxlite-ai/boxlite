@@ -1,3 +1,6 @@
+#[cfg(target_os = "linux")]
+mod seccomp_profile;
+
 use regex::Regex;
 use sha2::{Digest, Sha256};
 use std::cell::OnceCell;
@@ -288,25 +291,46 @@ fn bundle_boxlite_deps(runtime_dir: &Path) -> Vec<(String, PathBuf)> {
 /// providing zero-overhead syscall filtering.
 #[cfg(target_os = "linux")]
 fn compile_seccomp_filters() {
+    use seccomp_profile::{resolve_seccomp_profile, SeccompProfileResolution};
     use std::collections::HashMap;
     use std::convert::TryInto;
     use std::fs;
     use std::io::Cursor;
 
     let target = env::var("TARGET").expect("Missing TARGET env var");
+    let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     let target_arch = env::var("CARGO_CFG_TARGET_ARCH").expect("Missing target arch");
+    let target_env = env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
+    let target_abi = env::var("CARGO_CFG_TARGET_ABI").unwrap_or_default();
+    let target_pointer_width = env::var("CARGO_CFG_TARGET_POINTER_WIDTH").unwrap_or_default();
     let out_dir = env::var("OUT_DIR").expect("Missing OUT_DIR");
 
-    // Determine JSON path based on target
-    let json_path = format!("resources/seccomp/{}.json", target);
-    let json_path = if Path::new(&json_path).exists() {
-        json_path
-    } else {
-        println!(
-            "cargo:warning=No seccomp filter for {}, using unimplemented.json",
-            target
-        );
-        "resources/seccomp/unimplemented.json".to_string()
+    let json_path = match resolve_seccomp_profile(
+        Path::new("resources/seccomp"),
+        &target,
+        &target_os,
+        &target_arch,
+        &target_env,
+        &target_abi,
+        &target_pointer_width,
+    ) {
+        Ok(SeccompProfileResolution::SkipNonLinux { target_os }) => {
+            println!(
+                "cargo:warning=Seccomp compilation skipped (target OS is '{}')",
+                target_os
+            );
+            return;
+        }
+        Ok(SeccompProfileResolution::Exact(path)) => path,
+        Ok(SeccompProfileResolution::Canonical(path)) => {
+            println!(
+                "cargo:warning=No exact seccomp filter for {}, using canonical profile {}",
+                target,
+                path.display()
+            );
+            path
+        }
+        Err(msg) => panic!("{msg}"),
     };
 
     // Compile JSON to BPF bytecode using seccompiler 0.5.0 API
@@ -314,12 +338,13 @@ fn compile_seccomp_filters() {
 
     println!(
         "cargo:warning=Compiling seccomp filter: {} -> {}",
-        json_path, bpf_path
+        json_path.display(),
+        bpf_path
     );
 
     // Read JSON file
     let json_content = fs::read(&json_path)
-        .unwrap_or_else(|e| panic!("Failed to read seccomp JSON {}: {}", json_path, e));
+        .unwrap_or_else(|e| panic!("Failed to read seccomp JSON {}: {}", json_path.display(), e));
 
     // Convert target_arch string to TargetArch enum
     let arch: seccompiler::TargetArch = target_arch
@@ -332,7 +357,8 @@ fn compile_seccomp_filters() {
     let bpf_map = seccompiler::compile_from_json(reader, arch).unwrap_or_else(|e| {
         panic!(
             "Failed to compile seccomp filters from {}: {}",
-            json_path, e
+            json_path.display(),
+            e
         )
     });
 
@@ -368,7 +394,7 @@ fn compile_seccomp_filters() {
     );
 
     // Rerun if JSON changes
-    println!("cargo:rerun-if-changed={}", json_path);
+    println!("cargo:rerun-if-changed={}", json_path.display());
     println!("cargo:rerun-if-changed=resources/seccomp/");
 }
 
