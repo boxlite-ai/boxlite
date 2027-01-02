@@ -2235,6 +2235,7 @@ Activity does not require the optional logging ClickHouse instance.
 | `user.registration`                                 | `UserService.create`, through `recordOutcomes`                                                                                                                                                                     | requested, success, exception                               |
 | `user.login`                                        | `LoginEventRecorder`                                                                                                                                                                                               | success                                                     |
 | `org.active`                                        | `OrganizationActivityInterceptor`, best effort on a person's first request in an organization each UTC hour; a process exit or lost Redis acknowledgment after claiming the key can suppress the rest of that hour | success                                                     |
+| `org.balance_exhausted`, `org.balance_restored`     | `BoxBillingStateService`, when the blocked-organization list changes                                                                                                                                               | success                                                     |
 | `box.create`, `box.start`, `box.stop`, `box.delete` | `BoxService`, the auto-stop and auto-delete crons                                                                                                                                                                  | requested                                                   |
 | `box.create`, `box.start`, `box.stop`, `box.delete` | `JobStateHandler`, when the runner job finishes                                                                                                                                                                    | success, exception                                          |
 | `box.exec`, `box.file_upload`                       | `BoxliteProxyController`, for `POST …/exec` and `PUT …/files`                                                                                                                                                      | requested, then success or exception by the response status |
@@ -2242,6 +2243,13 @@ Activity does not require the optional logging ClickHouse instance.
 | `api_key.create`                                    | `ApiKeyService`, including platform bootstrap                                                                                                                                                                      | requested, success, exception                               |
 | `volume.create`, `volume.delete`                    | `VolumeService`, shared by REST and Dashboard                                                                                                                                                                      | requested, success, exception                               |
 | `box.open`                                          | Authenticated preview proxy through the last-activity endpoint                                                                                                                                                     | success (sampled anonymous presence)                        |
+
+`org.balance_exhausted` and `org.balance_restored` use the organization ID as `correlation.id` and carry no amount.
+
+- A balance of zero counts as restored, so the event does not prove a payment.
+- An organization whose balance cannot be read keeps its last state.
+- A crash or Redis timeout right after the list is saved can lose an event.
+- The first list ever saved records nothing. An organization already on it gets only the restored event.
 
 Volume success means the command entered the lifecycle queue, not that backing storage is ready or deleted.
 Force-deleting a missing or already-deleting volume is a no-op and emits no event. Mutation failures carry fixed
@@ -2608,7 +2616,7 @@ anonymous/platform distinct IDs with person profiles disabled; do not treat thos
 and time window. Registration has an organization only on success.
 
 For steps, select the fields above, group equal steps per minute, and request the UI limit plus one
-to report truncation. Include requested/exception outcomes plus successes for `org.active`, `box.open`,
+to report truncation. Include requested/exception outcomes plus successes for `org.active`, `org.balance_exhausted`, `org.balance_restored`, `box.open`,
 `user.login` and `user.registration`; ordinary success records confirm requests already listed.
 Only requested outcomes contribute to operation totals. Preview presence remains anonymous and sampled.
 
