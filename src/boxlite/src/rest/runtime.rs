@@ -722,6 +722,18 @@ impl RuntimeBackend for RestRuntime {
         }
     }
 
+    async fn get_details(
+        &self,
+        key: &str,
+        verify_proxy: bool,
+    ) -> BoxliteResult<Option<crate::BoxDetails>> {
+        match self.client.box_details(key, verify_proxy).await {
+            Ok(details) => Ok(Some(details)),
+            Err(BoxliteError::NotFound(_)) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
     async fn get_info(&self, id_or_name: &str) -> BoxliteResult<Option<BoxInfo>> {
         let path = format!("/boxes/{id_or_name}");
         match self.client.get::<BoxResponse>(&path).await {

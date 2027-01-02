@@ -75,6 +75,26 @@ pub(crate) trait RuntimeBackend: Send + Sync {
 
     async fn get_info(&self, id_or_name: &str) -> BoxliteResult<Option<BoxInfo>>;
 
+    async fn get_details(
+        &self,
+        key: &str,
+        verify_proxy: bool,
+    ) -> BoxliteResult<Option<crate::BoxDetails>> {
+        if verify_proxy {
+            return Err(super::outbound_proxy::requires_cloud());
+        }
+        Ok(self.get_info(key).await?.map(|info| crate::BoxDetails {
+            info,
+            binding: None,
+        }))
+    }
+
+    async fn remove_created_box(&self, _id: &crate::BoxID) -> BoxliteResult<()> {
+        Err(BoxliteError::Unsupported(
+            "exact local removal unavailable".into(),
+        ))
+    }
+
     async fn list_info(&self) -> BoxliteResult<Vec<BoxInfo>>;
 
     async fn exists(&self, id_or_name: &str) -> BoxliteResult<bool>;
@@ -125,6 +145,16 @@ pub(crate) trait BoxBackend: Send + Sync + Any {
 
     /// Return metadata for this box.
     async fn info(&self) -> BoxliteResult<BoxInfo>;
+
+    async fn details(&self, verify_proxy: bool) -> BoxliteResult<crate::BoxDetails> {
+        if verify_proxy {
+            return Err(super::outbound_proxy::requires_cloud());
+        }
+        Ok(crate::BoxDetails {
+            info: self.info().await?,
+            binding: None,
+        })
+    }
 
     async fn start(&self, limits: Option<crate::litebox::state::BootLimits>) -> BoxliteResult<()>;
 
@@ -292,10 +322,6 @@ pub(crate) trait BoxBackend: Send + Sync + Any {
 #[async_trait]
 pub(crate) trait BoxNetworkBackend: Send + Sync {
     async fn set_managed_proxy(&self, _proxy: Option<&str>) -> BoxliteResult<crate::ProxyMutation> {
-        Err(super::outbound_proxy::requires_cloud())
-    }
-
-    async fn managed_proxy_status(&self) -> BoxliteResult<crate::ManagedProxyStatus> {
         Err(super::outbound_proxy::requires_cloud())
     }
 

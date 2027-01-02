@@ -27,13 +27,39 @@ pub(super) fn read_error(status: StatusCode) -> BoxliteError {
     }
 }
 
+// Serde's derived structs also accept positional arrays. A receipt needs
+// named fields, including when the echoed value is explicitly null.
+pub(super) struct Named<T>(pub(super) T);
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for Named<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(input: D) -> Result<Self, D::Error> {
+        struct NamedFields<T>(std::marker::PhantomData<T>);
+        impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for NamedFields<T> {
+            type Value = Named<T>;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a JSON object with named fields")
+            }
+
+            fn visit_map<M: serde::de::MapAccess<'de>>(
+                self,
+                map: M,
+            ) -> Result<Self::Value, M::Error> {
+                T::deserialize(serde::de::value::MapAccessDeserializer::new(map)).map(Named)
+            }
+        }
+        input.deserialize_map(NamedFields(std::marker::PhantomData))
+    }
+}
+
 pub(super) async fn public_json<T: DeserializeOwned>(response: Response) -> BoxliteResult<T> {
     if !response.status().is_success() {
         return Err(read_error(response.status()));
     }
     response
-        .json()
+        .json::<Named<T>>()
         .await
+        .map(|Named(value)| value)
         .map_err(|_| BoxliteError::Network("invalid Cloud outbound proxy response".into()))
 }
 
@@ -91,7 +117,7 @@ impl OutboundProxyBackend for ApiClient {
     async fn list(&self) -> BoxliteResult<Vec<OutboundProxy>> {
         #[derive(Deserialize)]
         struct Registry {
-            proxies: Vec<OutboundProxy>,
+            proxies: Vec<Named<OutboundProxy>>,
         }
         self.require_registry_https()?;
         self.require_managed_proxy().await?;
@@ -105,7 +131,7 @@ impl OutboundProxyBackend for ApiClient {
         registry
             .proxies
             .into_iter()
-            .map(public_registration)
+            .map(|Named(entry)| public_registration(entry))
             .collect()
     }
 
@@ -250,6 +276,83 @@ fn binding_evidence(
     }
 }
 
+// Value alone silently keeps the last duplicate key. Check the objects that
+// carry identity and binding evidence before projecting them into typed views.
+struct Receipt(serde_json::Value);
+
+impl<'de> Deserialize<'de> for Receipt {
+    fn deserialize<D: serde::Deserializer<'de>>(input: D) -> Result<Self, D::Error> {
+        struct Object;
+        impl<'de> serde::de::Visitor<'de> for Object {
+            type Value = Receipt;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a Box or outbound response object")
+            }
+
+            fn visit_map<M: serde::de::MapAccess<'de>>(
+                self,
+                mut map: M,
+            ) -> Result<Receipt, M::Error> {
+                let mut fields = serde_json::Map::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    if fields.contains_key(&key) {
+                        return Err(serde::de::Error::custom("ambiguous Box receipt"));
+                    }
+                    let value = if matches!(key.as_str(), "network" | "outbound") {
+                        map.next_value::<Option<Receipt>>()?
+                            .map(|r| r.0)
+                            .unwrap_or_default()
+                    } else {
+                        map.next_value()?
+                    };
+                    // A Serde unit enum also accepts {"variant":null}. Only
+                    // string literals constitute routing evidence on the wire.
+                    let valid = match key.as_str() {
+                        "mode" => matches!(value.as_str(), Some("enabled" | "disabled")),
+                        "udp" => matches!(value.as_str(), Some("blocked" | "proxy")),
+                        _ => true,
+                    };
+                    if !valid {
+                        return Err(serde::de::Error::custom("invalid network mode"));
+                    }
+                    fields.insert(key, value);
+                }
+                Ok(Receipt(fields.into()))
+            }
+        }
+        input.deserialize_map(Object)
+    }
+}
+
+// Keep the binding and the ordinary Box schema on the same response.
+// Decode both inside the transport so each keeps its own diagnostic policy.
+#[derive(Deserialize)]
+#[serde(try_from = "Receipt")]
+struct InspectedBox {
+    response: BoxResponse,
+    outbound: Option<serde_json::Value>,
+}
+
+impl TryFrom<Receipt> for InspectedBox {
+    type Error = serde_json::Error;
+
+    fn try_from(Receipt(value): Receipt) -> Result<Self, Self::Error> {
+        let outbound = value.pointer("/network/outbound").cloned();
+        Ok(Self {
+            response: serde_json::from_value(value)?,
+            outbound,
+        })
+    }
+}
+
+fn details_path(key: &str) -> BoxliteResult<String> {
+    if matches!(key, "" | "." | "..") || key.contains('\0') {
+        return Err(BoxliteError::InvalidArgument("invalid Box selector".into()));
+    }
+    Ok(format!("/boxes/{}", urlencoding::encode(key)))
+}
+
 impl ApiClient {
     pub(super) async fn replace_managed_policy(
         &self,
@@ -268,7 +371,7 @@ impl ApiClient {
             .send()
             .await
             .map_err(|_| BoxliteError::Network("outbound update unconfirmed".into()))?;
-        let applied: serde_json::Value = public_json(response).await?;
+        let Receipt(applied) = public_json(response).await?;
         // Omission on PUT protects existing denials. The server echoes
         // the strict marker when it accepts a port or IPv6 rule.
         let trimmed = |rules: &[String]| {
@@ -308,58 +411,91 @@ impl ApiClient {
         };
         let status = response.status().as_u16();
         // Missing is not null. Older peers can return only the rule fields.
-        #[derive(Deserialize)]
-        struct Applied {
-            #[serde(rename = "mode")]
-            _mode: crate::NetworkMode,
-            #[serde(deserialize_with = "Option::deserialize")]
-            proxy: Option<String>,
-        }
-        let state = match response.json::<Applied>().await {
-            Ok(applied) if applied.proxy.as_deref() == proxy => ProxyMutationState::Accepted,
+        let state = match response.json::<Receipt>().await {
+            Ok(Receipt(applied))
+                if applied.get("mode").is_some()
+                    && applied.get("proxy") == Some(&serde_json::json!(proxy)) =>
+            {
+                ProxyMutationState::Accepted
+            }
             _ => ProxyMutationState::Unknown,
         };
         Ok(ProxyMutation::new(state, Some(status)))
+    }
+
+    async fn read_managed_box<T: DeserializeOwned>(&self, key: &str) -> BoxliteResult<T> {
+        let response = self
+            .managed_request(Method::GET, &details_path(key)?)
+            .await?
+            .send()
+            .await
+            .map_err(|_| BoxliteError::Network("Box details unavailable".into()))?;
+        public_json(response).await
     }
 
     async fn read_managed_outbound(&self, id: &str) -> BoxliteResult<serde_json::Value> {
         #[derive(Deserialize)]
         struct Details {
             box_id: String,
-            network: Network,
+            network: Named<Network>,
         }
         #[derive(Deserialize)]
         struct Network {
-            outbound: serde_json::Value,
+            outbound: Receipt,
         }
-        let response = self
-            .managed_request(Method::GET, &format!("/boxes/{id}"))
-            .await?
-            .send()
-            .await
-            .map_err(|_| BoxliteError::Network("Box details unavailable".into()))?;
-        let details: Details = public_json(response).await?;
+        let details: Details = self.read_managed_box(id).await?;
         if details.box_id != id {
             return Err(BoxliteError::Network("invalid Box binding".into()));
         }
-        Ok(details.network.outbound)
+        let Named(network) = details.network;
+        Ok(network.outbound.0)
     }
 
-    pub(super) async fn read_managed_proxy_status(
+    pub(super) async fn box_details(
         &self,
-        id: &str,
-    ) -> BoxliteResult<crate::ManagedProxyStatus> {
-        let binding: crate::ManagedProxyStatus =
-            serde_json::from_value(self.read_managed_outbound(id).await?)
-                .map_err(|_| BoxliteError::Network("invalid Box binding".into()))?;
-        if binding
-            .proxy
-            .as_deref()
-            .is_some_and(|s| proxy_name(s).is_err())
+        key: &str,
+        verify_proxy: bool,
+    ) -> BoxliteResult<crate::BoxDetails> {
+        let InspectedBox { response, outbound } = if verify_proxy {
+            self.require_managed_proxy().await?;
+            self.read_managed_box(key).await?
+        } else {
+            self.get(&details_path(key)?).await?
+        };
+        let invalid = || BoxliteError::Network("invalid Box binding".into());
+        let outbound = outbound.as_ref();
+        let binding = if verify_proxy
+            || outbound.is_some_and(|v| v.get("proxy").is_some() || v.get("udp").is_some())
         {
-            return Err(BoxliteError::Network("invalid Box binding".into()));
+            let data = outbound.filter(|v| v.is_object()).ok_or_else(invalid)?;
+            let status: crate::ManagedProxyStatus =
+                serde_json::from_value(data.clone()).map_err(|_| invalid())?;
+            if data.get("proxy").is_some_and(serde_json::Value::is_null)
+                || status
+                    .proxy
+                    .as_deref()
+                    .is_some_and(|s| proxy_name(s).is_err())
+                || (data.get("udp").is_some() && (status.udp.is_none() || status.proxy.is_none()))
+            {
+                return Err(invalid());
+            }
+            Some(status)
+        } else {
+            None
+        };
+        if binding.is_some() && response.box_id != key && response.name.as_deref() != Some(key) {
+            return Err(invalid());
         }
-        Ok(binding)
+        Ok(crate::BoxDetails {
+            info: response.to_box_info().map_err(|err| {
+                if verify_proxy || binding.is_some() {
+                    invalid()
+                } else {
+                    err
+                }
+            })?,
+            binding,
+        })
     }
 
     pub(super) async fn create_managed_box(
@@ -383,17 +519,36 @@ impl ApiClient {
             source: BoxliteError::Network("Cloud create acknowledgement unavailable".into()),
         })?;
         let status = response.status();
-        let evidence: serde_json::Value = response.json().await.unwrap_or_default();
+        // A timeout may identify an admitted Box even if its network fields
+        // are unusable. Read identity independently, rejecting duplicate IDs.
+        #[derive(Deserialize)]
+        struct CreateIds {
+            box_id: Option<serde_json::Value>,
+            #[serde(rename = "boxId")]
+            error_id: Option<serde_json::Value>,
+        }
+        let invalid = |box_id| ManagedCreateError {
+            admission: ManagedCreateAdmission::Unknown,
+            http_status: Some(status.as_u16()),
+            box_id,
+            source: BoxliteError::Network("invalid Cloud create acknowledgement".into()),
+        };
+        let body = response.bytes().await.map_err(|_| invalid(None))?;
+        let Named(ids): Named<CreateIds> =
+            serde_json::from_slice(&body).map_err(|_| invalid(None))?;
         let fields = if status.is_success() {
-            ["box_id", "boxId"]
+            [ids.box_id, ids.error_id]
         } else {
-            ["boxId", "box_id"]
+            [ids.error_id, ids.box_id]
         };
         let box_id = fields
-            .into_iter()
-            .filter_map(|field| evidence.get(field).and_then(serde_json::Value::as_str))
+            .iter()
+            .flatten()
+            .filter_map(serde_json::Value::as_str)
             .find_map(BoxID::parse);
         let (admission, source) = if status.is_success() {
+            let Receipt(evidence) =
+                serde_json::from_slice(&body).map_err(|_| invalid(box_id.clone()))?;
             // The startup waiter can return a Box without joined proxy metadata.
             // Verify that case on the authorized detail route, never by repeating create.
             let binding = binding_evidence(evidence.pointer("/network/outbound"), proxy, udp);

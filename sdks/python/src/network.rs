@@ -165,36 +165,6 @@ pub(crate) struct PyBoxConnection {
 
 #[pymethods]
 impl PyNetworkHandle {
-    #[pyo3(signature = (name))]
-    fn set_managed_proxy<'py>(
-        &self,
-        py: Python<'py>,
-        name: Option<String>,
-    ) -> PyResult<Bound<'py, PyAny>> {
-        let handle = Arc::clone(&self.handle);
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            crate::outbound_proxy::public_value(
-                handle
-                    .network()
-                    .set_managed_proxy(name.as_deref())
-                    .await
-                    .map_err(map_err)?,
-            )
-        })
-    }
-
-    fn managed_proxy_status<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let handle = Arc::clone(&self.handle);
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            crate::outbound_proxy::public_value(
-                handle
-                    .network()
-                    .managed_proxy_status()
-                    .await
-                    .map_err(map_err)?,
-            )
-        })
-    }
     fn update_inbound<'py>(
         &self,
         py: Python<'py>,
@@ -214,13 +184,34 @@ impl PyNetworkHandle {
         })
     }
 
-    #[pyo3(signature = (spec, *, udp=None))]
+    #[pyo3(signature = (spec=None, *, udp=None, **kwargs))]
     fn update_outbound<'py>(
         &self,
         py: Python<'py>,
-        spec: PyRef<'_, PyOutboundNetworkSpec>,
+        spec: Option<PyRef<'_, PyOutboundNetworkSpec>>,
         udp: Option<&str>,
+        kwargs: Option<&Bound<'py, pyo3::types::PyDict>>,
     ) -> PyResult<Bound<'py, PyAny>> {
+        if let Some(name) = crate::outbound_proxy::selection(kwargs)? {
+            if spec.is_some() || udp.is_some() {
+                return Err(pyo3::exceptions::PyTypeError::new_err(
+                    "pass proxy separately from rules and UDP",
+                ));
+            }
+            let handle = Arc::clone(&self.handle);
+            return pyo3_async_runtimes::tokio::future_into_py(py, async move {
+                crate::outbound_proxy::public_value(
+                    handle
+                        .network()
+                        .set_managed_proxy(name.as_deref())
+                        .await
+                        .map_err(map_err)?,
+                )
+            });
+        }
+        let spec = spec.ok_or_else(|| {
+            pyo3::exceptions::PyTypeError::new_err("expected an outbound spec or proxy")
+        })?;
         let udp = udp.map(str::parse).transpose().map_err(map_err)?;
         let config = OutboundNetworkConfig {
             deny_net: spec.deny_net.clone(),

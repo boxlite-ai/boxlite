@@ -49,17 +49,6 @@ func (n *Network) UpdateOutboundWithUDP(ctx context.Context, spec OutboundNetwor
 }
 
 func (n *Network) setPolicy(ctx context.Context, mode NetworkMode, rules, denies []string, inbound bool, udp *OutboundUDPMode) error {
-	if n == nil {
-		return ErrRuntimeClosed
-	}
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	if n.handle == nil {
-		return ErrRuntimeClosed
-	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
 	if rules == nil {
 		rules = []string{}
 	}
@@ -74,6 +63,20 @@ func (n *Network) setPolicy(ctx context.Context, mode NetworkMode, rules, denies
 		UDP      *OutboundUDPMode `json:"udp,omitempty"`
 	}{mode, rules, denyNet, udp})
 	if err != nil {
+		return err
+	}
+	return n.sendPolicy(ctx, body, inbound)
+}
+func (n *Network) sendPolicy(ctx context.Context, body []byte, inbound bool) error {
+	if n == nil {
+		return ErrRuntimeClosed
+	}
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.handle == nil {
+		return ErrRuntimeClosed
+	}
+	if err := ctx.Err(); err != nil {
 		return err
 	}
 	encoded := C.CString(string(body))

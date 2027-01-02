@@ -129,8 +129,12 @@ impl JsBox {
 
     /// Get box metadata.
     #[napi]
-    pub async fn info(&self) -> Result<JsBoxInfo> {
-        let info = self.handle.info().await.map_err(map_err)?;
+    pub async fn info(&self, verify_proxy: Option<bool>) -> Result<JsBoxInfo> {
+        let info = self
+            .handle
+            .details(verify_proxy.unwrap_or(false))
+            .await
+            .map_err(map_err)?;
         Ok(JsBoxInfo::from(info))
     }
 

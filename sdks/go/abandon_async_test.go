@@ -56,6 +56,40 @@ func TestAbandonAsync_RunsCleanupOnSuccess(t *testing.T) {
 	expectAlreadyDeleted(t, h)
 }
 
+func TestAbandonAsync_ReceivesClaimedPayloadAfterClose(t *testing.T) {
+	// Exercise both select orders when Close and delivery become ready together.
+	for i := 0; i < 32; i++ {
+		checkClaimedDelivery(t)
+	}
+}
+
+func checkClaimedDelivery(t *testing.T) {
+	t.Helper()
+	ch := make(chan handleResult[int])
+	h := registerHandleForDispatch(cgo.NewHandle(ch))
+	if !claimHandleForDispatch(h) {
+		t.Fatal("callback could not claim the pending handle")
+	}
+	defer h.Delete()
+	closing := make(chan struct{})
+	close(closing)
+	disposed := make(chan int, 1)
+	abandonAsync(ch, h, closing, func(v int) { disposed <- v })
+	select {
+	case ch <- handleResult[int]{value: 42}:
+	case <-time.After(time.Second):
+		t.Fatal("Close stranded the callback after it claimed the handle")
+	}
+	select {
+	case value := <-disposed:
+		if value != 42 {
+			t.Fatalf("disposed payload %d, want 42", value)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("callback payload was not released")
+	}
+}
+
 func TestAbandonAsync_SkipsCleanupOnError(t *testing.T) {
 	ch := make(chan handleResult[int], 1)
 	h := registerHandleForDispatch(cgo.NewHandle(ch))

@@ -547,6 +547,44 @@ sequenceDiagram
     end
 ```
 
+## SDK proxy selection
+
+Use an organization registration name when creating a Cloud Box with outbound
+networking enabled. For example, Python and Node request UDP forwarding through
+the same registration in a single creation request.
+
+```python
+box = await runtime.create(options, proxy="office", udp="proxy")
+await box.network.update_outbound(proxy=None)
+```
+
+```ts
+const box = await runtime.create({ image: "alpine", proxy: "office", udp: "proxy" });
+await box.network.updateOutbound({ proxy: null });
+```
+
+Omitting the proxy preserves the ordinary create path. Explicit null selects
+managed creation without a binding.
+
+Supplying UDP requires a name. Use
+`blocked` to keep non-DNS datagrams off the proxy.
+
+A timeout can carry a Box ID. Check admission and inspect that ID before
+retrying. Rust uses `create_with_proxy_preference`, Python raises
+`ManagedCreateError` and Node rejects with an Error carrying `admission`,
+`httpStatus` and `boxId` when available.
+
+Ordinary inspection reads the binding when present. To distinguish a missing
+capability from an unbound Box, request `box.info(verify_proxy=True)` in async
+Python or `box.info(true)` in Node.
+
+The SDK checks server capabilities first
+and reads the Box once. Only a separate binding update can unbind the Box.
+
+Use the matching native module for Python and Node. For memory ownership and
+cancellation see the [C](../../../sdks/c/README.md#organization-outbound-proxies)
+and [Go](../../../sdks/go/README.md#organization-outbound-proxies) examples.
+
 ## Organization proxy storage
 
 Each organization proxy has a stable registration ID and one current endpoint.

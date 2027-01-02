@@ -411,11 +411,6 @@ impl NetworkHandle {
         self.network_backend.set_managed_proxy(proxy).await
     }
 
-    /// Read the saved proxy name from the Cloud Box details.
-    pub async fn managed_proxy_status(&self) -> BoxliteResult<crate::ManagedProxyStatus> {
-        self.network_backend.managed_proxy_status().await
-    }
-
     /// Replace rules and UDP preference on a proxy-bound Cloud Box.
     pub async fn update_outbound_with_udp(
         &self,

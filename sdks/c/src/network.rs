@@ -57,7 +57,13 @@ unsafe fn parse_policy<T: serde::de::DeserializeOwned>(
     if json.is_null() {
         return Err(null_pointer_error("policy_json"));
     }
-    serde_json::from_slice(unsafe { CStr::from_ptr(json) }.to_bytes())
+    let bytes = unsafe { CStr::from_ptr(json) }.to_bytes();
+    if !bytes.trim_ascii_start().starts_with(b"{") {
+        return Err(BoxliteError::InvalidArgument(
+            "expected a network policy object".into(),
+        ));
+    }
+    serde_json::from_slice(bytes)
         .map_err(|error| BoxliteError::InvalidArgument(format!("invalid network policy: {error}")))
 }
 
@@ -132,13 +138,40 @@ pub unsafe extern "C" fn boxlite_network_update_inbound(
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct OutboundUpdate {
+    #[serde(deserialize_with = "string_enum")]
     mode: boxlite::NetworkMode,
     #[serde(default)]
     allow_net: Vec<String>,
     #[serde(default, deserialize_with = "present")]
     deny_net: Option<Vec<String>>,
-    #[serde(default, deserialize_with = "present")]
+    #[serde(default, deserialize_with = "present_udp")]
     udp: Option<boxlite::OutboundUdpMode>,
+}
+
+// Require a JSON string before applying the existing enum's spelling rules.
+fn string_enum<'de, D, T>(de: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::Deserialize<'de>,
+{
+    let value = <String as serde::Deserialize>::deserialize(de)?;
+    T::deserialize(serde::de::value::StringDeserializer::new(value))
+}
+
+fn present_udp<'de, D: serde::Deserializer<'de>>(
+    de: D,
+) -> Result<Option<boxlite::OutboundUdpMode>, D::Error> {
+    string_enum(de).map(Some)
+}
+
+#[derive(serde::Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum OutboundRequest {
+    Binding {
+        #[serde(deserialize_with = "serde::Deserialize::deserialize")]
+        proxy: Option<String>,
+    },
+    Rules(OutboundUpdate),
 }
 
 fn present<'de, D: serde::Deserializer<'de>, T: serde::Deserialize<'de>>(
@@ -147,6 +180,8 @@ fn present<'de, D: serde::Deserializer<'de>, T: serde::Deserialize<'de>>(
     T::deserialize(de).map(Some)
 }
 
+/// Send {"proxy":"office"} or {"proxy":null} alone to bind or unbind.
+/// Unconfirmed writes return a proxy_binding JSON error with state and HTTP status.
 /// Replace outbound policy from {"mode":"enabled","allow_net":["example.com"]}.
 /// An empty allowlist removes only the allowlist restriction. Include active
 /// denials in deny_net or pass deny_net: [] to clear them explicitly.
@@ -160,7 +195,26 @@ pub unsafe extern "C" fn boxlite_network_update_outbound(
 ) -> BoxliteErrorCode {
     let result = (|| {
         let network = unsafe { network.as_ref() }.ok_or_else(|| null_pointer_error("network"))?;
-        let update: OutboundUpdate = unsafe { parse_policy(policy_json) }?;
+        let update = match unsafe { parse_policy(policy_json) }? {
+            OutboundRequest::Rules(update) => update,
+            OutboundRequest::Binding { proxy } => {
+                crate::util::ensure_runtime_live(&network.liveness, "update proxy")?;
+                let outcome = network
+                    .tokio_rt
+                    .block_on(network.handle.set_managed_proxy(proxy.as_deref()))?;
+                if !outcome.is_accepted() {
+                    let message = serde_json::json!({"kind":"proxy_binding","state":outcome.state,"http_status":outcome.http_status});
+                    if let Some(err) = unsafe { out_error.as_mut() } {
+                        err.code = BoxliteErrorCode::Network;
+                        err.message = CString::new(message.to_string())
+                            .expect("JSON escapes NUL")
+                            .into_raw();
+                    }
+                    return Ok(false);
+                }
+                return Ok(true);
+            }
+        };
         let policy = OutboundNetworkConfig {
             mode: update.mode,
             allow_net: update.allow_net,
@@ -174,8 +228,12 @@ pub unsafe extern "C" fn boxlite_network_update_outbound(
                 .tokio_rt
                 .block_on(network.handle.update_outbound(policy)),
         }
+        .map(|()| true)
     })();
-    policy_result(result, out_error)
+    match result {
+        Ok(false) => BoxliteErrorCode::Network,
+        other => policy_result(other.map(|_| ()), out_error),
+    }
 }
 
 /// Opaque long-lived listener handle.

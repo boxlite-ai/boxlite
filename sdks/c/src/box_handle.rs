@@ -195,11 +195,27 @@ unsafe fn create_box(
             return BoxliteErrorCode::InvalidArgument;
         }
 
+        if let Some(selection) = &(*opts).proxy {
+            if selection.is_err() || key.is_some() {
+                write_error(
+                    out_error,
+                    BoxliteError::InvalidArgument("invalid proxy selection for create".into()),
+                );
+                return BoxliteErrorCode::InvalidArgument;
+            }
+            if let Err(e) =
+                crate::util::ensure_runtime_live(&(*runtime).liveness, "create with proxy")
+            {
+                write_error(out_error, e);
+                return BoxliteErrorCode::Stopped;
+            }
+        }
+
         // Security is applied to the options object directly by the
         // enable/disable setters (two-state, nothing to validate), so there is
         // no deferred preset to resolve here.
         let runtime_ref = &*runtime;
-        let opts_handle = Box::from_raw(opts);
+        let mut opts_handle = Box::from_raw(opts);
         let runtime_clone = runtime_ref.runtime.clone();
         let tokio_rt = runtime_ref.tokio_rt.clone();
         let queue = runtime_ref.queue.clone();
@@ -208,6 +224,30 @@ unsafe fn create_box(
         let task_tokio_rt = tokio_rt.clone();
         let task_queue = queue.clone();
 
+        let own = move |handle: LiteBox| {
+            let box_id = handle.id().clone();
+            crate::event_queue::OwnedFfiPtr::new(Box::new(BoxHandle {
+                handle: Arc::new(handle),
+                box_id,
+                tokio_rt: task_tokio_rt,
+                queue: task_queue,
+                liveness,
+            }))
+        };
+        if let Some(Ok(selection)) = opts_handle.proxy.take() {
+            spawn_managed_create(&tokio_rt, queue, cb, user_data_addr, async move {
+                runtime_clone
+                    .create_with_proxy_preference(
+                        opts_handle.options,
+                        opts_handle.name,
+                        selection.name.as_deref(),
+                        selection.udp,
+                    )
+                    .await
+                    .map(own)
+            });
+            return BoxliteErrorCode::Ok;
+        }
         spawn_box_op(
             &tokio_rt,
             queue,
@@ -225,17 +265,7 @@ unsafe fn create_box(
                             .await
                     }
                 }
-                .map(|handle| {
-                    let box_id = handle.id().clone();
-                    let boxed = Box::new(BoxHandle {
-                        handle: Arc::new(handle),
-                        box_id,
-                        tokio_rt: task_tokio_rt,
-                        queue: task_queue,
-                        liveness,
-                    });
-                    crate::event_queue::OwnedFfiPtr::new(boxed)
-                })
+                .map(own)
             },
             move |result| RuntimeEvent::CreateBox {
                 cb,
@@ -263,6 +293,13 @@ unsafe fn get_or_create_box(
         }
         if opts.is_null() {
             write_error(out_error, null_pointer_error("opts"));
+            return BoxliteErrorCode::InvalidArgument;
+        }
+        if (*opts).proxy.is_some() {
+            write_error(
+                out_error,
+                BoxliteError::InvalidArgument("proxy selection requires create".into()),
+            );
             return BoxliteErrorCode::InvalidArgument;
         }
         let cb = crate::unwrap_cb_or_return!(cb, out_error);
@@ -453,6 +490,39 @@ unsafe fn remove_box(
     }
 }
 
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn boxlite_internal_go_remove_created(
+    runtime: *mut CBoxliteRuntime,
+    handle: *mut CBoxHandle,
+    cb: CBoxRemoveBoxCb,
+    user_data: *mut c_void,
+    out_error: *mut FFIError,
+) -> BoxliteErrorCode {
+    let (Some(runtime), Some(handle)) = (unsafe { runtime.as_ref() }, unsafe { handle.as_ref() })
+    else {
+        return BoxliteErrorCode::InvalidArgument;
+    };
+    let cb = crate::unwrap_cb_or_return!(cb, out_error);
+    if !Arc::ptr_eq(&runtime.liveness, &handle.liveness) || !runtime.liveness.is_alive() {
+        return BoxliteErrorCode::Stopped;
+    }
+    let id = handle.box_id.clone();
+    let rt = runtime.runtime.clone();
+    let user_data = user_data as usize;
+    spawn_box_op(
+        &runtime.tokio_rt,
+        runtime.queue.clone(),
+        "remove created",
+        async move { rt.remove_created_box(&id).await },
+        move |result| RuntimeEvent::RemoveBox {
+            cb,
+            user_data,
+            result,
+        },
+    );
+    BoxliteErrorCode::Ok
+}
+
 unsafe fn start_box(
     handle: *mut BoxHandle,
     limits: Option<(u8, u32)>,
@@ -515,6 +585,42 @@ unsafe fn box_free(handle: *mut BoxHandle) {
             drop(Box::from_raw(handle));
         }
     }
+}
+
+// Managed failures must never pass a peer's panic payload to the generic logger.
+pub(crate) fn spawn_managed_create(
+    tokio_rt: &TokioRuntime,
+    queue: Arc<EventQueue>,
+    cb: crate::event_queue::CBoxCreateBoxFn,
+    user_data: usize,
+    create: impl Future<
+        Output = Result<crate::event_queue::OwnedFfiPtr<CBoxHandle>, boxlite::ManagedCreateError>,
+    > + Send
+    + 'static,
+) {
+    spawn_box_op(
+        tokio_rt,
+        queue,
+        "create",
+        async move {
+            AssertUnwindSafe(create)
+                .catch_unwind()
+                .await
+                .map_err(|_| BoxliteError::Internal("managed creation interrupted".into()))
+        },
+        move |result| RuntimeEvent::ManagedCreate {
+            cb,
+            user_data,
+            result: result.unwrap_or_else(|source| {
+                Err(boxlite::ManagedCreateError {
+                    admission: boxlite::ManagedCreateAdmission::Unknown,
+                    http_status: None,
+                    box_id: None,
+                    source,
+                })
+            }),
+        },
+    );
 }
 
 fn panic_message(payload: Box<dyn Any + Send>) -> String {

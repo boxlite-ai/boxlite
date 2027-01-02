@@ -669,6 +669,30 @@ unsafe fn dispatch_event(event: RuntimeEvent) {
                 user_data,
                 exit_code,
             } => cb(exit_code, user_data as *mut c_void),
+            RuntimeEvent::ManagedCreate {
+                cb,
+                user_data,
+                result,
+            } => match result {
+                Ok(handle) => dispatch_handle_event(Ok(handle), user_data, cb),
+                Err(e) => {
+                    let message = serde_json::json!({
+                        "kind": "proxy_create",
+                        "admission": e.admission,
+                        "box_id": e.box_id.as_ref().map(|id| id.as_str()),
+                        "http_status": e.http_status,
+                        "detail": "managed Box creation failed"
+                    });
+                    let mut err = FFIError {
+                        code: error_to_code(&e.source),
+                        message: CString::new(message.to_string())
+                            .expect("JSON escapes NUL")
+                            .into_raw(),
+                    };
+                    cb(ptr::null_mut(), &mut err, user_data as *mut c_void);
+                    crate::boxlite_error_free(&mut err);
+                }
+            },
             RuntimeEvent::CreateBox {
                 cb,
                 user_data,
@@ -815,10 +839,22 @@ unsafe fn dispatch_event(event: RuntimeEvent) {
                 result,
             } => dispatch_handle_event::<crate::ssh::CSshStatus>(result, user_data, cb),
             RuntimeEvent::Info {
+                liveness,
                 cb,
                 user_data,
                 result,
-            } => dispatch_handle_event::<crate::CBoxInfo>(result, user_data, cb),
+            } => {
+                if !liveness.is_alive()
+                    && let Ok(owned) = result
+                {
+                    let info = owned.take();
+                    (*info).hide_binding();
+                    let mut err = FFIError::default();
+                    cb(info, &mut err, user_data as *mut c_void);
+                } else {
+                    dispatch_handle_event::<crate::CBoxInfo>(result, user_data, cb)
+                }
+            }
             RuntimeEvent::InfoList {
                 cb,
                 user_data,
@@ -1035,6 +1071,56 @@ mod tests {
     use super::*;
     use std::ffi::CString;
     use std::ptr;
+
+    #[test]
+    fn managed_create_panic_reports_unknown_without_peer_text() {
+        extern "C" fn callback(
+            handle: *mut crate::CBoxHandle,
+            err: *mut FFIError,
+            data: *mut c_void,
+        ) {
+            if handle.is_null() && !err.is_null() {
+                unsafe {
+                    *data.cast::<String>() = std::ffi::CStr::from_ptr((*err).message)
+                        .to_string_lossy()
+                        .into_owned();
+                }
+            }
+        }
+        let mut message = String::new();
+        let rt = create_tokio_runtime().unwrap();
+        let queue = Arc::new(EventQueue::new());
+        crate::box_handle::spawn_managed_create(
+            &rt,
+            Arc::clone(&queue),
+            callback,
+            ptr::addr_of_mut!(message) as usize,
+            async { panic!("sensitive-peer-sentinel") },
+        );
+        let (mut events, _) = queue
+            .cv
+            .wait_timeout_while(
+                queue.inner.lock().unwrap(),
+                std::time::Duration::from_secs(5),
+                |events| events.is_empty(),
+            )
+            .unwrap();
+        let event = events.pop_front().expect("missing managed completion");
+        assert!(events.is_empty());
+        drop(events);
+        let RuntimeEvent::ManagedCreate {
+            result: Err(error), ..
+        } = &event
+        else {
+            panic!("expected a failed managed create")
+        };
+        assert!(!error.source.to_string().contains("sensitive-peer-sentinel"));
+        unsafe { dispatch_event(event) };
+        assert!(!message.contains("sensitive-peer-sentinel"));
+        let receipt: serde_json::Value = serde_json::from_str(&message).unwrap();
+        assert_eq!(receipt["admission"], "unknown");
+        assert!(receipt["box_id"].is_null());
+    }
 
     fn registry(host: *const c_char) -> BoxliteImageRegistry {
         BoxliteImageRegistry {

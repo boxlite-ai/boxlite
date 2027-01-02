@@ -244,6 +244,7 @@ type createSecret struct {
 }
 
 type boxConfig struct {
+	proxy              *proxySelection
 	checkpointSet      bool
 	checkpointOverride bool
 	name               string
@@ -898,6 +899,12 @@ func buildCOptions(image string, cfg *boxConfig) (*C.CBoxliteOptions, error) {
 		cArgs, argc := toCStringArray(cfg.cmd)
 		C.boxlite_options_set_cmd(cOpts, cArgs, C.int(argc))
 		freeCStringArray(cArgs, argc)
+	}
+	if cfg.proxy != nil {
+		if err := cfg.proxy.apply(cOpts); err != nil {
+			C.boxlite_options_free(cOpts)
+			return nil, err
+		}
 	}
 	return cOpts, nil
 }

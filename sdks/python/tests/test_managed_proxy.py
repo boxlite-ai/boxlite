@@ -73,7 +73,7 @@ def managed_cloud():
         def do_PUT(self):
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             writes.append((self.path, body))
-            self.reply(200, body)
+            self.reply(200, {"mode": "enabled", **body})
 
         def log_message(self, *args):
             pass
@@ -129,9 +129,7 @@ async def test_managed_proxy_async_create_keeps_admitted_box(managed_cloud):
     runtime = boxlite.Boxlite.rest(rest)
     try:
         with pytest.raises(ManagedCreateError) as failed:
-            await runtime.create_with_outbound_proxy(
-                boxlite.BoxOptions(image="alpine"), "outbound"
-            )
+            await runtime.create(boxlite.BoxOptions(image="alpine"), proxy="outbound")
         assert (
             failed.value.admission,
             failed.value.http_status,
@@ -139,8 +137,8 @@ async def test_managed_proxy_async_create_keeps_admitted_box(managed_cloud):
         ) == ("admitted", 408, "existing-box")
         assert writes == [("/v1/boxes", "outbound", "omitted")]
         with pytest.raises(ManagedCreateError):
-            await runtime.create_with_outbound_proxy(
-                boxlite.BoxOptions(image="alpine"), "outbound", udp="proxy"
+            await runtime.create(
+                boxlite.BoxOptions(image="alpine"), proxy="outbound", udp="proxy"
             )
         assert writes[-1] == ("/v1/boxes", "outbound", "proxy")
     finally:
@@ -150,7 +148,7 @@ async def test_managed_proxy_async_create_keeps_admitted_box(managed_cloud):
 def test_managed_proxy_sync_create_omits_unset_proxy(managed_cloud):
     rest, writes = managed_cloud
     with SyncBoxlite.rest(rest) as runtime, pytest.raises(ManagedCreateError) as failed:
-        runtime.create_with_outbound_proxy(boxlite.BoxOptions(image="alpine"), None)
+        runtime.create(boxlite.BoxOptions(image="alpine"), proxy=None)
     assert failed.value.box_id == "existing-box"
     assert writes == [("/v1/boxes", "omitted", "omitted")]
 
@@ -160,9 +158,9 @@ def test_managed_proxy_sync_udp_requires_proxy(managed_cloud):
     options = boxlite.BoxOptions(image="alpine")
     with SyncBoxlite.rest(rest) as runtime:
         with pytest.raises(ManagedCreateError, match="requires"):
-            runtime.create_with_outbound_proxy(options, None, udp="proxy")
+            runtime.create(options, proxy=None, udp="proxy")
         with pytest.raises(ManagedCreateError):
-            runtime.create_with_outbound_proxy(options, "office", udp="blocked")
+            runtime.create(options, proxy="office", udp="blocked")
     assert writes == [("/v1/boxes", "office", "blocked")]
 
 
@@ -172,10 +170,16 @@ def test_managed_proxy_udp_only_changes_with_rules(managed_cloud):
         network = runtime.get("office-box").network
         assert network.managed_proxy_status() == {"proxy": "office", "udp": "blocked"}
         rules = boxlite.OutboundNetworkSpec(mode="enabled")
+        with pytest.raises(TypeError):
+            network.update_outbound(rules, proxy=None)
+        assert network.update_outbound(proxy="office")["state"] == "accepted"
+        assert network.update_outbound(proxy=None)["state"] == "accepted"
         network.update_outbound(rules)
         network.update_outbound(rules, udp="proxy")
     path = "/v1/boxes/office-box/network/outbound"
     assert writes == [
+        (path, {"proxy": "office"}),
+        (path, {"proxy": None}),
         (path, {"mode": "enabled", "allow_net": []}),
         (path, {"mode": "enabled", "allow_net": [], "udp": "proxy"}),
     ]

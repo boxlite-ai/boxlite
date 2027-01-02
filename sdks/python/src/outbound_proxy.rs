@@ -120,3 +120,20 @@ impl PyOutboundProxyHandle {
         })
     }
 }
+
+// Preserve the difference between an omitted keyword and explicit None.
+pub(crate) fn selection(
+    kwargs: Option<&Bound<'_, pyo3::types::PyDict>>,
+) -> PyResult<Option<Option<String>>> {
+    let Some(args) = kwargs.filter(|a| !a.is_empty()) else {
+        return Ok(None);
+    };
+    if args.len() == 1
+        && let Some(value) = args.get_item("proxy")?
+    {
+        return Ok(Some(value.extract()?));
+    }
+    Err(pyo3::exceptions::PyTypeError::new_err(
+        "expected only the proxy keyword",
+    ))
+}

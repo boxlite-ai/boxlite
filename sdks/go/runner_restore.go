@@ -42,17 +42,25 @@ func (r *Runtime) RunnerCreate(ctx context.Context, image, key string, opts ...B
 	for _, option := range opts {
 		option(cfg)
 	}
+	if cfg.proxy != nil {
+		return nil, &Error{Code: ErrInvalidArgument, Message: "proxy selection requires Create"}
+	}
 	options, err := buildCOptions(image, cfg)
 	if err != nil {
 		return nil, err
 	}
 	origin := toCString(key)
 	defer C.free(unsafe.Pointer(origin))
-	r.ensureDrainRunning()
+	if err = r.beginSubmission(ctx); err != nil {
+		C.boxlite_options_free(options)
+		return nil, err
+	}
 	result := make(chan handleResult[*C.CBoxHandle], 1)
 	handle := registerHandleForDispatch(cgo.NewHandle(result))
 	var cerr C.CBoxliteError
-	if C.boxlite_internal_runner_create(r.handle, options, origin, C.cbCreateBox(), handleToPtr(handle), &cerr) != C.Ok {
+	code := C.boxlite_internal_runner_create(r.handle, options, origin, C.cbCreateBox(), handleToPtr(handle), &cerr)
+	r.agentMu.RUnlock()
+	if code != C.Ok {
 		deleteHandleForDispatch(handle)
 		C.boxlite_options_free(options)
 		return nil, freeError(&cerr)

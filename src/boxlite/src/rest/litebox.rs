@@ -231,6 +231,21 @@ impl BoxBackend for RestBox {
         self
     }
 
+    async fn details(&self, verify_proxy: bool) -> BoxliteResult<crate::BoxDetails> {
+        let mut details = self
+            .client
+            .box_details(&self.box_id_str(), verify_proxy)
+            .await?;
+        details.info = self.validate_info(details.info).map_err(|err| {
+            if verify_proxy || details.binding.is_some() {
+                BoxliteError::Network("invalid Box binding".into())
+            } else {
+                err
+            }
+        })?;
+        Ok(details)
+    }
+
     async fn info(&self) -> BoxliteResult<BoxInfo> {
         let box_id = self.box_id_str();
         let path = format!("/boxes/{box_id}");
@@ -821,13 +836,6 @@ impl BoxNetworkBackend for RestBox {
     async fn set_managed_proxy(&self, proxy: Option<&str>) -> BoxliteResult<crate::ProxyMutation> {
         self.client
             .replace_managed_binding(&self.box_id_str(), proxy)
-            .await
-    }
-
-    async fn managed_proxy_status(&self) -> BoxliteResult<crate::ManagedProxyStatus> {
-        self.client.require_managed_proxy().await?;
-        self.client
-            .read_managed_proxy_status(&self.box_id_str())
             .await
     }
 

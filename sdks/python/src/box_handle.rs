@@ -71,10 +71,11 @@ impl PyBox {
         self.handle.name().map(|s| s.to_string())
     }
 
-    fn info<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+    #[pyo3(signature=(*,verify_proxy=false))]
+    fn info<'py>(&self, py: Python<'py>, verify_proxy: bool) -> PyResult<Bound<'py, PyAny>> {
         let handle = Arc::clone(&self.handle);
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let info = handle.info().await.map_err(map_err)?;
+            let info = handle.details(verify_proxy).await.map_err(map_err)?;
             Ok(PyBoxInfo::from(info))
         })
     }

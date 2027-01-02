@@ -487,6 +487,8 @@ export interface JsPublishedPort {
 }
 
 export interface JsOutboundNetworkInfo {
+  proxy?: string | null;
+  udp?: "proxy" | "blocked";
   mode: "enabled" | "disabled";
   allowNet: string[];
   denyNet?: string[];
@@ -740,11 +742,6 @@ export interface ProxyMutation {
   http_status: number | null;
 }
 
-export interface ManagedProxyStatus {
-  proxy: string | null;
-  udp?: "proxy" | "blocked";
-}
-
 export interface OutboundProxyHandle {
   list(): Promise<OutboundProxyRegistration[]>;
   get(name: string): Promise<OutboundProxyRegistration>;
@@ -765,21 +762,15 @@ export interface OutboundProxyHandle {
   remove(name: string, registrationId: string): Promise<ProxyMutation>;
 }
 
-export interface ManagedCreateFailure {
+export interface ManagedCreateFailure extends Error {
   admission: "rejected" | "admitted" | "unknown";
   httpStatus?: number;
   boxId?: string;
   message: string;
 }
 
-export interface ManagedCreateResult {
-  readonly box?: JsBox | null;
-  readonly error?: ManagedCreateFailure | null;
-}
-
 export interface JsNetworkHandle {
-  setManagedProxy(name: string | null): Promise<ProxyMutation>;
-  managedProxyStatus(): Promise<ManagedProxyStatus>;
+  updateOutbound(binding: { proxy: string | null }): Promise<ProxyMutation>;
   updateInbound(spec: {
     mode: "enabled" | "disabled";
     allowNet?: string[];
@@ -897,7 +888,7 @@ export interface JsBox {
   readonly agents: Agents;
   readonly id: string;
   readonly name: string | null;
-  info(): Promise<JsBoxInfo>;
+  info(verifyProxy?: boolean): Promise<JsBoxInfo>;
   resize(options?: JsResizeOptions | null): Promise<JsBoxResources>;
   executions(): JsExecutionsHandle;
   exec(
@@ -953,13 +944,13 @@ export interface JsGetOrCreateResult {
 
 export interface JsBoxlite {
   importBox(archivePath: string, name?: string | null): Promise<JsBox>;
-  create(options: JsBoxOptions, name?: string | null): Promise<JsBox>;
-  createWithOutboundProxy(
-    options: JsBoxOptions,
-    proxy: string | null,
+  create(
+    options: JsBoxOptions & {
+      proxy?: string | null;
+      udp?: "proxy" | "blocked";
+    },
     name?: string | null,
-    udp?: "proxy" | "blocked",
-  ): Promise<ManagedCreateResult>;
+  ): Promise<JsBox>;
   outboundProxies(): OutboundProxyHandle;
   /** Reuse keeps saved settings. Explicit denyNet, ports, IPv6 or more than
    * ten allow rules require a matching reported outbound policy.
@@ -969,7 +960,7 @@ export interface JsBoxlite {
     name?: string | null,
   ): Promise<JsGetOrCreateResult>;
   listInfo(): Promise<JsBoxInfo[]>;
-  getInfo(idOrName: string): Promise<JsBoxInfo | null>;
+  getInfo(idOrName: string, verifyProxy?: boolean): Promise<JsBoxInfo | null>;
   get(idOrName: string): Promise<JsBox | null>;
   metrics(): Promise<JsRuntimeMetrics>;
   readonly images: ImageHandle;

@@ -8,7 +8,51 @@ use crate::error::{BoxliteErrorCode, FFIError, null_pointer_error, write_error};
 use crate::util::c_str_to_string;
 use crate::{CBoxliteError, CBoxliteOptions};
 
+pub(crate) struct ProxySelection {
+    pub name: Option<String>,
+    pub udp: Option<boxlite::OutboundUdpMode>,
+}
+
+/// Copy a registered proxy name and optional UDP mode ("blocked" or "proxy").
+/// NULL for both selects an unbound Cloud Box. Omit this call for ordinary creation.
+/// An invalid selection prevents creation until replaced by a valid one.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn boxlite_options_set_outbound_proxy(
+    opts: *mut CBoxliteOptions,
+    name: *const c_char,
+    udp: *const c_char,
+) -> BoxliteErrorCode {
+    let Some(opts) = (unsafe { opts.as_mut() }) else {
+        return BoxliteErrorCode::InvalidArgument;
+    };
+    opts.checkpoint_override = true;
+    let selection = (|| -> boxlite::BoxliteResult<ProxySelection> {
+        let name = (!name.is_null())
+            .then(|| unsafe { c_str_to_string(name) })
+            .transpose()?;
+        let udp = (!udp.is_null())
+            .then(|| unsafe { c_str_to_string(udp) }?.parse())
+            .transpose()?;
+        if let Some(value) = &name {
+            boxlite::ManagedProxyStatus::validate_name(value)?;
+        } else if udp.is_some() {
+            return Err(boxlite::BoxliteError::InvalidArgument(
+                "UDP requires a proxy".into(),
+            ));
+        }
+        Ok(ProxySelection { name, udp })
+    })();
+    let code = if selection.is_ok() {
+        BoxliteErrorCode::Ok
+    } else {
+        BoxliteErrorCode::InvalidArgument
+    };
+    opts.proxy = Some(selection);
+    code
+}
+
 pub struct OptionsHandle {
+    pub(crate) proxy: Option<boxlite::BoxliteResult<ProxySelection>>,
     pub options: boxlite::CreateBoxOptions,
     pub name: Option<String>,
     pub(crate) checkpoint_override: bool,
@@ -79,6 +123,7 @@ mod required_headers_tests {
             name: None,
             checkpoint_override: false,
             checkpoint_selected: false,
+            proxy: None,
         };
         let name = CString::new("x").unwrap();
         let value = CString::new("private-token").unwrap();
@@ -576,6 +621,7 @@ pub unsafe fn options_new(
             name: None,
             checkpoint_override: false,
             checkpoint_selected: false,
+            proxy: None,
         });
 
         *out_opts = Box::into_raw(handle);
@@ -973,6 +1019,7 @@ mod headers_map_tests {
             name: None,
             checkpoint_override: false,
             checkpoint_selected: false,
+            proxy: None,
         };
         assert!(handle.options.deny_net.is_none());
         unsafe {
@@ -996,6 +1043,7 @@ mod headers_map_tests {
             name: None,
             checkpoint_override: false,
             checkpoint_selected: false,
+            proxy: None,
         };
 
         unsafe {
@@ -1033,6 +1081,7 @@ mod headers_map_tests {
                 name: None,
                 checkpoint_override: false,
                 checkpoint_selected: false,
+                proxy: None,
             };
             unsafe {
                 boxlite_options_add_secret_with_headers(

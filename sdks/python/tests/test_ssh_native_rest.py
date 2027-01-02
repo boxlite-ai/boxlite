@@ -476,6 +476,16 @@ def _import_conftest_under_gate(shadow_boxlite, tmp_path, gate=True):
 
 
 class TestRequireNativeGate:
+    @pytest.mark.parametrize("marker", ["", "OUTBOUND_PROXY_CONTRACT = 0\n"])
+    def test_rejects_incompatible_native_contract(
+        self, extensionless_boxlite, tmp_path, marker
+    ):
+        (extensionless_boxlite / "boxlite.py").write_text(marker)
+        result = _import_conftest_under_gate(extensionless_boxlite, tmp_path)
+
+        assert result.returncode != 0
+        assert "native extension does not match this Python SDK" in result.stderr
+
     def test_an_absent_extension_fails_the_run(self, extensionless_boxlite, tmp_path):
         result = _import_conftest_under_gate(extensionless_boxlite, tmp_path)
 
@@ -497,7 +507,9 @@ class TestRequireNativeGate:
     def test_an_extension_without_ssh_types_fails_the_run(
         self, extensionless_boxlite, tmp_path
     ):
-        (extensionless_boxlite / "boxlite.py").write_text("Boxlite = Box = object\n")
+        (extensionless_boxlite / "boxlite.py").write_text(
+            "OUTBOUND_PROXY_CONTRACT = 1\nBoxlite = Box = object\n"
+        )
 
         result = _import_conftest_under_gate(extensionless_boxlite, tmp_path)
 

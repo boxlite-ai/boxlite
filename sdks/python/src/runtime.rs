@@ -30,28 +30,6 @@ impl PyBoxlite {
             .map_err(map_err)
     }
 
-    #[pyo3(signature = (options, proxy, name=None, *, udp=None))]
-    fn create_with_outbound_proxy<'py>(
-        &self,
-        py: Python<'py>,
-        options: PyBoxOptions,
-        proxy: Option<String>,
-        name: Option<String>,
-        udp: Option<&str>,
-    ) -> PyResult<Bound<'py, PyAny>> {
-        let udp = udp.map(str::parse).transpose().map_err(map_err)?;
-        let runtime = Arc::clone(&self.runtime);
-        let options = boxlite::CreateBoxOptions::try_from(options).map_err(map_err)?;
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let handle = runtime
-                .create_with_proxy_preference(options, name, proxy.as_deref(), udp)
-                .await
-                .map_err(map_managed_create_error)?;
-            Ok(PyBox {
-                handle: Arc::new(handle),
-            })
-        })
-    }
     #[new]
     #[pyo3(signature = (options, *, experimental_features = ""))]
     fn new(options: PyOptions, experimental_features: &str) -> PyResult<Self> {
@@ -109,17 +87,36 @@ impl PyBoxlite {
         BoxliteRuntime::init_default_runtime_for(core_opts, Sdk::Python).map_err(map_err)
     }
 
-    #[pyo3(signature = (options, name=None))]
+    #[pyo3(signature = (options, name=None, *, udp=None, **kwargs))]
     fn create<'py>(
         &self,
         py: Python<'py>,
         options: PyBoxOptions,
         name: Option<String>,
+        udp: Option<&str>,
+        kwargs: Option<&Bound<'py, pyo3::types::PyDict>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let runtime = Arc::clone(&self.runtime);
-        let opts = boxlite::CreateBoxOptions::try_from(options).map_err(map_err)?;
+        let proxy = crate::outbound_proxy::selection(kwargs)?;
+        let managed = proxy.is_some() || udp.is_some();
+        let convert = |e: boxlite::BoxliteError| {
+            if managed {
+                map_managed_create_error(e.into())
+            } else {
+                map_err(e)
+            }
+        };
+        let udp = udp.map(str::parse).transpose().map_err(convert)?;
+        let opts = boxlite::CreateBoxOptions::try_from(options).map_err(convert)?;
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let handle = runtime.create(opts, name).await.map_err(map_err)?;
+            let handle = if managed {
+                runtime
+                    .create_with_proxy_preference(opts, name, proxy.flatten().as_deref(), udp)
+                    .await
+                    .map_err(map_managed_create_error)?
+            } else {
+                runtime.create(opts, name).await.map_err(map_err)?
+            };
             Ok(PyBox {
                 handle: Arc::new(handle),
             })
@@ -140,11 +137,17 @@ impl PyBoxlite {
     }
 
     /// Get information about a specific box by ID or name.
-    fn get_info<'py>(&self, py: Python<'py>, id_or_name: String) -> PyResult<Bound<'py, PyAny>> {
+    #[pyo3(signature=(id_or_name,*,verify_proxy=false))]
+    fn get_info<'py>(
+        &self,
+        py: Python<'py>,
+        id_or_name: String,
+        verify_proxy: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
         let runtime = Arc::clone(&self.runtime);
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             Ok(runtime
-                .get_info(&id_or_name)
+                .get_details(&id_or_name, verify_proxy)
                 .await
                 .map_err(map_err)?
                 .map(PyBoxInfo::from))

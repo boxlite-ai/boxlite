@@ -1,7 +1,25 @@
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
-import { expect, test } from "vitest";
+import { expect, test, vi } from "vitest";
 import { BoxliteRestOptions, JsBoxlite } from "../lib/index.js";
+
+test.each([undefined, 0])(
+  "rejects a native addon with proxy contract %s before dispatch",
+  async (marker) => {
+    vi.resetModules();
+    vi.doMock("../native/boxlite.js", () => ({
+      OUTBOUND_PROXY_CONTRACT: marker,
+    }));
+    try {
+      await expect(import("../lib/index.js")).rejects.toThrow(
+        "native module does not match this Node SDK",
+      );
+    } finally {
+      vi.doUnmock("../native/boxlite.js");
+      vi.resetModules();
+    }
+  },
+);
 
 test("managed_proxy requires explicit null to unbind", async () => {
   const writes: unknown[] = [];
@@ -46,16 +64,26 @@ test("managed_proxy requires explicit null to unbind", async () => {
     const box = await runtime.get("managed-box");
     if (!box) throw new Error("Missing test Box");
     const network = box.network;
-    for (const args of [[], [undefined]]) {
+    for (const args of [
+      [],
+      [undefined],
+      [{ proxy: undefined }],
+      [{ proxy: null, mode: "enabled" }],
+      [{ proxy: "office" }, "blocked"],
+    ]) {
       const call = async () =>
-        Reflect.apply(network.setManagedProxy, network, args);
+        Reflect.apply(network.updateOutbound, network, args);
       const result = await Promise.allSettled([call()]);
       expect(writes).toStrictEqual([]);
       expect(result[0].status).toBe("rejected");
     }
-    await network.setManagedProxy("office");
+    expect(await network.updateOutbound({ proxy: "office" })).toMatchObject({
+      state: "accepted",
+    });
     await network.updateOutbound({ mode: "enabled" }, "proxy");
-    await network.setManagedProxy(null);
+    expect(await network.updateOutbound({ proxy: null })).toMatchObject({
+      state: "accepted",
+    });
     expect(writes).toStrictEqual([
       { proxy: "office" },
       { mode: "enabled", allow_net: [], udp: "proxy" },
@@ -150,7 +178,7 @@ test("managed_proxy native create preserves admission and omits an unset proxy",
         );
         return;
       }
-      res.writeHead(408).end(
+      res.writeHead(writes.length === 1 ? 408 : 502).end(
         JSON.stringify({
           boxId: "existing-box",
         }),
@@ -166,34 +194,36 @@ test("managed_proxy native create preserves admission and omits an unset proxy",
     }),
   );
   try {
-    const result = await runtime.createWithOutboundProxy(
-      { image: "alpine" },
-      null,
-    );
-    expect(result.box == null).toBe(true);
-    expect(result.error).toMatchObject({
+    const failure = await runtime
+      .create({ image: "alpine", proxy: null })
+      .catch((error: unknown) => error);
+    expect(failure).toBeInstanceOf(Error);
+    expect(writes).toHaveLength(1);
+    expect(writes[0] ?? {}).not.toHaveProperty("proxy");
+    expect(writes[0] ?? {}).not.toHaveProperty("udp");
+    const box = await runtime.create({
+      image: "alpine",
+      proxy: "office",
+      udp: "proxy",
+    });
+    expect(writes[1]).toMatchObject({ proxy: "office", udp: "proxy" });
+    const uncertain = await runtime
+      .create({ image: "alpine", proxy: "office", udp: "blocked" })
+      .catch((e: unknown) => e);
+    expect(writes[2]).toMatchObject({ proxy: "office", udp: "blocked" });
+    for (let i = 0; i < 3; i++) globalThis.gc?.();
+    expect(uncertain).toBeInstanceOf(Error);
+    expect(uncertain).toMatchObject({
+      admission: "unknown",
+      boxId: "existing-box",
+      httpStatus: 502,
+    });
+    expect(box.id).toBe("created-box");
+    expect(failure).toMatchObject({
       admission: "admitted",
       boxId: "existing-box",
       httpStatus: 408,
     });
-    expect(writes).toHaveLength(1);
-    expect(writes[0] ?? {}).not.toHaveProperty("proxy");
-    expect(writes[0] ?? {}).not.toHaveProperty("udp");
-    const created = await runtime.createWithOutboundProxy(
-      { image: "alpine" },
-      "office",
-      null,
-      "proxy",
-    );
-    expect(writes[1]).toMatchObject({ proxy: "office", udp: "proxy" });
-    expect(created.error == null).toBe(true);
-    expect(Reflect.set(created, "box", null)).toBe(false);
-    expect(Reflect.set(result, "error", null)).toBe(false);
-    const box = created.box;
-    globalThis.gc?.();
-    expect(box?.id).toBe("created-box");
-    expect(created.box?.id).toBe(box?.id);
-    expect(result.error?.boxId).toBe("existing-box");
   } finally {
     runtime.close();
     server.closeAllConnections();

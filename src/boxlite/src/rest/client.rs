@@ -359,16 +359,18 @@ impl ApiClient {
             .send()
             .await
             .map_err(transport_error)?;
-        if !response.status().is_success() {
-            return Err(super::managed_proxy::read_error(response.status()));
+        if response.status() == StatusCode::NOT_FOUND {
+            return Err(crate::runtime::outbound_proxy::requires_cloud());
         }
-        let config: ServerConfig = response
-            .json()
-            .await
-            .map_err(|_| BoxliteError::Network("invalid server capability response".into()))?;
+        use super::managed_proxy::Named;
+        #[derive(serde::Deserialize)]
+        struct ManagedConfig {
+            capabilities: Option<Named<ServerCapabilities>>,
+        }
+        let config: ManagedConfig = super::managed_proxy::public_json(response).await?;
         if config
             .capabilities
-            .and_then(|caps| caps.outbound_proxy_registry_enabled)
+            .and_then(|Named(caps)| caps.outbound_proxy_registry_enabled)
             != Some(true)
         {
             return Err(crate::runtime::outbound_proxy::requires_cloud());

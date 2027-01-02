@@ -810,6 +810,7 @@ mod tests {
                     name: None,
                     checkpoint_override: false,
                     checkpoint_selected: false,
+                    proxy: None,
                 }));
                 crate::options::boxlite_options_set_checkpoint(options, key.as_ptr());
                 crate::options::boxlite_options_set_name(options, name.as_ptr());

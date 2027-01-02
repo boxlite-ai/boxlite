@@ -93,6 +93,11 @@ pub struct CNetworkInfo {
     /// Owned outbound exclusions. A present empty list marks extended allows.
     pub deny_net: *mut *mut c_char,
     pub deny_net_count: c_int,
+    /// False if this inspection cannot confirm a proxy binding.
+    pub proxy_known: bool,
+    /// Borrowed until Box info is freed. NULL with proxy_known means unbound.
+    pub outbound_proxy: *mut c_char,
+    pub outbound_udp: *mut c_char,
 }
 
 #[repr(C)]
@@ -274,6 +279,9 @@ impl CNetworkInfo {
             inbound: CInboundNetworkInfo::from_inbound(&network.inbound),
             deny_net,
             deny_net_count,
+            proxy_known: false,
+            outbound_proxy: ptr::null_mut(),
+            outbound_udp: ptr::null_mut(),
         }
     }
 }
@@ -319,6 +327,8 @@ pub(crate) unsafe fn free_network_info(network: *mut CNetworkInfo) {
     }
     unsafe {
         let network = Box::from_raw(network);
+        free_str(network.outbound_proxy);
+        free_str(network.outbound_udp);
         free_allow_net(network.outbound.allow_net, network.outbound.allow_net_count);
         if !network.deny_net.is_null() && network.deny_net_count == 0 {
             drop(Box::from_raw(network.deny_net));
@@ -360,6 +370,37 @@ pub(crate) unsafe fn free_exit_code(exit_code: *mut c_int) {
 }
 
 impl CBoxInfo {
+    fn from_details(details: boxlite::BoxDetails) -> Self {
+        let result = Self::from_box_info(&details.info);
+        if let Some(binding) = details.binding
+            && let Some(net) = unsafe { result.network.as_mut() }
+        {
+            net.proxy_known = true;
+            if let Some(name) = binding.proxy {
+                net.outbound_proxy = to_c_str(&name);
+            }
+            if let Some(udp) = binding.udp {
+                net.outbound_udp = to_c_str(match udp {
+                    boxlite::OutboundUdpMode::Blocked => "blocked",
+                    boxlite::OutboundUdpMode::Proxy => "proxy",
+                });
+            }
+        }
+        result
+    }
+
+    pub(crate) unsafe fn hide_binding(&mut self) {
+        if let Some(net) = unsafe { self.network.as_mut() } {
+            unsafe {
+                free_str(net.outbound_proxy);
+                free_str(net.outbound_udp);
+            }
+            net.outbound_proxy = ptr::null_mut();
+            net.outbound_udp = ptr::null_mut();
+            net.proxy_known = false;
+        }
+    }
+
     pub fn from_box_info(info: &boxlite::runtime::types::BoxInfo) -> Self {
         CBoxInfo {
             id: to_c_str(info.id.as_ref()),
@@ -466,7 +507,7 @@ pub unsafe extern "C" fn boxlite_box_info(
     user_data: *mut c_void,
     out_error: *mut CBoxliteError,
 ) -> BoxliteErrorCode {
-    box_info(handle, cb, user_data, out_error)
+    box_info(handle, cb, user_data, out_error, false)
 }
 
 #[unsafe(no_mangle)]
@@ -477,7 +518,7 @@ pub unsafe extern "C" fn boxlite_get_info(
     user_data: *mut c_void,
     out_error: *mut CBoxliteError,
 ) -> BoxliteErrorCode {
-    box_info_by_id(runtime, id_or_name, cb, user_data, out_error)
+    box_info_by_id(runtime, id_or_name, cb, user_data, out_error, false)
 }
 
 #[unsafe(no_mangle)]
@@ -500,11 +541,33 @@ pub unsafe extern "C" fn boxlite_free_box_info_list(list: *mut CBoxInfoList) {
     free_box_info_list(list)
 }
 
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn boxlite_internal_go_box_details(
+    handle: *mut CBoxHandle,
+    cb: CBoxInfoCb,
+    data: *mut c_void,
+    error: *mut CBoxliteError,
+) -> BoxliteErrorCode {
+    unsafe { box_info(handle, cb, data, error, true) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn boxlite_internal_go_get_details(
+    runtime: *mut CBoxliteRuntime,
+    key: *const c_char,
+    cb: CBoxInfoCb,
+    data: *mut c_void,
+    error: *mut CBoxliteError,
+) -> BoxliteErrorCode {
+    unsafe { box_info_by_id(runtime, key, cb, data, error, true) }
+}
+
 unsafe fn box_info(
     handle: *mut BoxHandle,
     cb: CBoxInfoCb,
     user_data: *mut c_void,
     out_error: *mut FFIError,
+    verify: bool,
 ) -> BoxliteErrorCode {
     unsafe {
         if handle.is_null() {
@@ -514,20 +577,26 @@ unsafe fn box_info(
         let cb = crate::unwrap_cb_or_return!(cb, out_error);
 
         let handle_ref = &*handle;
+        let liveness = handle_ref.liveness.clone();
+        if verify && let Err(error) = crate::util::ensure_runtime_live(&liveness, "inspect proxy") {
+            write_error(out_error, error);
+            return BoxliteErrorCode::Stopped;
+        }
         let lite = handle_ref.handle.clone();
         let queue = handle_ref.queue.clone();
         let user_data_addr = user_data as usize;
 
         handle_ref.tokio_rt.spawn(async move {
-            let result = lite.info().await.map(|info| {
+            let result = lite.details(verify).await.map(|info| {
                 crate::event_queue::OwnedFfiPtr::new_with(
-                    Box::new(CBoxInfo::from_box_info(&info)),
+                    Box::new(CBoxInfo::from_details(info)),
                     free_box_info_ptr,
                 )
             });
             push_event(
                 &queue,
                 RuntimeEvent::Info {
+                    liveness,
                     cb,
                     user_data: user_data_addr,
                     result,
@@ -546,6 +615,7 @@ unsafe fn box_info_by_id(
     cb: CBoxInfoCb,
     user_data: *mut c_void,
     out_error: *mut FFIError,
+    verify: bool,
 ) -> BoxliteErrorCode {
     unsafe {
         if runtime.is_null() {
@@ -563,14 +633,19 @@ unsafe fn box_info_by_id(
         let cb = crate::unwrap_cb_or_return!(cb, out_error);
 
         let runtime_ref = &*runtime;
+        let liveness = runtime_ref.liveness.clone();
+        if verify && let Err(error) = crate::util::ensure_runtime_live(&liveness, "inspect proxy") {
+            write_error(out_error, error);
+            return BoxliteErrorCode::Stopped;
+        }
         let runtime_clone = runtime_ref.runtime.clone();
         let queue = runtime_ref.queue.clone();
         let user_data_addr = user_data as usize;
 
         runtime_ref.tokio_rt.spawn(async move {
-            let result = match runtime_clone.get_info(&id_or_name).await {
+            let result = match runtime_clone.get_details(&id_or_name, verify).await {
                 Ok(Some(info)) => Ok(crate::event_queue::OwnedFfiPtr::new_with(
-                    Box::new(CBoxInfo::from_box_info(&info)),
+                    Box::new(CBoxInfo::from_details(info)),
                     free_box_info_ptr,
                 )),
                 Ok(None) => Err(BoxliteError::NotFound(format!(
@@ -581,6 +656,7 @@ unsafe fn box_info_by_id(
             push_event(
                 &queue,
                 RuntimeEvent::Info {
+                    liveness,
                     cb,
                     user_data: user_data_addr,
                     result,

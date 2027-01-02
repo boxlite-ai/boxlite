@@ -71,6 +71,12 @@ impl PyPublishedPort {
 #[derive(Clone, Debug)]
 pub(crate) struct PyOutboundNetworkInfo {
     #[pyo3(get)]
+    pub(crate) proxy: Option<String>,
+    #[pyo3(get)]
+    pub(crate) udp: Option<String>,
+    #[pyo3(get)]
+    pub(crate) proxy_known: bool,
+    #[pyo3(get)]
     pub(crate) mode: String,
     #[pyo3(get)]
     pub(crate) allow_net: Vec<String>,
@@ -84,6 +90,9 @@ impl From<OutboundNetworkInfo> for PyOutboundNetworkInfo {
             mode: network_mode_to_string(direction.mode),
             allow_net: direction.allow_net,
             deny_net: direction.deny_net,
+            proxy: None,
+            udp: None,
+            proxy_known: false,
         }
     }
 }
@@ -94,6 +103,12 @@ impl PyOutboundNetworkInfo {
             "mode": self.mode,
             "allow_net": self.allow_net,
         });
+        if self.proxy_known {
+            value["proxy"] = serde_json::json!(self.proxy);
+        }
+        if let Some(mode) = &self.udp {
+            value["udp"] = serde_json::json!(mode);
+        }
         if let Some(rules) = &self.deny_net {
             value["deny_net"] = serde_json::json!(rules);
         }
@@ -446,6 +461,24 @@ impl PyBoxInfo {
             }
         }))
         .unwrap_or_default()
+    }
+}
+
+impl From<boxlite::BoxDetails> for PyBoxInfo {
+    fn from(details: boxlite::BoxDetails) -> Self {
+        let mut result = Self::from(details.info);
+        if let (Some(network), Some(binding)) = (&mut result.network, details.binding) {
+            network.outbound.proxy_known = true;
+            network.outbound.proxy = binding.proxy;
+            network.outbound.udp = binding.udp.map(|mode| {
+                match mode {
+                    boxlite::OutboundUdpMode::Blocked => "blocked",
+                    boxlite::OutboundUdpMode::Proxy => "proxy",
+                }
+                .into()
+            });
+        }
+        result
     }
 }
 

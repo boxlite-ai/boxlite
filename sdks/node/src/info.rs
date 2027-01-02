@@ -53,6 +53,8 @@ impl From<PublishedPort> for JsPublishedPort {
 #[napi(object)]
 #[derive(Clone, Debug)]
 pub struct JsOutboundNetworkInfo {
+    pub proxy: Option<Either<String, Null>>,
+    pub udp: Option<String>,
     pub mode: String,
     #[napi(js_name = "allowNet")]
     pub allow_net: Vec<String>,
@@ -66,6 +68,8 @@ impl From<OutboundNetworkInfo> for JsOutboundNetworkInfo {
             mode: network_mode_to_string(direction.mode),
             allow_net: direction.allow_net,
             deny_net: direction.deny_net,
+            proxy: None,
+            udp: None,
         }
     }
 }
@@ -287,6 +291,23 @@ pub struct JsBoxInfo {
 
     /// Health status
     pub health_status: JsHealthStatus,
+}
+
+impl From<boxlite::BoxDetails> for JsBoxInfo {
+    fn from(details: boxlite::BoxDetails) -> Self {
+        let mut result = Self::from(details.info);
+        if let (Either::A(network), Some(binding)) = (&mut result.network, details.binding) {
+            network.outbound.proxy = Some(binding.proxy.map(Either::A).unwrap_or(Either::B(Null)));
+            network.outbound.udp = binding.udp.map(|mode| {
+                match mode {
+                    boxlite::OutboundUdpMode::Blocked => "blocked",
+                    boxlite::OutboundUdpMode::Proxy => "proxy",
+                }
+                .into()
+            });
+        }
+        result
+    }
 }
 
 impl From<BoxInfo> for JsBoxInfo {

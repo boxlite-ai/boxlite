@@ -53,8 +53,6 @@ export type {
   MountOptions,
   MountState,
   ManagedCreateFailure,
-  ManagedCreateResult,
-  ManagedProxyStatus,
   NewRegistryCredential,
   OutboundProxyHandle,
   OutboundProxyRegistration,

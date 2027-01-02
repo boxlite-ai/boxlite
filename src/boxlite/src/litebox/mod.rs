@@ -161,6 +161,14 @@ impl LiteBox {
             .inspect(|_| self.usage.count(&["box.inspect"]))
     }
 
+    /// Read Box metadata with optional Cloud binding verification.
+    pub async fn details(&self, verify_proxy: bool) -> BoxliteResult<crate::BoxDetails> {
+        self.box_backend
+            .details(verify_proxy)
+            .await
+            .inspect(|_| self.usage.count(&["box.inspect"]))
+    }
+
     /// Start the box (initialize VM).
     ///
     /// For Configured boxes: initializes VM for the first time.

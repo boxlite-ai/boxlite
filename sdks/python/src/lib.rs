@@ -61,6 +61,7 @@ use pyo3::prelude::*;
 
 #[pymodule(name = "boxlite")]
 fn boxlite_python(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add("OUTBOUND_PROXY_CONTRACT", 1)?;
     m.add_class::<PyOptions>()?;
     m.add_class::<PyImageRegistry>()?;
     m.add_class::<PyBoxOptions>()?;

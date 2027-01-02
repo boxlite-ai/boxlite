@@ -109,6 +109,7 @@ async fn managed_proxy_registry_reads_validate_every_record() {
     invalid["registration_id"] = "invalid".into();
     let mut unsafe_endpoint = record.clone();
     unsafe_endpoint["url"] = "https://login@proxy.example".into();
+    let positional = serde_json::json!([record["registration_id"], "office", record["url"], true]);
     let replies = [
         ("", serde_json::json!({"proxies":[]})),
         ("/office", record.clone()),
@@ -117,6 +118,8 @@ async fn managed_proxy_registry_reads_validate_every_record() {
         ("/office", unsafe_endpoint),
         ("/office", serde_json::json!({"name":"office"})),
         ("/other", record.clone()),
+        ("/office", positional.clone()),
+        ("", serde_json::json!({"proxies":[positional]})),
     ];
     let worker = tokio::spawn(async move {
         for (suffix, reply) in replies {
@@ -148,6 +151,8 @@ async fn managed_proxy_registry_reads_validate_every_record() {
     assert!(registry.get("office").await.is_err());
     assert!(registry.get("office").await.is_err());
     assert!(registry.get("other").await.is_err());
+    assert!(registry.get("office").await.is_err());
+    assert!(registry.list().await.is_err());
     worker.await.unwrap();
 }
 
@@ -398,6 +403,20 @@ async fn managed_proxy_sends_only_the_binding_and_requires_an_exact_reply() {
     use ProxyMutationState::*;
     for (name, status, reply, expected) in [
         (
+            None,
+            200,
+            r#"{"mode":{"enabled":null},"proxy":null}"#,
+            Unknown,
+        ),
+        (
+            Some("blue"),
+            200,
+            r#"{"mode":{"enabled":null},"proxy":"blue"}"#,
+            Unknown,
+        ),
+        (None, 200, r#"["enabled",null]"#, Unknown),
+        (Some("blue"), 200, r#"["enabled","blue"]"#, Unknown),
+        (
             Some("blue"),
             200,
             r#"{"mode":"enabled","allow_net":["example.org"],"proxy":"blue"}"#,
@@ -438,17 +457,249 @@ async fn managed_proxy_sends_only_the_binding_and_requires_an_exact_reply() {
 }
 
 #[tokio::test]
+async fn managed_proxy_requires_named_capability_members() {
+    for config in [
+        r#"[{"outbound_proxy_registry_enabled":true}]"#,
+        r#"{"capabilities":[true,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null]}"#,
+    ] {
+        let (url, server) = scripted_peer(vec![(200, "", config)]).await;
+        let client = ApiClient::new(&authenticated(&url)).unwrap();
+        assert!(client.require_managed_proxy().await.is_err());
+        assert_eq!(server.await.unwrap().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn managed_proxy_inspection_distinguishes_missing_config_from_missing_box() {
+    let (url, server) = scripted_peer(vec![(404, "", "{}")]).await;
+    let rt = crate::BoxliteRuntime::rest(authenticated(&url)).unwrap();
+    assert!(rt.get_details("policy-box", true).await.is_err());
+    assert_eq!(server.await.unwrap().len(), 1);
+
+    let (url, server) = scripted_peer(vec![(200, "", MANAGED_CAPABILITY), (404, "", "{}")]).await;
+    let rt = crate::BoxliteRuntime::rest(authenticated(&url)).unwrap();
+    assert!(rt.get_details("policy-box", true).await.unwrap().is_none());
+    assert_eq!(server.await.unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn managed_proxy_inspection_rejects_redirects_without_another_get() {
+    let (url, server) = scripted_peer(vec![
+        (200, "", MANAGED_CAPABILITY),
+        (307, "Location: /elsewhere\r\n", ""),
+    ])
+    .await;
+    let rt = crate::BoxliteRuntime::rest(authenticated(&url)).unwrap();
+    assert!(rt.get_details("policy-box", true).await.is_err());
+    assert_eq!(server.await.unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn managed_proxy_inspection_redacts_invalid_bodies_only_for_verified_reads() {
+    for verify in [false, true] {
+        let mut replies = vec![];
+        if verify {
+            replies.push((200, "", MANAGED_CAPABILITY));
+        }
+        replies.push((200, "", "peer-marker"));
+        let (url, server) = scripted_peer(replies).await;
+        let rt = crate::BoxliteRuntime::rest(authenticated(&url)).unwrap();
+        let err = rt.get_details("policy-box", verify).await.err().unwrap();
+        assert_eq!(err.to_string().contains("peer-marker"), !verify);
+        assert_eq!(server.await.unwrap().len(), 1 + usize::from(verify));
+    }
+}
+
+#[tokio::test]
+async fn managed_proxy_inspection_requires_string_fields() {
+    macro_rules! details {
+        ($fields:literal) => {
+            concat!(r#"{"box_id":"office","status":"running","created_at":"","updated_at":"","image":"alpine","cpus":1,"memory_mib":512,"network":{"outbound":{"#, $fields, "}}}")
+        };
+    }
+    for (body, valid) in [
+        (details!(r#""mode":"enabled""#), true),
+        (
+            details!(r#""mode":"enabled","proxy":"blue","udp":"proxy""#),
+            true,
+        ),
+        (
+            details!(r#""mode":"disabled","proxy":"blue","udp":"blocked""#),
+            true,
+        ),
+        (details!(r#""mode":"enabled","proxy":null"#), false),
+        (details!(r#""mode":{"enabled":null}"#), false),
+        (
+            details!(r#""mode":"enabled","proxy":"blue","udp":{"proxy":null}"#),
+            false,
+        ),
+    ] {
+        let (url, peer) = scripted_peer(vec![(200, "", MANAGED_CAPABILITY), (200, "", body)]).await;
+        let rt = crate::BoxliteRuntime::rest(authenticated(&url)).unwrap();
+        let result = rt.get_details("office", true).await;
+        assert_eq!(
+            result.is_ok_and(|v| v.is_some_and(|d| d.binding.is_some())),
+            valid,
+            "{body}"
+        );
+        assert_eq!(peer.await.unwrap().len(), 2);
+    }
+}
+
+#[tokio::test]
+async fn managed_proxy_inspection_rejects_duplicate_fields() {
+    macro_rules! details {
+        ($extra:literal, $network:literal, $outbound:literal) => {
+            concat!(r#"{"box_id":"office","name":"alias","status":"running","created_at":"","updated_at":"","image":"alpine","cpus":1,"memory_mib":512,"#, $extra,
+                r#""network":{"#, $network, r#""outbound":{"mode":"enabled","#, $outbound, "}}}")
+        };
+    }
+    for body in [
+        details!(r#""box_id":"other","#, "", r#""proxy":"blue""#),
+        details!(r#""name":"other","#, "", r#""proxy":"blue""#),
+        details!(r#""network":null,"#, "", r#""proxy":"blue""#),
+        details!("", r#""outbound":null,"#, r#""proxy":"blue""#),
+        details!("", "", r#""proxy":"blue","proxy":null"#),
+        details!("", "", r#""proxy":"blue","udp":"blocked","udp":"proxy""#),
+    ] {
+        for verify in [true, false] {
+            let mut replies = Vec::new();
+            if verify {
+                replies.push((200, "", MANAGED_CAPABILITY));
+            }
+            replies.push((200, "", body));
+            let (url, server) = scripted_peer(replies).await;
+            let rt = crate::BoxliteRuntime::rest(authenticated(&url)).unwrap();
+            let error = rt
+                .get_details("office", verify)
+                .await
+                .err()
+                .expect("ambiguous Box");
+            assert_eq!(error.to_string().contains("blue"), !verify);
+            assert_eq!(server.await.unwrap().len(), 1 + usize::from(verify));
+        }
+    }
+}
+
+#[tokio::test]
+async fn managed_proxy_inspection_redacts_invalid_box_ids() {
+    let body = r#"{"box_id":"peer-marker/invalid","name":"office","status":"running","created_at":"","updated_at":"","image":"alpine","cpus":1,"memory_mib":512,"network":{"outbound":{"mode":"enabled","proxy":"blue"}}}"#;
+    let (url, server) = scripted_peer(vec![(200, "", MANAGED_CAPABILITY), (200, "", body)]).await;
+    let rt = crate::BoxliteRuntime::rest(authenticated(&url)).unwrap();
+    let error = rt.get_details("office", true).await.err().unwrap();
+    assert!(!error.to_string().contains("peer-marker"));
+    assert_eq!(server.await.unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn managed_proxy_inspection_hides_another_id_on_name_collision() {
+    let body = r#"{"box_id":"peer-marker","name":"created-box","status":"running","created_at":"","updated_at":"","image":"alpine","cpus":1,"memory_mib":512,"network":{"outbound":{"mode":"enabled","proxy":"blue"}}}"#;
+    let (url, server) = scripted_peer(vec![
+        (200, "", BOX),
+        (200, "", MANAGED_CAPABILITY),
+        (200, "", body),
+    ])
+    .await;
+    let rt = crate::BoxliteRuntime::rest(authenticated(&url)).unwrap();
+    let handle = rt.get("created-box").await.unwrap().unwrap();
+    let error = handle.details(true).await.err().unwrap();
+    assert!(!error.to_string().contains("peer-marker"), "{error}");
+    assert_eq!(server.await.unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn managed_proxy_inspection_preserves_ordinary_shape_diagnostics() {
+    let body = r#"{"box_id":"office","status":"running","created_at":"","updated_at":"","image":"alpine","cpus":"invalid","memory_mib":512}"#;
+    let (url, server) = scripted_peer(vec![(200, "", body)]).await;
+    let rt = crate::BoxliteRuntime::rest(authenticated(&url)).unwrap();
+    let error = rt.get_details("office", false).await.err().unwrap();
+    assert!(
+        error.to_string().contains("failed to parse response"),
+        "{error}"
+    );
+    assert_eq!(server.await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn managed_proxy_inspection_uses_one_literal_segment() {
+    for verify in [true, false] {
+        let mut replies = Vec::new();
+        if verify {
+            replies.push((200, "", MANAGED_CAPABILITY));
+        }
+        replies.push((404, "", "{}"));
+        let (url, server) = scripted_peer(replies).await;
+        let rt = crate::BoxliteRuntime::rest(authenticated(&url)).unwrap();
+        assert!(
+            rt.get_details("office#test?/x%20", verify)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let requests = server.await.unwrap();
+        assert!(
+            requests
+                .last()
+                .unwrap()
+                .0
+                .starts_with("GET /v1/boxes/office%23test%3F%2Fx%2520 ")
+        );
+    }
+}
+
+#[tokio::test]
+async fn managed_proxy_inspection_requires_verified_metadata() {
+    for (status, config) in [
+        (200, "{}"),
+        (
+            200,
+            r#"{"capabilities":{"outbound_proxy_registry_enabled":false}}"#,
+        ),
+        (503, "{}"),
+    ] {
+        let (url, server) = scripted_peer(vec![(status, "", config)]).await;
+        let rt = crate::BoxliteRuntime::rest(authenticated(&url)).unwrap();
+        assert!(rt.get_details("policy-box", true).await.is_err());
+        assert_eq!(server.await.unwrap().len(), 1);
+    }
+    for (key, body) in [
+        ("created-box", BOX),
+        (
+            "created-box",
+            r#"{"box_id":"created-box","status":"running","created_at":"","updated_at":"","image":"alpine","cpus":1,"memory_mib":512,"network":{"outbound":{"mode":"enabled","udp":"proxy"},"inbound":{"mode":"disabled"}}}"#,
+        ),
+        (
+            "different",
+            r#"{"box_id":"created-box","status":"running","created_at":"","updated_at":"","image":"alpine","cpus":1,"memory_mib":512,"network":{"outbound":{"mode":"enabled","proxy":"office"},"inbound":{"mode":"disabled"}}}"#,
+        ),
+    ] {
+        let (url, server) =
+            scripted_peer(vec![(200, "", MANAGED_CAPABILITY), (200, "", body)]).await;
+        let rt = crate::BoxliteRuntime::rest(authenticated(&url)).unwrap();
+        assert!(rt.get_details(key, true).await.is_err());
+        assert_eq!(server.await.unwrap().len(), 2);
+    }
+}
+
+#[tokio::test]
 async fn managed_proxy_reads_only_the_box_details_and_refuses_old_servers() {
     let (url, server) = scripted_peer(vec![
         (200, "", MANAGED_CAPABILITY),
         (
             200,
             "",
-            r#"{"box_id":"policy-box","network":{"outbound":{"mode":"enabled","proxy":"blue","udp":"proxy"}}}"#,
+            r#"{"box_id":"policy-box","status":"running","created_at":"","updated_at":"","image":"alpine","cpus":1,"memory_mib":512,"network":{"outbound":{"mode":"enabled","proxy":"blue","udp":"proxy"}}}"#,
         ),
     ])
     .await;
-    let status = network_at(url).managed_proxy_status().await.unwrap();
+    let status = crate::BoxliteRuntime::rest(authenticated(&url))
+        .unwrap()
+        .get_details("policy-box", true)
+        .await
+        .unwrap()
+        .unwrap()
+        .binding
+        .unwrap();
     assert_eq!(
         serde_json::to_value(status).unwrap(),
         serde_json::json!({"proxy":"blue","udp":"proxy"})
@@ -502,6 +753,48 @@ async fn managed_proxy_create_preserves_admission_and_optional_box_id() {
     use crate::{BoxOptions, BoxliteRuntime, ManagedCreateAdmission};
     for (proxy, status, body, expected, id) in [
         (
+            None,
+            408,
+            r#"[null,"array-box"]"#,
+            ManagedCreateAdmission::Unknown,
+            None,
+        ),
+        (
+            None,
+            408,
+            r#"{"boxId":"existing-box","network":"unavailable"}"#,
+            ManagedCreateAdmission::Admitted,
+            Some("existing-box"),
+        ),
+        (
+            Some("blue"),
+            502,
+            r#"{"network":{"outbound":false},"box_id":"existing-box"}"#,
+            ManagedCreateAdmission::Unknown,
+            Some("existing-box"),
+        ),
+        (
+            Some("blue"),
+            201,
+            r#"{"network":{"outbound":"invalid"},"box_id":"existing-box"}"#,
+            ManagedCreateAdmission::Unknown,
+            Some("existing-box"),
+        ),
+        (
+            Some("blue"),
+            201,
+            r#"{"box_id":"created-box","status":"running","created_at":"","updated_at":"","image":"alpine","cpus":1,"memory_mib":512,"network":{"outbound":{"mode":"enabled","proxy":"red","proxy":"blue"}}}"#,
+            ManagedCreateAdmission::Unknown,
+            Some("created-box"),
+        ),
+        (
+            None,
+            408,
+            r#"{"boxId":"other","boxId":"created-box"}"#,
+            ManagedCreateAdmission::Unknown,
+            None,
+        ),
+        (
             Some("build-egress"),
             400,
             r#"{"message":"invalid request"}"#,
@@ -549,7 +842,7 @@ async fn managed_proxy_create_preserves_admission_and_optional_box_id() {
         let runtime =
             BoxliteRuntime::rest(authenticated(&url).with_path_prefix("default")).unwrap();
         let result = runtime
-            .create_with_managed_outbound_proxy(BoxOptions::default(), None, proxy)
+            .create_with_proxy_preference(BoxOptions::default(), None, proxy, None)
             .await
             .err()
             .unwrap();
@@ -589,7 +882,7 @@ async fn managed_proxy_create_confirms_fractional_cpu_without_repeating_post() {
             ..Default::default()
         };
         let result = runtime
-            .create_with_managed_outbound_proxy(options, None, Some("office"))
+            .create_with_proxy_preference(options, None, Some("office"), None)
             .await;
         let requests = peer.await.unwrap();
         assert_eq!(requests.len(), 2);
@@ -617,7 +910,7 @@ async fn managed_proxy_create_returns_box_on_valid_acknowledgement() {
     let runtime =
         BoxliteRuntime::rest(BoxliteRestOptions::new(url).with_path_prefix("default")).unwrap();
     let box_handle = runtime
-        .create_with_managed_outbound_proxy(BoxOptions::default(), None, Some("build-egress"))
+        .create_with_proxy_preference(BoxOptions::default(), None, Some("build-egress"), None)
         .await
         .unwrap();
     assert_eq!(box_handle.id().as_str(), "created-box");
@@ -680,7 +973,7 @@ async fn managed_proxy_detail_confirms_binding_before_fractional_cpu_error() {
         ..Default::default()
     };
     let error = runtime
-        .create_with_managed_outbound_proxy(options, None, Some("blue"))
+        .create_with_proxy_preference(options, None, Some("blue"), None)
         .await
         .err()
         .expect("wrong CPU allocation");
@@ -695,6 +988,15 @@ async fn managed_proxy_detail_confirms_binding_before_fractional_cpu_error() {
 #[tokio::test]
 async fn managed_proxy_waiter_response_is_verified_by_box_id_without_recreating() {
     for (details, expected) in [
+        (r#"["created-box",{"outbound":{"proxy":"blue"}}]"#, false),
+        (
+            r#"{"box_id":"created-box","network":[{"proxy":"blue"}]}"#,
+            false,
+        ),
+        (
+            r#"{"box_id":"created-box","network":{"outbound":{"proxy":"red","proxy":"blue"}}}"#,
+            false,
+        ),
         (
             r#"{"box_id":"created-box","network":{"outbound":{"proxy":"blue","udp":"proxy"}}}"#,
             false,
@@ -728,7 +1030,7 @@ async fn managed_proxy_waiter_response_is_verified_by_box_id_without_recreating(
         .await;
         let runtime = crate::BoxliteRuntime::rest(BoxliteRestOptions::new(url)).unwrap();
         let result = runtime
-            .create_with_managed_outbound_proxy(crate::BoxOptions::default(), None, Some("blue"))
+            .create_with_proxy_preference(crate::BoxOptions::default(), None, Some("blue"), None)
             .await;
         assert_eq!(result.is_ok(), expected);
         if let Err(err) = result {
@@ -777,7 +1079,12 @@ async fn managed_proxy_udp_create_requires_the_exact_preference_on_the_same_box(
         .await;
         let runtime = BoxliteRuntime::rest(authenticated(&url)).unwrap();
         let result = runtime
-            .create_with_managed_proxy_udp(crate::BoxOptions::default(), None, "blue", udp)
+            .create_with_proxy_preference(
+                crate::BoxOptions::default(),
+                None,
+                Some("blue"),
+                Some(udp),
+            )
             .await;
         assert_eq!(result.is_ok(), expected);
         let requests = server.await.unwrap();
@@ -793,6 +1100,12 @@ async fn managed_proxy_udp_create_requires_the_exact_preference_on_the_same_box(
 async fn managed_proxy_udp_put_keeps_binding_out_of_rule_replacement() {
     use crate::OutboundUdpMode::{Blocked, Proxy};
     for (udp, wire, reply, expected) in [
+        (
+            Proxy,
+            "proxy",
+            r#"{"mode":"enabled","allow_net":[],"udp":"blocked","udp":"proxy"}"#,
+            false,
+        ),
         (
             Blocked,
             "blocked",

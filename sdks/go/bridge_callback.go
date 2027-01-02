@@ -519,8 +519,20 @@ func goBoxliteOnInfo(info *C.CBoxInfo, errPtr *C.CBoxliteError, userData unsafe.
 		return
 	}
 	v := cBoxInfoToGo(info)
+	var binding *ManagedProxyStatus
+	if net := info.network; net != nil && bool(net.proxy_known) {
+		binding = &ManagedProxyStatus{}
+		if net.outbound_proxy != nil {
+			name := C.GoString(net.outbound_proxy)
+			binding.Proxy = &name
+		}
+		if net.outbound_udp != nil {
+			mode := OutboundUDPMode(C.GoString(net.outbound_udp))
+			binding.UDP = &mode
+		}
+	}
 	C.boxlite_free_box_info(info)
-	ch <- infoResult{value: &v}
+	ch <- infoResult{value: &v, binding: binding}
 }
 
 //export goBoxliteOnInfoList
@@ -814,8 +826,9 @@ type registryListResult struct {
 }
 
 type infoResult struct {
-	value *BoxInfo
-	err   error
+	binding *ManagedProxyStatus
+	value   *BoxInfo
+	err     error
 }
 
 type infoListResult struct {

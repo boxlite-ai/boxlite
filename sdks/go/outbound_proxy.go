@@ -54,9 +54,9 @@ const (
 )
 
 type ProxyMutation struct {
-	State          ProxyMutationState
-	HTTPStatus     uint16
-	RegistrationID string // Set only on confirmed creation.
+	State          ProxyMutationState `json:"state"`
+	HTTPStatus     uint16             `json:"http_status"`
+	RegistrationID string             `json:"registration_id"` // Set only on confirmed creation.
 }
 
 type ProxyMutationError struct{ Outcome ProxyMutation }
@@ -65,28 +65,19 @@ func (e *ProxyMutationError) Error() string {
 	return fmt.Sprintf("boxlite: proxy change %s (HTTP %d)", e.Outcome.State, e.Outcome.HTTPStatus)
 }
 
-func proxyOutcome(value C.struct_CProxyMutation) ProxyMutation {
-	outcome := ProxyMutation{HTTPStatus: uint16(value.http_status), RegistrationID: C.GoString(&value.registration_id[0])}
-	switch value.state {
-	case C.ProxyRejected:
-		outcome.State = ProxyRejected
-	case C.ProxyAccepted:
-		outcome.State = ProxyAccepted
-	default:
-		outcome.State = ProxyUnknown
-	}
-	return outcome
-}
-
-func proxyMutationResult(code C.enum_BoxliteErrorCode, failure *C.CBoxliteError, value C.struct_CProxyMutation) (ProxyMutation, error) {
-	outcome := proxyOutcome(value)
+func proxyMutationResult(code C.enum_BoxliteErrorCode, failure *C.CBoxliteError, value *C.char) (ProxyMutation, error) {
+	defer C.boxlite_free_string(value)
 	if code != C.Ok {
-		return outcome, freeError(failure)
+		return ProxyMutation{State: ProxyRejected}, freeError(failure)
 	}
-	if outcome.State == ProxyUnknown || outcome.State == ProxyRejected {
-		return outcome, &ProxyMutationError{Outcome: outcome}
+	var result ProxyMutation
+	if json.Unmarshal([]byte(C.GoString(value)), &result) != nil || (result.State != ProxyAccepted && result.State != ProxyRejected && result.State != ProxyUnknown) {
+		result = ProxyMutation{State: ProxyUnknown}
 	}
-	return outcome, nil
+	if result.State != ProxyAccepted {
+		return result, &ProxyMutationError{Outcome: result}
+	}
+	return result, nil
 }
 
 // The native proxy operations are blocking. Cancellation is checked before I/O.
@@ -207,7 +198,7 @@ func (r *Runtime) mutateOutboundProxy(ctx context.Context, name string, update P
 		defer C.free(unsafe.Pointer(username))
 		defer C.free(unsafe.Pointer(password))
 	}
-	var value C.struct_CProxyMutation
+	var value *C.char
 	var failure C.CBoxliteError
 	var code C.enum_BoxliteErrorCode
 	switch method {
@@ -225,58 +216,28 @@ func (r *Runtime) mutateOutboundProxy(ctx context.Context, name string, update P
 	return proxyMutationResult(code, &failure, value)
 }
 
-// SetManagedProxy binds a registration, or requests unbind when name is nil.
-func (n *Network) SetManagedProxy(ctx context.Context, name *string) (ProxyMutation, error) {
-	result := ProxyMutation{State: ProxyRejected}
-	if n == nil {
-		return result, ErrRuntimeClosed
-	}
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	if n.handle == nil {
-		return result, ErrRuntimeClosed
-	}
-	if err := ctx.Err(); err != nil {
-		return result, err
-	}
-	cName, freeName, err := optionalProxyCString(name)
+// SetManagedProxy uses a binding-only outbound update. A nil name unbinds.
+func (n *Network) SetManagedProxy(ctx context.Context, name *string) error {
+	body, err := json.Marshal(map[string]*string{"proxy": name})
 	if err != nil {
-		return result, err
+		return err
 	}
-	defer freeName()
-	var value C.struct_CProxyMutation
-	var failure C.CBoxliteError
-	code := C.boxlite_network_set_managed_proxy(n.handle, cName, &value, &failure)
-	return proxyMutationResult(code, &failure, value)
+	err = n.sendPolicy(ctx, body, false)
+	if native, ok := err.(*Error); ok {
+		var receipt struct {
+			Kind string
+			ProxyMutation
+		}
+		if json.Unmarshal([]byte(native.Message), &receipt) == nil && receipt.Kind == "proxy_binding" {
+			return &ProxyMutationError{Outcome: receipt.ProxyMutation}
+		}
+	}
+	return err
 }
 
 type ManagedProxyStatus struct {
 	Proxy *string          `json:"proxy"`
 	UDP   *OutboundUDPMode `json:"udp,omitempty"`
-}
-
-func (n *Network) ManagedProxyStatus(ctx context.Context) (ManagedProxyStatus, error) {
-	var result ManagedProxyStatus
-	if n == nil {
-		return result, ErrRuntimeClosed
-	}
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	if n.handle == nil {
-		return result, ErrRuntimeClosed
-	}
-	if err := ctx.Err(); err != nil {
-		return result, err
-	}
-	var value *C.char
-	var failure C.CBoxliteError
-	code := C.boxlite_network_managed_proxy_status(n.handle, &value, &failure)
-	defer C.boxlite_free_string(value)
-	if code != C.Ok {
-		return result, freeError(&failure)
-	}
-	err := json.Unmarshal([]byte(C.GoString(value)), &result)
-	return result, err
 }
 
 type ManagedCreateAdmission string
@@ -300,57 +261,61 @@ func (e *ManagedCreateError) Error() string {
 
 func (e *ManagedCreateError) Unwrap() error { return e.Cause }
 
-// CreateWithOutboundProxy sends a registration name or omits it for nil.
-// Check the admission error before another create.
-func (r *Runtime) CreateWithOutboundProxy(ctx context.Context, image string, proxy *string, opts ...BoxOption) (*Box, error) {
-	return r.createWithProxy(ctx, image, proxy, nil, opts...)
+type proxySelection struct {
+	name *string
+	udp  []OutboundUDPMode
 }
 
-// CreateWithOutboundProxyUDP selects a proxy and an explicit UDP preference.
-func (r *Runtime) CreateWithOutboundProxyUDP(ctx context.Context, image, proxy string, udp OutboundUDPMode, opts ...BoxOption) (*Box, error) {
-	mode := string(udp)
-	return r.createWithProxy(ctx, image, &proxy, &mode, opts...)
+// WithOutboundProxy selects a Cloud registration. A nil name requests explicit
+// unbound creation. Omit this option for an ordinary local or remote create.
+func WithOutboundProxy(name *string, udp ...OutboundUDPMode) BoxOption {
+	return func(c *boxConfig) { c.checkpointOverride = true; c.proxy = &proxySelection{name, udp} }
 }
 
-func (r *Runtime) createWithProxy(ctx context.Context, image string, proxy, udp *string, opts ...BoxOption) (*Box, error) {
-	unlock, err := r.lockProxyRuntime(ctx)
+func (p *proxySelection) apply(options *C.CBoxliteOptions) error {
+	name, freeName, err := optionalProxyCString(p.name)
 	if err != nil {
-		return nil, err
-	}
-	defer unlock()
-	cfg := &boxConfig{}
-	for _, option := range opts {
-		option(cfg)
-	}
-	cOpts, err := buildCOptions(image, cfg)
-	if err != nil {
-		return nil, err
-	}
-	defer C.boxlite_options_free(cOpts)
-	cName, freeName, err := optionalProxyCString(proxy)
-	if err != nil {
-		return nil, err
+		return err
 	}
 	defer freeName()
-	cUDP, freeUDP, err := optionalProxyCString(udp)
+	var mode *string
+	if len(p.udp) > 1 {
+		return fmt.Errorf("expected at most one UDP preference")
+	}
+	if len(p.udp) == 1 {
+		value := string(p.udp[0])
+		mode = &value
+	}
+	udp, freeUDP, err := optionalProxyCString(mode)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	defer freeUDP()
-	var handle *C.CBoxHandle
-	var value C.struct_CManagedCreateOutcome
-	var failure C.CBoxliteError
-	code := C.boxlite_create_box_with_managed_proxy(r.handle, cOpts, cName, cUDP, &handle, &value, &failure)
-	defer C.boxlite_free_string(value.box_id)
-	if code == C.Ok {
-		return newBoxFromHandle(r, handle, cfg.name), nil
+	if C.boxlite_options_set_outbound_proxy(options, name, udp) != C.Ok {
+		return &Error{Code: ErrInvalidArgument, Message: "invalid outbound proxy selection"}
 	}
-	admission := ManagedCreateUnknown
-	switch value.admission {
-	case C.ManagedCreateRejected:
-		admission = ManagedCreateRejected
-	case C.ManagedCreateAdmitted:
-		admission = ManagedCreateAdmitted
+	return nil
+}
+
+func (c *boxConfig) creationError(err error, admission ManagedCreateAdmission) error {
+	if c.proxy == nil {
+		return err
 	}
-	return nil, &ManagedCreateError{Admission: admission, HTTPStatus: uint16(value.http_status), BoxID: C.GoString(value.box_id), Cause: freeError(&failure)}
+	result := &ManagedCreateError{Admission: admission, Cause: err}
+	if native, ok := err.(*Error); ok && admission == ManagedCreateUnknown {
+		var receipt struct {
+			Kind       string
+			Admission  ManagedCreateAdmission
+			HTTPStatus uint16 `json:"http_status"`
+			BoxID      string `json:"box_id"`
+			Detail     string
+		}
+		if json.Unmarshal([]byte(native.Message), &receipt) == nil && receipt.Kind == "proxy_create" {
+			result.Admission = receipt.Admission
+			result.HTTPStatus = receipt.HTTPStatus
+			result.BoxID = receipt.BoxID
+			result.Cause = &Error{Code: native.Code, Message: receipt.Detail}
+		}
+	}
+	return result
 }

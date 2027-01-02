@@ -193,46 +193,71 @@ func (r *Runtime) Shutdown(ctx context.Context, timeout time.Duration) error {
 
 // Create creates and returns a new box.
 func (r *Runtime) Create(ctx context.Context, image string, opts ...BoxOption) (*Box, error) {
-	r.ensureDrainRunning()
-
 	cfg := &boxConfig{}
-	for _, o := range opts {
-		o(cfg)
+	for _, option := range opts {
+		option(cfg)
 	}
-
-	cOpts, err := buildCOptions(image, cfg)
+	options, err := buildCOptions(image, cfg)
 	if err != nil {
-		return nil, err
+		return nil, cfg.creationError(err, ManagedCreateRejected)
 	}
-
+	if err = r.beginSubmission(ctx); err != nil {
+		C.boxlite_options_free(options)
+		return nil, cfg.creationError(err, ManagedCreateRejected)
+	}
 	ch := make(chan handleResult[*C.CBoxHandle], 1)
 	h := registerHandleForDispatch(cgo.NewHandle(ch))
-
 	var cerr C.CBoxliteError
-	code := C.boxlite_create_box(r.handle, cOpts, C.cbCreateBox(), handleToPtr(h), &cerr)
+	code := C.boxlite_create_box(r.handle, options, C.cbCreateBox(), handleToPtr(h), &cerr)
+	r.agentMu.RUnlock()
 	if code != C.Ok {
 		deleteHandleForDispatch(h)
-		// boxlite_create_box consumes opts on success but not on synchronous failure.
-		C.boxlite_options_free(cOpts)
-		return nil, freeError(&cerr)
+		C.boxlite_options_free(options)
+		return nil, cfg.creationError(freeError(&cerr), ManagedCreateRejected)
 	}
-
+	var cause error
 	select {
 	case res := <-ch:
 		if res.err != nil {
-			return nil, res.err
+			return nil, cfg.creationError(res.err, ManagedCreateUnknown)
 		}
 		return newBoxFromHandle(r, res.value, cfg.name), nil
 	case <-ctx.Done():
-		// Caller's ctx fired before the create completed. The Tokio task is
-		// still running on the C side; if it succeeds, abandonAsync force-
-		// removes the orphan box so we don't leak a live VM.
-		abandonAsync(ch, h, r.closing, r.forceRemoveOrphanBox)
-		return nil, ctx.Err()
+		cause = ctx.Err()
 	case <-r.closing:
-		abandonAsync(ch, h, r.closing, r.forceRemoveOrphanBox)
-		return nil, ErrRuntimeClosed
+		cause = ErrRuntimeClosed
 	}
+	// Preserve evidence already delivered. Never wait for a late acknowledgement.
+	select {
+	case res := <-ch:
+		if res.err != nil && cfg.proxy != nil {
+			return nil, cfg.creationError(res.err, ManagedCreateUnknown)
+		}
+		if res.value != nil {
+			go r.forceRemoveOrphanBox(res.value)
+		}
+	default:
+		abandonAsync(ch, h, r.closing, r.forceRemoveOrphanBox)
+	}
+	return nil, cfg.creationError(cause, ManagedCreateUnknown)
+}
+
+// beginSubmission pins the runtime only until native code has cloned it.
+func (r *Runtime) beginSubmission(ctx context.Context) error {
+	if r == nil {
+		return ErrRuntimeClosed
+	}
+	r.agentMu.RLock()
+	if r.agentClosed || r.handle == nil {
+		r.agentMu.RUnlock()
+		return ErrRuntimeClosed
+	}
+	if err := ctx.Err(); err != nil {
+		r.agentMu.RUnlock()
+		return err
+	}
+	r.ensureDrainRunning()
+	return nil
 }
 
 // GetOrCreate returns the box with the given name, creating it only if no box
@@ -257,23 +282,30 @@ func (r *Runtime) Create(ctx context.Context, image string, opts ...BoxOption) (
 // plane's unique box id, so a replayed CREATE_BOX re-adopts the orphan.
 // Force-removing only the created case on cancel is a tracked follow-up.
 func (r *Runtime) GetOrCreate(ctx context.Context, image string, opts ...BoxOption) (*Box, bool, error) {
-	r.ensureDrainRunning()
 
 	cfg := &boxConfig{}
 	for _, o := range opts {
 		o(cfg)
 	}
 
+	if cfg.proxy != nil {
+		return nil, false, &Error{Code: ErrInvalidArgument, Message: "proxy selection requires Create"}
+	}
 	cOpts, err := buildCOptions(image, cfg)
 	if err != nil {
 		return nil, false, err
 	}
 
+	if err = r.beginSubmission(ctx); err != nil {
+		C.boxlite_options_free(cOpts)
+		return nil, false, err
+	}
 	ch := make(chan handleResult[boxAndCreated], 1)
 	h := registerHandleForDispatch(cgo.NewHandle(ch))
 
 	var cerr C.CBoxliteError
 	code := C.boxlite_get_or_create_box(r.handle, cOpts, C.cbGetOrCreateBox(), handleToPtr(h), &cerr)
+	r.agentMu.RUnlock()
 	if code != C.Ok {
 		deleteHandleForDispatch(h)
 		// boxlite_get_or_create_box consumes opts on success but not on synchronous failure.
@@ -536,35 +568,22 @@ func claimOrFreePayload[P any](h cgo.Handle, payload *P, free func(*P)) bool {
 	return false
 }
 
-// abandonAsync runs after the caller's context cancelled but the C-side
-// Tokio task is still in flight. The Tokio task always completes and posts
-// to ch; we wait, free the cgo.Handle to reclaim the table slot, and run
-// optional resource cleanup (force-remove orphan VMs, free orphan handles).
-// The wait runs in a detached goroutine so the caller returns ctx.Err()
-// immediately, honouring Go context norms.
-//
-// `closing` is the runtime's close-broadcast channel. If Close fires before
-// the Tokio task delivers, the goroutine wakes up and Deletes the handle
-// without orphan-cleanup — the runtime is going away, all its boxes/images
-// are about to be released by boxlite_runtime_free anyway.
+// The callback owns delivery once it wins the token, even during Close.
 func abandonAsync[T any](ch chan handleResult[T], h cgo.Handle, closing <-chan struct{}, cleanup func(T)) {
 	go func() {
+		var res handleResult[T]
 		select {
-		case res := <-ch:
-			// The dispatch callback (in bridge_callback.go) already
-			// `defer h.Delete()`'d after sending on ch. claim here is
-			// idempotent: if the dispatch claimed first we silently
-			// no-op, and if our claim wins (rare — only if the
-			// dispatch's claim raced our wakeup), we Delete.
+		case res = <-ch:
 			deleteHandleForDispatch(h)
-			if res.err == nil && cleanup != nil {
-				cleanup(res.value)
-			}
 		case <-closing:
-			// Dispatch may still race us through the drain goroutine
-			// that's running between Close's close(closing) and
-			// stopDrain. claim coordinates the single Delete.
-			deleteHandleForDispatch(h)
+			if claimHandleForDispatch(h) {
+				h.Delete()
+				return
+			}
+			res = <-ch
+		}
+		if res.err == nil && cleanup != nil {
+			cleanup(res.value)
 		}
 	}()
 }
@@ -595,19 +614,25 @@ func drainAndDelete[T any](ch <-chan T, h cgo.Handle, closing <-chan struct{}) {
 	}()
 }
 
-// forceRemoveOrphanBox best-effort destroys a box that the C side
-// successfully created after the caller's ctx had already cancelled. We have
-// no caller ctx here, so cap cleanup at 30s with a background context.
+// Only the embedded backend can remove by original ID without alias resolution.
+// A canceled remote create may persist and must be reconciled by the caller.
 func (r *Runtime) forceRemoveOrphanBox(handle *C.CBoxHandle) {
 	if handle == nil {
 		return
 	}
-	box := newBoxFromHandle(r, handle, "")
-	defer box.Close()
-	cctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	_ = box.Stop(cctx)
-	if id := box.ID(); id != "" {
-		_ = r.ForceRemove(cctx, id)
+	defer C.boxlite_box_free(handle)
+	if r.beginSubmission(context.Background()) != nil {
+		return
 	}
+	ch := make(chan error, 1)
+	h := registerHandleForDispatch(cgo.NewHandle(ch))
+	var cerr C.CBoxliteError
+	code := C.boxlite_internal_go_remove_created(r.handle, handle, C.cbRemoveBox(), handleToPtr(h), &cerr)
+	r.agentMu.RUnlock()
+	if code != C.Ok {
+		deleteHandleForDispatch(h)
+		_ = freeError(&cerr)
+		return
+	}
+	abandonAsyncErr(ch, h, r.closing)
 }

@@ -450,6 +450,11 @@ pub enum RuntimeEvent {
     },
 
     /* Lifecycle */
+    ManagedCreate {
+        cb: CBoxCreateBoxFn,
+        user_data: usize,
+        result: Result<OwnedFfiPtr<crate::CBoxHandle>, boxlite::ManagedCreateError>,
+    },
     CreateBox {
         cb: CBoxCreateBoxFn,
         user_data: usize,
@@ -596,6 +601,7 @@ pub enum RuntimeEvent {
         result: Result<OwnedFfiPtr<crate::ssh::CSshStatus>, BoxliteError>,
     },
     Info {
+        liveness: std::sync::Arc<crate::runtime::RuntimeLiveness>,
         cb: CBoxInfoFn,
         user_data: usize,
         result: Result<OwnedFfiPtr<CBoxInfo>, BoxliteError>,

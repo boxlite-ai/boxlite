@@ -72,6 +72,33 @@ defer worker.Close()
 Close the handle when finished. Operations check context cancellation before
 starting the native call. An in-flight request runs to completion or timeout.
 
+### Organization outbound proxies
+
+With a Cloud runtime and a registered proxy, pass a selection to Create.
+
+```go
+name := "office"
+box, err := runtime.Create(ctx, "alpine", boxlite.WithOutboundProxy(&name, boxlite.UDPProxy))
+```
+
+Omit the option for ordinary creation. Use `WithOutboundProxy(nil)` for an
+explicitly unbound Cloud Box.
+
+A checkpoint inherits its network settings.
+GetOrCreate and RunnerCreate reject explicit proxy selections.
+
+Check `*boxlite.ManagedCreateError` with `errors.As` before retrying a failed
+managed create. Check the reported Box ID even on timeout. Cancellation can
+leave a remote Box on Cloud or Serve because automatic removal by name could
+delete another Box.
+
+Call `box.Details(ctx, true)` to verify a binding. A nil Binding in an ordinary
+lookup means unavailable.
+
+Use `network.SetManagedProxy(ctx, &name)` or pass nil to
+unbind without changing rules. A `*boxlite.ProxyMutationError` carries the
+server status and whether the update was rejected or remains uncertain.
+
 ### Managed checkpoints
 
 Only `WithName` may accompany `WithCheckpoint`, including when another option

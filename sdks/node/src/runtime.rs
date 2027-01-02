@@ -35,34 +35,6 @@ impl JsBoxlite {
         JsOutboundProxyHandle { handle }.into_object(env)
     }
 
-    #[napi]
-    pub fn create_with_outbound_proxy<'env>(
-        &self,
-        env: &'env Env,
-        options: JsBoxOptions,
-        proxy: Option<String>,
-        name: Option<String>,
-        udp: Option<String>,
-    ) -> Result<PromiseRaw<'env, Object<'env>>> {
-        let runtime = Arc::clone(&self.runtime);
-        env.spawn_future_with_callback(
-            async move {
-                let udp = udp
-                    .as_deref()
-                    .map(str::parse)
-                    .transpose()
-                    .map_err(map_err)?;
-                let options = boxlite::CreateBoxOptions::try_from(options).map_err(map_err)?;
-                let result = runtime
-                    .create_with_proxy_preference(options, name, proxy.as_deref(), udp)
-                    .await;
-                Ok(JsManagedCreateResult {
-                    result: result.map(Arc::new),
-                })
-            },
-            |env, result| result.into_object(env),
-        )
-    }
     /// Create a new runtime with custom options.
     ///
     /// # Arguments
@@ -177,14 +149,47 @@ impl JsBoxlite {
     /// }, 'my-python-box');
     /// ```
     #[napi]
-    pub async fn create(&self, options: JsBoxOptions, name: Option<String>) -> Result<JsBox> {
+    pub fn create(
+        &self,
+        env: Env,
+        options: Object<'_>,
+        name: Option<String>,
+    ) -> Result<AsyncBlock<JsBox>> {
         let runtime = Arc::clone(&self.runtime);
-        let options = boxlite::CreateBoxOptions::try_from(options).map_err(map_err)?;
-        let handle = runtime.create(options, name).await.map_err(map_err)?;
-
-        Ok(JsBox {
-            handle: Arc::new(handle),
-        })
+        let CreateSelection {
+            options,
+            proxy,
+            udp,
+        } = CreateSelection::from_object(&env, options)?;
+        AsyncBlockBuilder::build_with_map(
+            &env,
+            async move {
+                if proxy.is_none() && udp.is_none() {
+                    let options = boxlite::CreateBoxOptions::try_from(options).map_err(map_err)?;
+                    return Ok(Ok(runtime.create(options, name).await.map_err(map_err)?));
+                }
+                let result: std::result::Result<_, boxlite::ManagedCreateError> = async {
+                    let udp = udp.as_deref().map(str::parse).transpose()?;
+                    let options = boxlite::CreateBoxOptions::try_from(options)?;
+                    runtime
+                        .create_with_proxy_preference(
+                            options,
+                            name,
+                            proxy.flatten().as_deref(),
+                            udp,
+                        )
+                        .await
+                }
+                .await;
+                Ok(result)
+            },
+            |env, result| match result {
+                Ok(handle) => Ok(JsBox {
+                    handle: Arc::new(handle),
+                }),
+                Err(error) => create_error(env, error),
+            },
+        )
     }
 
     /// Get an existing box by name, or create a new one if it doesn't exist.
@@ -208,22 +213,36 @@ impl JsBoxlite {
     /// const box = result.box;
     /// ```
     #[napi]
-    pub async fn get_or_create(
+    pub fn get_or_create(
         &self,
-        options: JsBoxOptions,
+        env: Env,
+        options: Object<'_>,
         name: Option<String>,
-    ) -> Result<JsGetOrCreateResult> {
+    ) -> Result<AsyncBlock<JsGetOrCreateResult>> {
         let runtime = Arc::clone(&self.runtime);
-        let options = boxlite::CreateBoxOptions::try_from(options).map_err(map_err)?;
-        let (handle, created) = runtime
-            .get_or_create(options, name)
-            .await
-            .map_err(map_err)?;
-
-        Ok(JsGetOrCreateResult {
-            inner_handle: Arc::new(handle),
-            inner_created: created,
-        })
+        let CreateSelection {
+            options,
+            proxy,
+            udp,
+        } = CreateSelection::from_object(&env, options)?;
+        AsyncBlockBuilder::build_with_map(
+            &env,
+            async move {
+                if proxy.is_some() || udp.is_some() {
+                    return Err(Error::from_reason("proxy selection requires create"));
+                }
+                let options = boxlite::CreateBoxOptions::try_from(options).map_err(map_err)?;
+                let (handle, created) = runtime
+                    .get_or_create(options, name)
+                    .await
+                    .map_err(map_err)?;
+                Ok(JsGetOrCreateResult {
+                    inner_handle: Arc::new(handle),
+                    inner_created: created,
+                })
+            },
+            |_, result| Ok(result),
+        )
     }
 
     /// List all boxes managed by this runtime.
@@ -264,10 +283,14 @@ impl JsBoxlite {
     /// }
     /// ```
     #[napi]
-    pub async fn get_info(&self, id_or_name: String) -> Result<Option<JsBoxInfo>> {
+    pub async fn get_info(
+        &self,
+        id_or_name: String,
+        verify_proxy: Option<bool>,
+    ) -> Result<Option<JsBoxInfo>> {
         let runtime = Arc::clone(&self.runtime);
         Ok(runtime
-            .get_info(&id_or_name)
+            .get_details(&id_or_name, verify_proxy.unwrap_or(false))
             .await
             .map_err(map_err)?
             .map(JsBoxInfo::from))
@@ -446,66 +469,42 @@ pub struct JsGetOrCreateResult {
     inner_created: bool,
 }
 
-#[napi(object)]
-pub struct JsManagedCreateFailure {
-    pub admission: String,
-    pub http_status: Option<u32>,
-    pub box_id: Option<String>,
-    pub message: String,
-}
-
-impl std::fmt::Debug for JsManagedCreateFailure {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("JsManagedCreateFailure")
-            .field("http_status", &self.http_status)
-            .finish_non_exhaustive()
+// Keep the original JS Error alive when the Promise rejects.
+fn create_error(env: Env, error: boxlite::ManagedCreateError) -> Result<JsBox> {
+    let mut object = env.create_error(map_err(error.source))?;
+    object.set_named_property("admission", error.admission.as_str())?;
+    if let Some(status) = error.http_status {
+        object.set_named_property("httpStatus", u32::from(status))?;
     }
-}
-
-struct JsManagedCreateResult {
-    result: std::result::Result<Arc<boxlite::LiteBox>, boxlite::ManagedCreateError>,
-}
-
-impl std::fmt::Debug for JsManagedCreateResult {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("JsManagedCreateResult")
-            .field("created", &self.result.is_ok())
-            .finish_non_exhaustive()
+    if let Some(id) = error.box_id {
+        object.set_named_property("boxId", id.as_str())?;
     }
+    Err(Error::from(object.into_unknown(&env)?))
 }
 
-impl JsManagedCreateResult {
-    fn into_object(self, env: &Env) -> Result<Object<'_>> {
-        let mut object = Object::new(env)?;
-        let result = std::rc::Rc::new(self);
-        let created = result.clone();
-        object.define_properties(&[
-            napi::Property::new()
-                .with_utf8_name("box")?
-                .with_getter_closure(move |_, _| Ok(created.get_box())),
-            napi::Property::new()
-                .with_utf8_name("error")?
-                .with_getter_closure(move |_, _| Ok(result.error())),
-        ])?;
-        Ok(object)
-    }
+struct CreateSelection {
+    options: JsBoxOptions,
+    proxy: Option<Option<String>>,
+    udp: Option<String>,
+}
 
-    fn get_box(&self) -> Option<JsBox> {
-        self.result.as_ref().ok().map(|handle| JsBox {
-            handle: Arc::clone(handle),
+impl CreateSelection {
+    fn from_object(env: &Env, object: Object<'_>) -> Result<Self> {
+        let proxy = match object.get_named_property::<Either3<String, Null, Undefined>>("proxy")? {
+            Either3::A(value) => Some(Some(value)),
+            Either3::B(_) => Some(None),
+            Either3::C(_) => None,
+        };
+        let udp = match object.get_named_property::<Either<String, Undefined>>("udp")? {
+            Either::A(mode) => Some(mode),
+            Either::B(_) => None,
+        };
+        let options = JsBoxOptions::from_unknown(object.into_unknown(env)?)?;
+        Ok(Self {
+            options,
+            proxy,
+            udp,
         })
-    }
-
-    fn error(&self) -> Option<JsManagedCreateFailure> {
-        self.result
-            .as_ref()
-            .err()
-            .map(|error| JsManagedCreateFailure {
-                admission: error.admission.as_str().into(),
-                http_status: error.http_status.map(u32::from),
-                box_id: error.box_id.as_ref().map(|id| id.as_str().to_owned()),
-                message: error.source.to_string(),
-            })
     }
 }
 
@@ -532,7 +531,7 @@ mod tests {
     use crate::outbound_proxy::{JsProxyCredentialInput, JsProxyUpdate};
 
     #[test]
-    fn managed_proxy_debug_omits_credentials_and_error_details() {
+    fn managed_proxy_debug_omits_credentials() {
         let update = JsProxyUpdate {
             url: Some("https://private.example".into()),
             credential: Some(JsProxyCredentialInput {
@@ -548,17 +547,7 @@ mod tests {
         let handle = JsOutboundProxyHandle {
             handle: runtime.outbound_proxies().unwrap(),
         };
-        let result = JsManagedCreateResult {
-            result: Err(boxlite::BoxliteError::Network("private-error".into()).into()),
-        };
-        let failure = result.error().unwrap();
-        assert!(failure.message.contains("private-error"));
-        for output in [
-            format!("{update:?}"),
-            format!("{handle:?}"),
-            format!("{result:?}"),
-            format!("{failure:?}"),
-        ] {
+        for output in [format!("{update:?}"), format!("{handle:?}")] {
             assert!(!output.contains("private"));
         }
     }

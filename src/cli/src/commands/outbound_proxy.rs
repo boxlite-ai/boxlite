@@ -172,14 +172,11 @@ pub async fn execute(args: OutboundProxyArgs, global: &GlobalFlags) -> Result<()
             report(box_handle.network().set_managed_proxy(None).await?)?;
         }
         Status { box_id } => {
-            let box_handle = runtime
-                .get(&box_id)
+            let details = runtime
+                .get_details(&box_id, true)
                 .await?
                 .ok_or_else(|| anyhow::anyhow!("Box not found"))?;
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&box_handle.network().managed_proxy_status().await?)?
-            );
+            println!("{}", serde_json::to_string_pretty(&details.binding)?);
         }
     }
     Ok(())

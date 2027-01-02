@@ -7,6 +7,7 @@ import "C"
 import (
 	"context"
 	"runtime/cgo"
+	"strings"
 	"time"
 	"unsafe"
 )
@@ -126,6 +127,21 @@ type ResolvedImage struct {
 
 // Info returns information about the box.
 func (b *Box) Info(ctx context.Context) (*BoxInfo, error) {
+	details, err := b.Details(ctx, false)
+	if err != nil {
+		return nil, err
+	}
+	return details.Info, nil
+}
+
+// BoxDetails carries binding evidence when available from the same lookup.
+type BoxDetails struct {
+	Info    *BoxInfo
+	Binding *ManagedProxyStatus
+}
+
+// Details checks Cloud support first when verifyProxy is true.
+func (b *Box) Details(ctx context.Context, verifyProxy bool) (*BoxDetails, error) {
 	handle, unlock, err := b.acquire()
 	if err != nil {
 		return nil, err
@@ -137,7 +153,12 @@ func (b *Box) Info(ctx context.Context) (*BoxInfo, error) {
 	h := registerHandleForDispatch(cgo.NewHandle(ch))
 
 	var cerr C.CBoxliteError
-	code := C.boxlite_box_info(handle, C.cbInfo(), handleToPtr(h), &cerr)
+	var code C.enum_BoxliteErrorCode
+	if verifyProxy {
+		code = C.boxlite_internal_go_box_details(handle, C.cbInfo(), handleToPtr(h), &cerr)
+	} else {
+		code = C.boxlite_box_info(handle, C.cbInfo(), handleToPtr(h), &cerr)
+	}
 	unlock()
 	if code != C.Ok {
 		deleteHandleForDispatch(h)
@@ -153,7 +174,10 @@ func (b *Box) Info(ctx context.Context) (*BoxInfo, error) {
 			}
 			b.mu.Unlock()
 		}
-		return res.value, res.err
+		if res.err != nil {
+			return nil, res.err
+		}
+		return &BoxDetails{Info: res.value, Binding: res.binding}, nil
 	case <-ctx.Done():
 		drainAndDelete(ch, h, b.runtime.closing)
 		return nil, ctx.Err()
@@ -191,8 +215,20 @@ func (r *Runtime) ListInfo(ctx context.Context) ([]BoxInfo, error) {
 
 // GetInfo retrieves info for a box by ID or name without attaching a handle.
 func (r *Runtime) GetInfo(ctx context.Context, idOrName string) (*BoxInfo, error) {
+	d, err := r.GetDetails(ctx, idOrName, false)
+	if err != nil {
+		return nil, err
+	}
+	return d.Info, nil
+}
+
+// GetDetails reads metadata and optional proxy evidence without a second Box request.
+func (r *Runtime) GetDetails(ctx context.Context, idOrName string, verifyProxy bool) (*BoxDetails, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
+	}
+	if strings.IndexByte(idOrName, 0) >= 0 {
+		return nil, &Error{Code: ErrInvalidArgument, Message: "Box ID or name cannot contain NUL"}
 	}
 	// Native submission takes ownership of its own runtime reference.
 	// Keep the handle alive through that call, never across callback delivery.
@@ -210,7 +246,12 @@ func (r *Runtime) GetInfo(ctx context.Context, idOrName string) (*BoxInfo, error
 	h := registerHandleForDispatch(cgo.NewHandle(ch))
 
 	var cerr C.CBoxliteError
-	code := C.boxlite_get_info(r.handle, cID, C.cbInfo(), handleToPtr(h), &cerr)
+	var code C.enum_BoxliteErrorCode
+	if verifyProxy {
+		code = C.boxlite_internal_go_get_details(r.handle, cID, C.cbInfo(), handleToPtr(h), &cerr)
+	} else {
+		code = C.boxlite_get_info(r.handle, cID, C.cbInfo(), handleToPtr(h), &cerr)
+	}
 	r.agentMu.RUnlock()
 	if code != C.Ok {
 		deleteHandleForDispatch(h)
@@ -219,7 +260,10 @@ func (r *Runtime) GetInfo(ctx context.Context, idOrName string) (*BoxInfo, error
 
 	select {
 	case res := <-ch:
-		return res.value, res.err
+		if res.err != nil {
+			return nil, res.err
+		}
+		return &BoxDetails{Info: res.value, Binding: res.binding}, nil
 	case <-ctx.Done():
 		drainAndDelete(ch, h, r.closing)
 		return nil, ctx.Err()

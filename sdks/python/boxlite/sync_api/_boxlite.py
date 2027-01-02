@@ -11,6 +11,8 @@ from typing import TYPE_CHECKING, Optional
 
 from greenlet import greenlet
 
+_UNSET = object()
+
 if TYPE_CHECKING:
     from ..boxlite import (
         Boxlite,
@@ -285,6 +287,9 @@ class SyncBoxlite:
         self,
         options: "BoxOptions",
         name: str | None = None,
+        *,
+        proxy: str | None | object = _UNSET,
+        udp: str | None = None,
     ) -> "SyncBox":
         """
         Create a new box.
@@ -306,25 +311,11 @@ class SyncBoxlite:
         self._require_started()
         from ._box import SyncBox
 
-        native_box = self._sync(self._boxlite.create(options, name=name))
+        selection = {} if proxy is _UNSET else {"proxy": proxy}
+        if udp is not None:
+            selection["udp"] = udp
+        native_box = self._sync(self._boxlite.create(options, name=name, **selection))
         return SyncBox(self, native_box)
-
-    def create_with_outbound_proxy(
-        self,
-        options: "BoxOptions",
-        proxy: str | None,
-        name: str | None = None,
-        *,
-        udp: str | None = None,
-    ) -> "SyncBox":
-        """Create with an explicit Cloud registration name or unbound selection."""
-        self._require_started()
-        from ._box import SyncBox
-
-        box = self._sync(
-            self._boxlite.create_with_outbound_proxy(options, proxy, name, udp=udp)
-        )
-        return SyncBox(self, box)
 
     def outbound_proxies(self):
         """Open the Cloud organization's outbound proxy registry."""

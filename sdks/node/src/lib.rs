@@ -62,3 +62,6 @@ pub use snapshot_options::{JsCloneOptions, JsExportOptions, JsSnapshotOptions};
 pub use snapshots::{JsSnapshotHandle, JsSnapshotInfo};
 pub use ssh::{JsSshAccount, JsSshCaConfig, JsSshConfig, JsSshHandle, JsSshStatus};
 pub use volumes::{JsVolumeHandle, JsVolumeInfo};
+
+#[napi_derive::napi]
+pub const OUTBOUND_PROXY_CONTRACT: u32 = 1;

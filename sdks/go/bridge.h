@@ -7,6 +7,10 @@
 
 #include "boxlite.h"
 
+extern enum BoxliteErrorCode boxlite_internal_go_remove_created(CBoxliteRuntime*, CBoxHandle*, CBoxRemoveBoxCb, void*, CBoxliteError*);
+extern enum BoxliteErrorCode boxlite_internal_go_box_details(CBoxHandle*, CBoxInfoCb, void*, CBoxliteError*);
+extern enum BoxliteErrorCode boxlite_internal_go_get_details(CBoxliteRuntime*,const char*, CBoxInfoCb,void*,CBoxliteError*);
+
 extern CBoxStdoutCb cbStdout(void);
 extern CBoxStderrCb cbStderr(void);
 extern CBoxExitCb cbExit(void);

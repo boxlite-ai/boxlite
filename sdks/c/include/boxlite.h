@@ -79,18 +79,6 @@ typedef enum BoxlitePortProtocol {
   BoxlitePortProtocolUdp = 1,
 } BoxlitePortProtocol;
 
-typedef enum CProxyMutationState {
-  ProxyRejected = 0,
-  ProxyAccepted = 1,
-  ProxyUnknown = 2,
-} CProxyMutationState;
-
-typedef enum CManagedCreateAdmission {
-  ManagedCreateRejected = 0,
-  ManagedCreateAdmitted = 1,
-  ManagedCreateUnknown = 2,
-} CManagedCreateAdmission;
-
 typedef enum BoxliteRegistryTransport {
   BoxliteRegistryTransportHttps = 0,
   BoxliteRegistryTransportHttp = 1,
@@ -692,6 +680,11 @@ typedef struct CNetworkInfo {
   // Owned outbound exclusions. A present empty list marks extended allows.
   char **deny_net;
   int deny_net_count;
+  // False if this inspection cannot confirm a proxy binding.
+  bool proxy_known;
+  // Borrowed until Box info is freed. NULL with proxy_known means unbound.
+  char *outbound_proxy;
+  char *outbound_udp;
 } CNetworkInfo;
 
 typedef struct CBoxInfo {
@@ -829,21 +822,6 @@ typedef struct BoxliteSocketAddress {
   uint16_t port;
   const char *path;
 } BoxliteSocketAddress;
-
-// Outcome of a single registry or binding write.
-typedef struct CProxyMutation {
-  enum CProxyMutationState state;
-  uint16_t http_status;
-  // NUL-terminated UUID on confirmed creation, empty otherwise. No free required.
-  char registration_id[37];
-} CProxyMutation;
-
-// Admission evidence on a failed create. Free box_id with boxlite_free_string.
-typedef struct CManagedCreateOutcome {
-  enum CManagedCreateAdmission admission;
-  uint16_t http_status;
-  char *box_id;
-} CManagedCreateOutcome;
 
 // A registry login the server pulls private images with. It has no
 // password field: the server never returns one.
@@ -1993,6 +1971,8 @@ enum BoxliteErrorCode boxlite_network_update_inbound(CBoxNetworkHandle *network,
                                                      const char *policy_json,
                                                      CBoxliteError *out_error);
 
+// Send {"proxy":"office"} or {"proxy":null} alone to bind or unbind.
+// Unconfirmed writes return a proxy_binding JSON error with state and HTTP status.
 // Replace outbound policy from {"mode":"enabled","allow_net":["example.com"]}.
 // An empty allowlist removes only the allowlist restriction. Include active
 // denials in deny_net or pass deny_net: [] to clear them explicitly.
@@ -2102,6 +2082,13 @@ enum BoxliteErrorCode boxlite_tunnel_forward(CBoxTunnelHandle *tunnel,
                                              const struct BoxliteSocketAddress *listen,
                                              CTunnelForwarderHandle **out_forwarder,
                                              CBoxliteError *out_error);
+
+// Copy a registered proxy name and optional UDP mode ("blocked" or "proxy").
+// NULL for both selects an unbound Cloud Box. Omit this call for ordinary creation.
+// An invalid selection prevents creation until replaced by a valid one.
+enum BoxliteErrorCode boxlite_options_set_outbound_proxy(CBoxliteOptions *opts,
+                                                         const char *name,
+                                                         const char *udp);
 
 enum BoxliteErrorCode boxlite_options_new(const char *image,
                                           CBoxliteOptions **out_opts,
@@ -2283,23 +2270,26 @@ void boxlite_options_set_cmd(CBoxliteOptions *opts, const char *const *args, int
 
 void boxlite_options_free(CBoxliteOptions *opts);
 
-// Read a public registry item, or list when name is NULL. Free *out_json with boxlite_free_string.
+// Read a public registry item, or list when name is NULL.
+// Free returned JSON with boxlite_free_string.
 enum BoxliteErrorCode boxlite_outbound_proxy_read(CBoxliteRuntime *runtime,
                                                   const char *name,
                                                   char **out_json,
                                                   CBoxliteError *out_error);
 
 // Register an endpoint. Username and password must both be NULL or both be set.
+// Free returned JSON with boxlite_free_string.
 enum BoxliteErrorCode boxlite_outbound_proxy_create(CBoxliteRuntime *runtime,
                                                     const char *name,
                                                     const char *url,
                                                     const char *username,
                                                     const char *password,
-                                                    struct CProxyMutation *out,
+                                                    char **out,
                                                     CBoxliteError *out_error);
 
 // PATCH the registration returned by GET. To keep a login, omit both
 // credential fields. To replace it, supply both fields and the intended URL.
+// Free returned JSON with boxlite_free_string.
 enum BoxliteErrorCode boxlite_outbound_proxy_update(CBoxliteRuntime *runtime,
                                                     const char *name,
                                                     const char *registration_id,
@@ -2307,37 +2297,16 @@ enum BoxliteErrorCode boxlite_outbound_proxy_update(CBoxliteRuntime *runtime,
                                                     const char *username,
                                                     const char *password,
                                                     uint8_t clear_credential,
-                                                    struct CProxyMutation *out,
+                                                    char **out,
                                                     CBoxliteError *out_error);
 
 // Retry a delete with the original registration ID, even if the name is reused.
+// Free returned JSON with boxlite_free_string.
 enum BoxliteErrorCode boxlite_outbound_proxy_delete(CBoxliteRuntime *runtime,
                                                     const char *name,
                                                     const char *registration_id,
-                                                    struct CProxyMutation *out,
+                                                    char **out,
                                                     CBoxliteError *out_error);
-
-// Bind by name; NULL requests unbind.
-enum BoxliteErrorCode boxlite_network_set_managed_proxy(CBoxNetworkHandle *network,
-                                                        const char *name,
-                                                        struct CProxyMutation *out,
-                                                        CBoxliteError *out_error);
-
-// Read public binding status. Free *out_json with boxlite_free_string.
-enum BoxliteErrorCode boxlite_network_managed_proxy_status(CBoxNetworkHandle *network,
-                                                           char **out_json,
-                                                           CBoxliteError *out_error);
-
-// Blocking Cloud create with explicit selection. A NULL proxy omits the binding.
-// Pass NULL for default UDP routing or "proxy" / "blocked" with a registration.
-// Options remain caller-owned. Free a returned box ID with boxlite_free_string.
-enum BoxliteErrorCode boxlite_create_box_with_managed_proxy(CBoxliteRuntime *runtime,
-                                                            const CBoxliteOptions *options,
-                                                            const char *proxy,
-                                                            const char *udp,
-                                                            CBoxHandle **out_box,
-                                                            struct CManagedCreateOutcome *out,
-                                                            CBoxliteError *out_error);
 
 // Queue a read of every login the organization holds, oldest first.
 //

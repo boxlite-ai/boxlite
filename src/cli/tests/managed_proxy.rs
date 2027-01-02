@@ -11,7 +11,7 @@ use common::serve::ServeChild;
 async fn check_cloud_boundary(runtime: &BoxliteRuntime) {
     assert!(runtime.list_info().await.unwrap().is_empty());
     let result = runtime
-        .create_with_managed_outbound_proxy(BoxOptions::default(), None, Some("office"))
+        .create_with_proxy_preference(BoxOptions::default(), None, Some("office"), None)
         .await;
     let failure = result
         .err()

@@ -8,7 +8,7 @@ use napi::bindgen_prelude::*;
 use napi_derive::napi;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-use crate::options::{JsInboundNetworkSpec, JsOutboundNetworkSpec};
+use crate::options::{JsInboundNetworkSpec, OutboundUpdate};
 use crate::util::map_err;
 use boxlite::runtime::options::{InboundNetworkConfig, OutboundNetworkConfig};
 
@@ -334,31 +334,6 @@ pub struct JsBoxConnection {
 #[napi]
 impl JsNetworkHandle {
     #[napi]
-    pub async fn set_managed_proxy(&self, name: Either<String, Null>) -> Result<serde_json::Value> {
-        let name = match &name {
-            Either::A(name) => Some(name.as_str()),
-            Either::B(Null) => None,
-        };
-        crate::outbound_proxy::public_value(
-            self.handle
-                .network()
-                .set_managed_proxy(name)
-                .await
-                .map_err(map_err)?,
-        )
-    }
-
-    #[napi]
-    pub async fn managed_proxy_status(&self) -> Result<serde_json::Value> {
-        crate::outbound_proxy::public_value(
-            self.handle
-                .network()
-                .managed_proxy_status()
-                .await
-                .map_err(map_err)?,
-        )
-    }
-    #[napi]
     pub async fn update_inbound(&self, spec: JsInboundNetworkSpec) -> Result<()> {
         self.handle
             .network()
@@ -373,9 +348,24 @@ impl JsNetworkHandle {
     #[napi]
     pub async fn update_outbound(
         &self,
-        spec: JsOutboundNetworkSpec,
+        spec: OutboundUpdate,
         udp: Option<String>,
-    ) -> Result<()> {
+    ) -> Result<Either<Undefined, serde_json::Value>> {
+        let spec = match spec {
+            OutboundUpdate::Rules(spec) => spec,
+            OutboundUpdate::Binding(name) => {
+                if udp.is_some() {
+                    return Err(Error::from_reason("pass proxy separately from UDP"));
+                }
+                let result = self
+                    .handle
+                    .network()
+                    .set_managed_proxy(name.as_deref())
+                    .await
+                    .map_err(map_err)?;
+                return crate::outbound_proxy::public_value(result).map(Either::B);
+            }
+        };
         let config = OutboundNetworkConfig {
             deny_net: spec.deny_net,
             mode: spec.mode.parse().map_err(map_err)?,
@@ -390,7 +380,8 @@ impl JsNetworkHandle {
             }
             None => network.update_outbound(config).await,
         }
-        .map_err(map_err)
+        .map_err(map_err)?;
+        Ok(Either::A(()))
     }
 
     // Reject primitive options before conversion can treat them as an empty object.

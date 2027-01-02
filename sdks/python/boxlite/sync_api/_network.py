@@ -62,28 +62,33 @@ class SyncNetworkHandle:
     def __init__(self, box: "SyncBox") -> None:
         self._owner = box
 
-    def set_managed_proxy(self, name: str | None):
-        """Bind a registration or request unbind with None."""
-        return self._owner._sync(self._owner._box.network.set_managed_proxy(name))
-
     def managed_proxy_status(self):
         """Read the saved proxy name from the Cloud Box details."""
-        return self._owner._sync(self._owner._box.network.managed_proxy_status())
+        info = self._owner._sync(self._owner._box.info(verify_proxy=True))
+        if info.network is None or not info.network.outbound.proxy_known:
+            raise RuntimeError("Proxy binding unavailable")
+        binding = info.network.outbound
+        result = {"proxy": binding.proxy}
+        if binding.udp is not None:
+            result["udp"] = binding.udp
+        return result
 
     def update_inbound(self, spec: "InboundNetworkSpec") -> None:
         """Replace the inbound policy; non-empty allowlists are unsupported."""
         self._owner._sync(self._owner._box.network.update_inbound(spec))
 
     def update_outbound(
-        self, spec: "OutboundNetworkSpec", *, udp: str | None = None
-    ) -> None:
-        """Replace outbound policy. Pass deny_net=[] to clear denials."""
+        self,
+        spec: "OutboundNetworkSpec | None" = None,
+        *,
+        udp: str | None = None,
+        **kwargs,
+    ):
+        """Replace rules, or pass only proxy to bind a name or unbind with None."""
         network = self._owner._box.network
-        self._owner._sync(
-            network.update_outbound(spec)
-            if udp is None
-            else network.update_outbound(spec, udp=udp)
-        )
+        if udp is not None:
+            kwargs["udp"] = udp
+        return self._owner._sync(network.update_outbound(spec, **kwargs))
 
     def tunnel(
         self,

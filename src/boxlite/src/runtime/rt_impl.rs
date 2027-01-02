@@ -3875,6 +3875,10 @@ impl super::backend::RuntimeBackend for LocalRuntime {
         Ok(self.0.metrics().await)
     }
 
+    async fn remove_created_box(&self, id: &BoxID) -> BoxliteResult<()> {
+        self.0.remove_box(id, true)
+    }
+
     async fn remove(&self, id_or_name: &str, force: bool) -> BoxliteResult<()> {
         self.0.remove(id_or_name, force)
     }

@@ -8,6 +8,11 @@ import warnings
 
 # Import core Rust API
 try:
+    from . import boxlite as _native
+
+    if getattr(_native, "OUTBOUND_PROXY_CONTRACT", None) != 1:
+        raise RuntimeError("BoxLite native extension does not match this Python SDK")
+
     from .boxlite import (
         AccessToken,
         AdvancedBoxOptions,

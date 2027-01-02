@@ -48,7 +48,7 @@ pub use litebox::{
 };
 pub use portal::GuestSession;
 pub use runtime::outbound_proxy::{
-    ManagedCreateAdmission, ManagedCreateError, ManagedProxyStatus, OutboundProxy,
+    BoxDetails, ManagedCreateAdmission, ManagedCreateError, ManagedProxyStatus, OutboundProxy,
     OutboundProxyHandle, ProxyCredential, ProxyCredentialChange, ProxyMutation, ProxyMutationState,
 };
 pub use runtime::{

@@ -415,27 +415,22 @@ impl BoxliteRuntime {
             .ok_or_else(crate::runtime::outbound_proxy::requires_cloud)
     }
 
-    /// Create with an explicit registered proxy name or an explicit unbound selection.
-    pub async fn create_with_managed_outbound_proxy(
+    /// Inspect one Box. Explicit verification requires proxy support on the server.
+    pub async fn get_details(
         &self,
-        options: CreateBoxOptions<impl Into<SecretBindings>>,
-        name: Option<String>,
-        proxy: Option<&str>,
-    ) -> Result<LiteBox, crate::ManagedCreateError> {
-        self.create_with_proxy_preference(options, name, proxy, None)
+        key: &str,
+        verify_proxy: bool,
+    ) -> BoxliteResult<Option<crate::BoxDetails>> {
+        self.backend
+            .get_details(key, verify_proxy)
             .await
+            .inspect(|_| self.usage.count(&["box.inspect"]))
     }
 
-    /// Create a Cloud Box with a registered proxy and explicit UDP preference.
-    pub async fn create_with_managed_proxy_udp(
-        &self,
-        options: CreateBoxOptions<impl Into<SecretBindings>>,
-        name: Option<String>,
-        proxy: &str,
-        udp: crate::OutboundUdpMode,
-    ) -> Result<LiteBox, crate::ManagedCreateError> {
-        self.create_with_proxy_preference(options, name, Some(proxy), Some(udp))
-            .await
+    /// Dispose of an unclaimed local creation without resolving an alias.
+    #[doc(hidden)]
+    pub async fn remove_created_box(&self, id: &crate::BoxID) -> BoxliteResult<()> {
+        self.backend.remove_created_box(id).await
     }
 
     /// Create a Cloud Box with independently optional SDK arguments.

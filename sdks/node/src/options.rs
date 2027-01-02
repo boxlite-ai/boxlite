@@ -11,7 +11,8 @@ use boxlite::runtime::options::{
     PortSpec, RegistryTransport, RootfsSpec, Secret, VolumeSpec,
 };
 use napi::bindgen_prelude::{
-    Error, FromNapiValue, JsValue, Object, Unknown, ValidateNapiValue, ValueType, sys,
+    Either, Error, FromNapiValue, JsObjectValue, JsValue, Null, Object, Unknown, ValidateNapiValue,
+    ValueType, sys,
 };
 use napi_derive::napi;
 
@@ -541,6 +542,39 @@ pub struct JsOutboundNetworkSpec {
     /// Outbound denials take precedence. An empty array requests a clear.
     #[napi(js_name = "denyNet")]
     pub deny_net: Option<Vec<String>>,
+}
+
+pub enum OutboundUpdate {
+    Rules(JsOutboundNetworkSpec),
+    Binding(Option<String>),
+}
+
+impl napi::bindgen_prelude::TypeName for OutboundUpdate {
+    fn type_name() -> &'static str {
+        "OutboundUpdate"
+    }
+
+    fn value_type() -> ValueType {
+        ValueType::Object
+    }
+}
+
+impl ValidateNapiValue for OutboundUpdate {}
+
+impl FromNapiValue for OutboundUpdate {
+    unsafe fn from_napi_value(env: sys::napi_env, value: sys::napi_value) -> napi::Result<Self> {
+        let object = network_object(unsafe { Unknown::from_napi_value(env, value)? })?;
+        if object.has_named_property("proxy")? {
+            validate_policy_fields(&object, "binding", &["proxy"])?;
+            return Ok(Self::Binding(
+                match object.get_named_property::<Either<String, Null>>("proxy")? {
+                    Either::A(name) => Some(name),
+                    Either::B(_) => None,
+                },
+            ));
+        }
+        unsafe { JsOutboundNetworkSpec::from_napi_value(env, value) }.map(Self::Rules)
+    }
 }
 
 impl ValidateNapiValue for JsOutboundNetworkSpec {}

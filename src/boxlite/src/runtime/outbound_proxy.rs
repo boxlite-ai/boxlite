@@ -149,6 +149,13 @@ impl From<BoxliteError> for ManagedCreateError {
     }
 }
 
+/// Box metadata and binding evidence from a single observation.
+pub struct BoxDetails {
+    pub info: crate::BoxInfo,
+    /// None means that the backend did not supply binding evidence.
+    pub binding: Option<ManagedProxyStatus>,
+}
+
 /// Redacted Cloud view of a Box's outbound proxy binding.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ManagedProxyStatus {
@@ -156,6 +163,13 @@ pub struct ManagedProxyStatus {
     /// Absent for unbound Boxes and servers that omit the preference.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub udp: Option<crate::OutboundUdpMode>,
+}
+
+impl ManagedProxyStatus {
+    /// Check a registration name before transferring creation options.
+    pub fn validate_name(name: &str) -> BoxliteResult<()> {
+        proxy_name(name).map(|_| ())
+    }
 }
 
 pub(crate) fn proxy_name(name: &str) -> BoxliteResult<&str> {

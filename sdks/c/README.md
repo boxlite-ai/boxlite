@@ -165,6 +165,45 @@ even when `allow_net` omits the host.
   referencing Boxes first, including stopped Boxes. If removal returns
   `InvalidState` while destruction is pending, wait and retry the same UUID.
 
+### Organization outbound proxies
+
+Use a Cloud runtime and a registered name. For a Box with outbound networking
+enabled, copy the selection into the existing options before submitting create.
+
+```c
+BoxliteErrorCode code = boxlite_options_set_outbound_proxy(opts, "office", "proxy");
+if (code == Ok) {
+  code = boxlite_create_box(runtime, opts, on_create, data, &error);
+}
+if (code != Ok) {
+  boxlite_options_free(opts);
+}
+```
+
+Omitting the setter keeps ordinary creation. Passing two NULL arguments
+explicitly requests an unbound Cloud Box. A checkpoint inherits its binding,
+so omit the setter for checkpoint creation and for get-or-create.
+
+After successful submission the library owns the options. A managed failure
+reaches the normal callback with a null handle and a `proxy_create` JSON
+message. Copy `admission`, `http_status` and `box_id` before returning.
+
+An admitted Box may still be starting. Reconcile an unknown outcome before retrying.
+
+Use `boxlite_network_update_outbound` with just `{"proxy":"office"}` to bind
+or `{"proxy":null}` to unbind. A `proxy_binding` JSON error carries the state
+and available HTTP status of an unconfirmed write. Send changes to rules and
+UDP preferences separately.
+
+Read `network->proxy_known` on the result of `boxlite_box_info` before
+interpreting `outbound_proxy` and `outbound_udp`. These borrowed strings expire
+with the info object. Use a matching library for these appended network fields.
+
+Use `boxlite_outbound_proxy_read` with a name or NULL for the whole organization.
+The create, update and delete functions return JSON receipts. Check the state,
+retain the original `registration_id` for subsequent edits and deletion, and
+free each returned JSON string once with `boxlite_free_string`.
+
 ### Core Features
 
 - **C-compatible FFI bindings** (`cdylib`, `staticlib`)

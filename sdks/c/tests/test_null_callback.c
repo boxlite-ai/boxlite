@@ -104,6 +104,9 @@ static void test_create_box_null_cb(CBoxliteRuntime *rt) {
   BoxliteErrorCode oc = boxlite_options_new("alpine:latest", &opts, &err);
   assert(oc == Ok);
 
+  assert(boxlite_options_set_outbound_proxy(opts, NULL, "proxy") ==
+         InvalidArgument);
+  assert(boxlite_options_set_outbound_proxy(opts, "office", "blocked") == Ok);
   const char *hosts[] = {"example.com"};
   boxlite_options_add_secret(opts, "legacy", "value", "${LEGACY}", hosts, 1);
   const char *header_names[] = {"X-Api-Key"};
