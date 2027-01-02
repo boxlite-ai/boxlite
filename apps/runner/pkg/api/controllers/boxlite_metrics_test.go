@@ -136,6 +136,10 @@ func TestBoxMetricsResponseDistinguishesZeroAndNullThrottleMetrics(t *testing.T)
 		"network_rx_dropped_frames",
 		"network_rx_dropped_bytes",
 		"network_rx_delivered_bytes",
+		"network_active_tcp_connections",
+		"network_active_udp_flows",
+		"network_conn_rejected_active",
+		"network_conn_rejected_cps",
 	}
 
 	t.Run("nil pointers emit JSON null", func(t *testing.T) {
@@ -160,13 +164,17 @@ func TestBoxMetricsResponseDistinguishesZeroAndNullThrottleMetrics(t *testing.T)
 
 	t.Run("zero pointers emit JSON 0", func(t *testing.T) {
 		resp := BoxMetricsResponse{
-			NetworkTxThrottledEvents: uint64Ptr(0),
-			NetworkTxThrottledMs:     uint64Ptr(0),
-			NetworkRxThrottledEvents: uint64Ptr(0),
-			NetworkRxThrottledMs:     uint64Ptr(0),
-			NetworkRxDroppedFrames:   uint64Ptr(0),
-			NetworkRxDroppedBytes:    uint64Ptr(0),
-			NetworkRxDeliveredBytes:  uint64Ptr(0),
+			NetworkTxThrottledEvents:    uint64Ptr(0),
+			NetworkTxThrottledMs:        uint64Ptr(0),
+			NetworkRxThrottledEvents:    uint64Ptr(0),
+			NetworkRxThrottledMs:        uint64Ptr(0),
+			NetworkRxDroppedFrames:      uint64Ptr(0),
+			NetworkRxDroppedBytes:       uint64Ptr(0),
+			NetworkRxDeliveredBytes:     uint64Ptr(0),
+			NetworkActiveTcpConnections: uint64Ptr(0),
+			NetworkActiveUdpFlows:       uint64Ptr(0),
+			NetworkConnRejectedActive:   uint64Ptr(0),
+			NetworkConnRejectedCps:      uint64Ptr(0),
 		}
 		raw, err := json.Marshal(resp)
 		if err != nil {
@@ -186,13 +194,17 @@ func TestBoxMetricsResponseDistinguishesZeroAndNullThrottleMetrics(t *testing.T)
 
 	t.Run("non-zero pointers emit exact integers", func(t *testing.T) {
 		resp := BoxMetricsResponse{
-			NetworkTxThrottledEvents: uint64Ptr(4),
-			NetworkTxThrottledMs:     uint64Ptr(25),
-			NetworkRxThrottledEvents: uint64Ptr(7),
-			NetworkRxThrottledMs:     uint64Ptr(12),
-			NetworkRxDroppedFrames:   uint64Ptr(2),
-			NetworkRxDroppedBytes:    uint64Ptr(3000),
-			NetworkRxDeliveredBytes:  uint64Ptr(99000),
+			NetworkTxThrottledEvents:    uint64Ptr(4),
+			NetworkTxThrottledMs:        uint64Ptr(25),
+			NetworkRxThrottledEvents:    uint64Ptr(7),
+			NetworkRxThrottledMs:        uint64Ptr(12),
+			NetworkRxDroppedFrames:      uint64Ptr(2),
+			NetworkRxDroppedBytes:       uint64Ptr(3000),
+			NetworkRxDeliveredBytes:     uint64Ptr(99000),
+			NetworkActiveTcpConnections: uint64Ptr(15),
+			NetworkActiveUdpFlows:       uint64Ptr(3),
+			NetworkConnRejectedActive:   uint64Ptr(9),
+			NetworkConnRejectedCps:      uint64Ptr(11),
 		}
 		raw, err := json.Marshal(resp)
 		if err != nil {
@@ -203,13 +215,17 @@ func TestBoxMetricsResponseDistinguishesZeroAndNullThrottleMetrics(t *testing.T)
 			t.Fatalf("unmarshal: %v", err)
 		}
 		want := map[string]float64{
-			"network_tx_throttled_events": 4,
-			"network_tx_throttled_ms":     25,
-			"network_rx_throttled_events": 7,
-			"network_rx_throttled_ms":     12,
-			"network_rx_dropped_frames":   2,
-			"network_rx_dropped_bytes":    3000,
-			"network_rx_delivered_bytes":  99000,
+			"network_tx_throttled_events":    4,
+			"network_tx_throttled_ms":        25,
+			"network_rx_throttled_events":    7,
+			"network_rx_throttled_ms":        12,
+			"network_rx_dropped_frames":      2,
+			"network_rx_dropped_bytes":       3000,
+			"network_rx_delivered_bytes":     99000,
+			"network_active_tcp_connections": 15,
+			"network_active_udp_flows":       3,
+			"network_conn_rejected_active":   9,
+			"network_conn_rejected_cps":      11,
 		}
 		for key, wantVal := range want {
 			if decoded[key] != wantVal {

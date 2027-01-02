@@ -1,9 +1,11 @@
 package main
 
-// forked_udp.go — UDP forwarding gated by the allow_net allowlist.
+// forked_udp.go — UDP forwarding gated by the allow_net allowlist and Box-level
+// connection admission limits.
 //
-// IPv4 uses the upstream forwarder. IPv6 uses the same UDPProxy
-// with a connected endpoint and native source checks.
+// IPv4, IPv6, and managed UDP all route through BoxLite's connected-endpoint
+// UDP forwarder so every flow owns an O(1) goroutine-lifecycle active slot
+// release without maintaining a separate UDP flow table.
 //
 // Traffic that never reaches here: upstream's DNS server (bound to
 // GatewayIP:53, services.go:62) and DHCP (bound to :67, dhcp.go:93) are
@@ -18,7 +20,6 @@ import (
 	"net/netip"
 	"sync"
 
-	"github.com/containers/gvisor-tap-vsock/pkg/services/forwarder"
 	logrus "github.com/sirupsen/logrus"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
@@ -26,10 +27,10 @@ import (
 )
 
 // UDPWithFilter applies pre-NAT policy, then chooses the snapshot's relay.
-func UDPWithFilter(s *stack.Stack, nat map[tcpip.Address]tcpip.Address,
-	natLock *sync.Mutex, snapshot snapshotSource) func(stack.TransportEndpointID, *stack.PacketBuffer) bool {
+func UDPWithFilter(ctx context.Context, s *stack.Stack, nat map[tcpip.Address]tcpip.Address,
+	natLock *sync.Mutex, snapshot snapshotSource, connCtrl *connController) func(stack.TransportEndpointID, *stack.PacketBuffer) bool {
 
-	upstream := forwarder.UDP(s, nat, natLock)
+	ipv4UDP := &nativeUDPForwarder{ctx: ctx}
 	blocked := newBlockedDestinationLog()
 	return func(id stack.TransportEndpointID, pkt *stack.PacketBuffer) bool {
 		current := snapshot()
@@ -62,22 +63,35 @@ func UDPWithFilter(s *stack.Stack, nat map[tcpip.Address]tcpip.Address,
 			}
 			dialer.nativeUDP.forward(s, id, pkt, target, func(ctx context.Context, destination egressTarget) (net.Conn, error) {
 				return dialer.dialTarget(ctx, "udp", destination)
-			})
+			}, connCtrl)
 			return true
 		}
-		if filter == nil {
-			return upstream.HandlePacket(id, pkt)
+		if linkLocalSubnet.Contains(id.LocalAddress) || id.LocalAddress == header.IPv4Broadcast {
+			return true
 		}
 		// Policy sees the pre-NAT destination, matching the TCP path
-		// (resolveTCPDestination, forked_tcp.go:83). Upstream applies NAT
-		// itself once the datagram is allowed through.
-		if !udpDestinationAllowed(id.LocalAddress, id.LocalPort, filter) {
+		// (resolveTCPDestination, forked_tcp.go:83).
+		if filter != nil && !udpDestinationAllowed(id.LocalAddress, id.LocalPort, filter) {
 			blocked.note(id.LocalAddress, id.LocalPort)
 			// Consumed: a silent drop. Returning false would make gVisor
 			// emit ICMP port-unreachable, handing the guest a probe oracle.
 			return true
 		}
-		return upstream.HandlePacket(id, pkt)
+		ip, translated := resolveTCPDestination(id.LocalAddress, nat, natLock)
+		original, originalOK := netip.AddrFromSlice(ip)
+		peer, peerOK := netip.AddrFromSlice(translated.AsSlice())
+		if !originalOK || !peerOK || id.LocalPort == 0 {
+			return true
+		}
+		target := egressTarget{PolicyIP: original.Unmap(), ConnectionIP: peer.Unmap(), Port: id.LocalPort, Protocol: "udp"}
+		if dialer != nil && (dialer.guard.denies(target.PolicyIP) || dialer.guard.denies(target.ConnectionIP)) {
+			return true
+		}
+		connect := func(ctx context.Context, destination egressTarget) (net.Conn, error) {
+			return (&net.Dialer{Timeout: upstreamDialTimeout}).DialContext(ctx, "udp", destination.address())
+		}
+		ipv4UDP.forward(s, id, pkt, target, connect, connCtrl)
+		return true
 	}
 }
 

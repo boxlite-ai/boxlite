@@ -666,6 +666,10 @@ fn parse_stats(body: &str) -> BoxliteResult<NetworkBackendStats> {
         rx_dropped_frames: shaper.rx_dropped_frames,
         rx_dropped_bytes: shaper.rx_dropped_bytes,
         rx_delivered_bytes: shaper.rx_delivered_bytes,
+        active_tcp_connections: shaper.active_tcp_connections,
+        active_udp_flows: shaper.active_udp_flows,
+        conn_rejected_active: shaper.conn_rejected_active,
+        conn_rejected_cps: shaper.conn_rejected_cps,
     });
     Ok(NetworkBackendStats {
         bytes_sent: wire.bytes_sent,
@@ -2097,7 +2101,11 @@ mod tests {
                 "RxThrottledNs": 1500000,
                 "RxDroppedFrames": 2,
                 "RxDroppedBytes": 2800,
-                "RxDeliveredBytes": 64000
+                "RxDeliveredBytes": 64000,
+                "ActiveTcpConnections": 4,
+                "ActiveUdpFlows": 2,
+                "ConnRejectedActive": 9,
+                "ConnRejectedCps": 12
             }
         }"#;
         let parsed = parse_stats(with_shaper).expect("parse with shaper");
@@ -2113,6 +2121,10 @@ mod tests {
                 rx_dropped_frames: 2,
                 rx_dropped_bytes: 2_800,
                 rx_delivered_bytes: 64_000,
+                active_tcp_connections: Some(4),
+                active_udp_flows: Some(2),
+                conn_rejected_active: Some(9),
+                conn_rejected_cps: Some(12),
             })
         );
 

@@ -27,13 +27,17 @@ import (
 // from nil (unavailable: older boxlite-shim, disabled networking, or /stats failure).
 // Directions follow the box's perspective (Tx = guest -> host, Rx = host -> guest).
 type NetworkThrottleMetrics struct {
-	NetworkTxThrottledEvents *uint64 `json:"network_tx_throttled_events"`
-	NetworkTxThrottledMs     *uint64 `json:"network_tx_throttled_ms"`
-	NetworkRxThrottledEvents *uint64 `json:"network_rx_throttled_events"`
-	NetworkRxThrottledMs     *uint64 `json:"network_rx_throttled_ms"`
-	NetworkRxDroppedFrames   *uint64 `json:"network_rx_dropped_frames"`
-	NetworkRxDroppedBytes    *uint64 `json:"network_rx_dropped_bytes"`
-	NetworkRxDeliveredBytes  *uint64 `json:"network_rx_delivered_bytes"`
+	NetworkTxThrottledEvents    *uint64 `json:"network_tx_throttled_events"`
+	NetworkTxThrottledMs        *uint64 `json:"network_tx_throttled_ms"`
+	NetworkRxThrottledEvents    *uint64 `json:"network_rx_throttled_events"`
+	NetworkRxThrottledMs        *uint64 `json:"network_rx_throttled_ms"`
+	NetworkRxDroppedFrames      *uint64 `json:"network_rx_dropped_frames"`
+	NetworkRxDroppedBytes       *uint64 `json:"network_rx_dropped_bytes"`
+	NetworkRxDeliveredBytes     *uint64 `json:"network_rx_delivered_bytes"`
+	NetworkActiveTcpConnections *uint64 `json:"network_active_tcp_connections"`
+	NetworkActiveUdpFlows       *uint64 `json:"network_active_udp_flows"`
+	NetworkConnRejectedActive   *uint64 `json:"network_conn_rejected_active"`
+	NetworkConnRejectedCps      *uint64 `json:"network_conn_rejected_cps"`
 }
 
 // RunnerNetworkThrottleMetrics reads internal per-box network shaper throttle

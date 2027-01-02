@@ -292,6 +292,11 @@ mod tests {
             absent["network_rx_delivered_bytes"],
             serde_json::Value::Null
         );
+        assert_eq!(
+            absent["network_active_tcp_connections"],
+            serde_json::Value::Null
+        );
+        assert_eq!(absent["network_conn_rejected_cps"], serde_json::Value::Null);
 
         let zero = serde_json::to_value(boxlite::metrics::NetworkThrottleMetrics {
             network_tx_throttled_events: Some(0),
@@ -301,9 +306,17 @@ mod tests {
             network_rx_dropped_frames: Some(0),
             network_rx_dropped_bytes: Some(0),
             network_rx_delivered_bytes: Some(0),
+            network_active_tcp_connections: Some(0),
+            network_active_udp_flows: Some(0),
+            network_conn_rejected_active: Some(0),
+            network_conn_rejected_cps: Some(0),
         })
         .expect("serialize zero throttle metrics");
         assert_eq!(zero["network_tx_throttled_events"], serde_json::json!(0));
         assert_eq!(zero["network_rx_delivered_bytes"], serde_json::json!(0));
+        assert_eq!(zero["network_active_tcp_connections"], serde_json::json!(0));
+        assert_eq!(zero["network_active_udp_flows"], serde_json::json!(0));
+        assert_eq!(zero["network_conn_rejected_active"], serde_json::json!(0));
+        assert_eq!(zero["network_conn_rejected_cps"], serde_json::json!(0));
     }
 }

@@ -19,34 +19,51 @@ type nativeUDPForwarder struct {
 	ctx context.Context
 }
 
-func (f *nativeUDPForwarder) forward(s *stack.Stack, id stack.TransportEndpointID, pkt *stack.PacketBuffer, target egressTarget, dial connectFunc) {
-	if f.ctx.Err() != nil {
+func (f *nativeUDPForwarder) forward(s *stack.Stack, id stack.TransportEndpointID, pkt *stack.PacketBuffer, target egressTarget, dial connectFunc, connCtrl *connController) {
+	if f.ctx != nil && f.ctx.Err() != nil {
 		return
 	}
 	udp.NewForwarder(s, func(request *udp.ForwarderRequest) {
+		releaseConn, ok := connCtrl.admit(connProtoUDP)
+		if !ok {
+			return
+		}
 		var queue waiter.Queue
 		endpoint, err := request.CreateEndpoint(&queue)
 		if err != nil {
+			releaseConn()
 			return
 		}
 		guest := gonet.NewUDPConn(&queue, endpoint)
-		go f.serve(guest, target, dial)
+		go func() {
+			defer releaseConn()
+			f.serve(guest, target, dial)
+		}()
 	}).HandlePacket(id, pkt)
 	// The pinned forwarder retains the request separately from the endpoint.
 	pkt.DecRef()
 }
 
 func (f *nativeUDPForwarder) serve(guest net.Conn, target egressTarget, dial connectFunc) {
+	ctx := f.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	listener := &nativeUDPListener{guest}
 	proxy, err := forwarder.NewUDPProxy(listener, func() (net.Conn, error) {
-		ctx, cancel := context.WithTimeout(f.ctx, upstreamDialTimeout)
+		dialCtx, cancel := context.WithTimeout(ctx, upstreamDialTimeout)
 		defer cancel()
-		conn, err := dial(ctx, target)
-		if err != nil {
-			return nil, err
+		conn, err := dial(dialCtx, target)
+		if err == nil {
+			err = dialCtx.Err()
+			if err != nil {
+				conn.Close()
+			}
 		}
-		if err := ctx.Err(); err != nil {
-			conn.Close()
+		if err != nil {
+			// UDPProxy retries on its next read while holding the flow slot.
+			// Close only the endpoint here. The dial callback holds connTrackLock.
+			guest.Close()
 			return nil, err
 		}
 		bindCloudPeer(conn, guest)
@@ -58,7 +75,7 @@ func (f *nativeUDPForwarder) serve(guest net.Conn, target egressTarget, dial con
 	}
 	closeProxy := sync.OnceFunc(func() { _ = proxy.Close() })
 	defer closeProxy()
-	stop := context.AfterFunc(f.ctx, closeProxy)
+	stop := context.AfterFunc(ctx, closeProxy)
 	defer stop()
 	proxy.Run()
 }

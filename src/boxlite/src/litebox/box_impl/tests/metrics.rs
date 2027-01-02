@@ -487,7 +487,7 @@ async fn runner_network_throttle_metrics_distinguishes_zero_from_unavailable() {
     let tmp = TempDir::new_in("/tmp").unwrap();
     let (session, server) = spawn_guest(tmp.path(), guest).await;
 
-    // 1. Supported shaper with all-zero counters => Some(0), NOT None.
+    // 1. Supported Phase 2 shaper with all-zero counters => Some(0), NOT None.
     let zero_net = MockNetwork {
         stats: Ok(NetworkBackendStats {
             bytes_sent: 0,
@@ -497,7 +497,13 @@ async fn runner_network_throttle_metrics_distinguishes_zero_from_unavailable() {
             tcp_retransmits: 0,
             tcp_timeouts: 0,
             tcp_forward_max_inflight_drop: 0,
-            throttle: Some(crate::net::NetworkThrottleStats::default()),
+            throttle: Some(crate::net::NetworkThrottleStats {
+                active_tcp_connections: Some(0),
+                active_udp_flows: Some(0),
+                conn_rejected_active: Some(0),
+                conn_rejected_cps: Some(0),
+                ..Default::default()
+            }),
         }),
     };
     let live_zero = LiveState::new(
@@ -528,6 +534,10 @@ async fn runner_network_throttle_metrics_distinguishes_zero_from_unavailable() {
     assert_eq!(zero.network_rx_dropped_frames, Some(0));
     assert_eq!(zero.network_rx_dropped_bytes, Some(0));
     assert_eq!(zero.network_rx_delivered_bytes, Some(0));
+    assert_eq!(zero.network_active_tcp_connections, Some(0));
+    assert_eq!(zero.network_active_udp_flows, Some(0));
+    assert_eq!(zero.network_conn_rejected_active, Some(0));
+    assert_eq!(zero.network_conn_rejected_cps, Some(0));
 
     // 2. Old shim (throttle: None) => all fields None.
     let tmp2 = TempDir::new_in("/tmp").unwrap();

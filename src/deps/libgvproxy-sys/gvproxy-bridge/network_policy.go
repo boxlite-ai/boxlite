@@ -113,6 +113,7 @@ type outboundPolicyController struct {
 	newUDPRelay    func(*outboundSnapshot) *managedUDP
 	managedContext context.Context
 	nicRetry       nicRetryMode
+	connCtrl       *connController
 }
 
 func (p *outboundPolicyController) beginPut() bool {
@@ -125,7 +126,7 @@ func (p *outboundPolicyController) beginPut() bool {
 	return true
 }
 
-func newOutboundPolicyController(vn *virtualnetwork.VirtualNetwork, config *types.Configuration, guestIP string, ca *BoxCA, secrets *SecretHostMatcher, initial outboundPolicy, transport egressTransport) (*outboundPolicyController, error) {
+func newOutboundPolicyController(ctx context.Context, vn *virtualnetwork.VirtualNetwork, config *types.Configuration, guestIP string, ca *BoxCA, secrets *SecretHostMatcher, initial outboundPolicy, transport egressTransport, connCtrl *connController) (*outboundPolicyController, error) {
 	s, err := stackOf(vn)
 	if err != nil {
 		return nil, err
@@ -134,7 +135,7 @@ func newOutboundPolicyController(vn *virtualnetwork.VirtualNetwork, config *type
 	if len(nics) != 1 {
 		return nil, fmt.Errorf("policy updates require one guest NIC, got %d", len(nics))
 	}
-	p := &outboundPolicyController{config: config, guestIP: guestIP, stack: s, nicOps: s, transport: transport}
+	p := &outboundPolicyController{config: config, guestIP: guestIP, stack: s, nicOps: s, transport: transport, connCtrl: connCtrl}
 	for id := range nics {
 		p.nic = id
 	}
@@ -143,7 +144,7 @@ func newOutboundPolicyController(vn *virtualnetwork.VirtualNetwork, config *type
 		return nil, err
 	}
 	p.publish(snapshot, "pending")
-	if err := installOutboundHandlers(p.stack, config, config.Ec2MetadataAccess, p.active.Load, ca, secrets); err != nil {
+	if err := installOutboundHandlers(ctx, p.stack, config, config.Ec2MetadataAccess, p.active.Load, ca, secrets, connCtrl); err != nil {
 		return nil, err
 	}
 	if initial.Mode == "disabled" {

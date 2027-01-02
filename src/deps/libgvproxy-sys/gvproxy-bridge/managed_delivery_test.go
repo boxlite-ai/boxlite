@@ -65,6 +65,44 @@ type udpTestEndpoint struct{ net.Conn }
 
 func (udpTestEndpoint) RemoteAddr() net.Addr { return &net.UDPAddr{IP: net.IPv6loopback, Port: 1234} }
 
+func TestNativeUDPFailedSetupReleasesSlot(t *testing.T) {
+	for _, name := range []string{"dial error", "late connection"} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctrl := newConnController(&RateLimitConfig{MaxActiveConnections: 1}, new(shaperStats), nil)
+				release, ok := ctrl.admit(connProtoUDP)
+				if !ok {
+					t.Fatal("first flow refused")
+				}
+				guest, client := net.Pipe()
+				defer client.Close()
+				fwd := nativeUDPForwarder{ctx: t.Context()}
+				go func() {
+					defer release()
+					fwd.serve(udpTestEndpoint{guest}, egressTarget{}, func(ctx context.Context, _ egressTarget) (net.Conn, error) {
+						if name == "dial error" {
+							return nil, net.ErrClosed
+						}
+						<-ctx.Done()
+						return newFakeConn(nil), nil
+					})
+				}()
+				if _, err := client.Write([]byte("Q")); err != nil {
+					t.Fatal(err)
+				}
+				if name == "late connection" {
+					time.Sleep(upstreamDialTimeout)
+				}
+				synctest.Wait()
+				next, ok := ctrl.admit(connProtoTCP)
+				if !ok {
+					t.Fatal("failed UDP setup retained the only connection slot")
+				}
+				next()
+			})
+		})
+	}
+}
 func TestNativeUDPFlowLifetime(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		guest, client := net.Pipe()

@@ -6,6 +6,8 @@ import (
 	"net"
 	"net/http"
 	"net/http/httputil"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	logrus "github.com/sirupsen/logrus"
@@ -47,6 +49,7 @@ func mitmAndForward(guestConn net.Conn, hostname string, dial upstreamDial, ca *
 			return conn, err
 		},
 	}
+	defer upstreamTransport.CloseIdleConnections()
 
 	proxy := &httputil.ReverseProxy{
 		// Rewrite runs after hop-by-hop headers are stripped, so a guest's
@@ -82,14 +85,40 @@ func mitmAndForward(guestConn net.Conn, hostname string, dial upstreamDial, ca *
 		h2srv := &http2.Server{}
 		h2srv.ServeConn(tlsGuest, &http2.ServeConnOpts{Handler: proxy})
 	} else {
-		// HTTP/1.1: use http.Server with a proper shutdown mechanism.
-		// After the single connection closes, shut down the server to avoid
-		// leaking a goroutine blocked in Accept().
+		// HTTP/1.1: serve the single TLS connection and close the listener once
+		// the connection terminates so srv.Serve exits instead of blocking
+		// forever in Accept() and leaking the goroutine + active connection slot.
 		listener := newSingleConnListener(tlsGuest)
-		srv := &http.Server{Handler: proxy}
-		srv.Serve(listener) //nolint:errcheck
-		// Serve returns when the connection closes — shut down to release resources
-		srv.Close()
+		var inHandler atomic.Int32
+		var hijacked atomic.Bool
+		finish := sync.OnceFunc(func() {
+			_ = listener.Close()
+		})
+		handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			inHandler.Add(1)
+			defer func() {
+				if inHandler.Add(-1) == 0 && hijacked.Load() {
+					finish()
+				}
+			}()
+			proxy.ServeHTTP(w, r)
+		})
+		srv := &http.Server{
+			Handler: handler,
+			ConnState: func(_ net.Conn, state http.ConnState) {
+				switch state {
+				case http.StateClosed:
+					finish()
+				case http.StateHijacked:
+					hijacked.Store(true)
+					if inHandler.Load() == 0 {
+						finish()
+					}
+				}
+			},
+		}
+		_ = srv.Serve(listener)
+		_ = srv.Close()
 	}
 }
 
