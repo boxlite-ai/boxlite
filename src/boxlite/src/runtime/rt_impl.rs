@@ -2734,14 +2734,28 @@ impl RuntimeImpl {
         operation: impl FnOnce() -> T,
     ) -> Option<T> {
         let disk_admissions = || -> Option<Vec<(BoxID, crate::lock::LockId)>> {
-            let mut admissions = self
-                .dependent_box_ids_for_cleanup(removed, excluded_home)?
-                .into_iter()
-                .map(|id| {
-                    let (_, state) = self.box_manager.box_by_id(&id).ok()??;
-                    Some((id, state.lock_id?))
-                })
-                .collect::<Option<Vec<_>>>()?;
+            let mut admissions = Vec::new();
+            for id in self.dependent_box_ids_for_cleanup(removed, excluded_home)? {
+                match self.box_manager.box_by_id(&id) {
+                    // A dependency index can outlive a Box row while recovery
+                    // finishes. The missing Box cannot hold a disk lock, so it
+                    // must not block cleanup forever.
+                    Ok(None) => continue,
+                    Ok(Some((_, state))) => {
+                        admissions.push((id, state.lock_id?));
+                    }
+                    // A storage error means the lock set is incomplete. Defer
+                    // cleanup and retry after the database becomes readable.
+                    Err(error) => {
+                        tracing::warn!(
+                            box_id = %id,
+                            error = ?error,
+                            "Cannot load dependent Box while admitting storage cleanup"
+                        );
+                        return None;
+                    }
+                }
+            }
             admissions.sort_by(|left, right| left.0.as_str().cmp(right.0.as_str()));
             Some(admissions)
         };
