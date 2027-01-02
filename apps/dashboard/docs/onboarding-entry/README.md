@@ -72,6 +72,6 @@ Cross-browser completion persistence, organization rename partial-success recove
 and the remaining field-validation improvements are separate follow-ups. A saved
 use case is not treated as proof that every onboarding step is complete.
 
-The login organization chooser uses the compact account entry shell and the same `OrganizationChoices` rows as the Dashboard organization switcher. Both show organization name, full ID and default marker with identical row density and feedback; the entry header retains the signed-in email.
+The login organization chooser uses the compact account entry shell and the same `OrganizationChoices` rows as the Dashboard organization switcher. Both show organization name, full ID and default marker with identical row density and feedback; the entry header retains the signed-in email. In local mock previews, the Preview marker sits above the email row at phone widths so both remain legible without changing the setup header.
 
 The sign-in error card is centered in the viewport. Registration remains top-aligned. Short viewports can scroll naturally.

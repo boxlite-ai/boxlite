@@ -2,7 +2,7 @@
 import { delay, http, HttpResponse } from 'msw'
 import { BoxState } from '@boxlite-ai/api-client'
 import type { CiSettings } from '@/api/ci-types'
-import { buildBox, MOCK_BOXES, MOCK_PAGINATED_BOXES, MOCK_ORGANIZATION } from './fixtures'
+import { buildBox, MOCK_BOXES, MOCK_PAGINATED_BOXES, MOCK_ORGANIZATION, mockMultipleOrganizations } from './fixtures'
 
 export function ciHandlers(emptyAccount = false) {
   const runners = [
@@ -57,8 +57,7 @@ export function ciHandlers(emptyAccount = false) {
   const base = '*/v1/:organizationId/ci'
   const own = (organizationId: unknown) =>
     organizationId === MOCK_ORGANIZATION.id ||
-    (import.meta.env.VITE_MOCK_MULTIPLE_ORGANIZATIONS === 'true' &&
-      ['demo-acme', 'demo-research'].includes(String(organizationId)))
+    (mockMultipleOrganizations && ['demo-acme', 'demo-research'].includes(String(organizationId)))
   const missing = () => new HttpResponse(null, { status: 404 })
   // Mock-only, per-tab scenario so following setup links does not restore demo connections.
   const preview = () => {
