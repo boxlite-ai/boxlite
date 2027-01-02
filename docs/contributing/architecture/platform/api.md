@@ -225,6 +225,38 @@ enabling consumers of this contract.
 
 The [removal-release notes](../../../../apps/api/README.md#retired-cloud-operations) list retired operations and their remaining alternatives.
 
+## Admin service identities
+
+A service on Google Cloud can call admin routes as itself instead of holding the
+shared `ADMIN_API_KEY`. Google signs a short-lived token that names the service
+account, and the API checks it against a list
+([`service-identity.strategy.ts`](../../../../apps/api/src/auth/service-identity.strategy.ts)).
+
+| Setting | Meaning |
+| --- | --- |
+| `ADMIN_SERVICE_ACCOUNTS` | Comma-separated service account emails to admit. Empty or unset turns the check off. |
+| `DASHBOARD_BASE_API_URL` | The audience an identity must be issued for. Required when the list is set. |
+
+The caller requests an identity for that exact address, without a path or trailing
+slash, and sends it as a bearer token. On Cloud Run:
+
+```bash
+identity=$(curl --silent --header "Metadata-Flavor: Google" \
+  "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/identity?audience=https://api.<domain>&format=full")
+curl --header "Authorization: Bearer $identity" "https://api.<domain>/admin/runners"
+```
+
+| Token | Answer |
+| --- | --- |
+| Issued by Google for this API, naming a listed account with a verified email | The same rights as the shared key |
+| Issued by Google for this API, but expired, altered or naming another account | `401` |
+| Issued by Google for this API while the Google signing keys cannot be read | `503 upstream_unavailable` |
+| Anything else, including customer sign-in through Google | Decided by the API key and customer token checks |
+
+An identity never gains more than the shared key. It acts as `boxlite-admin`, in that
+user's default organization and with no organization permissions, so routes that
+refuse the key also refuse it. Audit records carry the service account as the actor's email.
+
 ## Control-plane API
 
 ### Cloud Apps
@@ -1585,8 +1617,8 @@ failure codes are in the [API README](../../../../apps/api/README.md#organizatio
 
 ### Runner CPU incidents
 
-Backoffice uses `GET /admin/runner-cpu-incidents` with an administrator API key
-or JWT. Ordinary users and runner credentials receive 403; absent/invalid credentials
+Backoffice uses `GET /admin/runner-cpu-incidents` with an administrator API key, JWT
+or [service identity](#admin-service-identities). Ordinary users and runner credentials receive 403; absent/invalid credentials
 receive 401. Responses use `Cache-Control: private, no-store`.
 
 | Query | Contract |

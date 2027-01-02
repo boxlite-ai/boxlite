@@ -8,8 +8,10 @@ import { Module } from '@nestjs/common'
 import { PassportModule } from '@nestjs/passport'
 import { JwtStrategy } from './jwt.strategy'
 import { ApiKeyStrategy } from './api-key.strategy'
+import { ServiceIdentityStrategy } from './service-identity.strategy'
 import { UserModule } from '../user/user.module'
 import { ApiKeyModule } from '../api-key/api-key.module'
+import { OrganizationModule } from '../organization/organization.module'
 import { BoxModule } from '../box/box.module'
 import { TypedConfigService } from '../config/typed-config.service'
 import { UserService } from '../user/user.service'
@@ -39,6 +41,7 @@ import { TurnstileService } from './turnstile.service'
     TypedConfigModule,
     UserModule,
     ApiKeyModule,
+    OrganizationModule,
     BoxModule,
     RegionModule,
     AuditModule,
@@ -50,6 +53,7 @@ import { TurnstileService } from './turnstile.service'
     TurnstileService,
     AccountLinkService,
     ApiKeyStrategy,
+    ServiceIdentityStrategy,
     {
       provide: JwtStrategy,
       useFactory: async (
