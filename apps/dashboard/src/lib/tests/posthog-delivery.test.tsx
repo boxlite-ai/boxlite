@@ -24,7 +24,7 @@ const { requests, beacons } = vi.hoisted(() => {
   vi.stubGlobal('XMLHttpRequest', undefined)
   vi.stubGlobal('fetch', async (url: string, { headers, body, keepalive }: RequestInit) => {
     requests.push({ url: new URL(url), headers: new Headers(headers), body, keepalive })
-    return Response.json({ flags: {}, sessionRecording: { endpoint: '/s/' } })
+    return Response.json({ flags: {}, analytics: { endpoint: '/i/v0/e/' }, sessionRecording: { endpoint: '/s/' } })
   })
   return { requests, beacons }
 })
@@ -57,7 +57,8 @@ it('routes PostHog delivery through the Console proxies and stops capturing on o
         </PostHogProviderWrapper>,
       ),
     )
-  const events = () => requests.filter(({ url }) => url.pathname.endsWith('/e/'))
+  // PostHog's remote config moves events from the SDK's default `/e/` to this path.
+  const events = () => requests.filter(({ url }) => url.pathname.endsWith('/i/v0/e/'))
   try {
     captureWebsiteVisitor()
     await render()
@@ -69,7 +70,7 @@ it('routes PostHog delivery through the Console proxies and stops capturing on o
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
     await render({ usage: true })
     const [identity] = events()
-    expect(identity.url.href).toMatch(/^https:\/\/console\.example\.test\/ingest\/e\//)
+    expect(identity.url.href).toMatch(/^https:\/\/console\.example\.test\/ingest\/i\/v0\/e\//)
     expect(identity.headers.has('Authorization')).toBe(false)
     expect(JSON.parse(String(identity.body)).batch[0]).toMatchObject({
       event: '$identify',
@@ -90,13 +91,13 @@ it('routes PostHog delivery through the Console proxies and stops capturing on o
     await vi.advanceTimersByTimeAsync(flushInterval)
     expect(events()).toHaveLength(3)
     const [, alias, report] = events()
-    expect(alias.url.pathname).toBe('/ingest/e/')
+    expect(alias.url.pathname).toBe('/ingest/i/v0/e/')
     expect.soft(alias.headers.has('Authorization')).toBe(false)
     expect(JSON.parse(String(alias.body)).batch[0]).toMatchObject({
       event: '$create_alias',
       properties: { alias: 'test-visitor-id' },
     })
-    expect(report.url.href).toMatch(/^https:\/\/api\.test\/api\/analytics\/organizations\/org-1\/posthog\/e\//)
+    expect(report.url.href).toMatch(/^https:\/\/api\.test\/api\/analytics\/organizations\/org-1\/posthog\/i\/v0\/e\//)
     expect(report.headers.get('Authorization')).toBe('Bearer test-user')
     expect(report.headers.get('X-BoxLite-Error-Format')).toBe('redacted-v1')
     expect(JSON.parse(String(report.body)).batch).toMatchObject([
@@ -117,7 +118,7 @@ it('routes PostHog delivery through the Console proxies and stops capturing on o
     expect(beacons).toEqual([])
     const final = requests.slice(beforeExit)
     expect(final.map(({ url }) => url.pathname).sort()).toEqual([
-      '/api/analytics/organizations/org-1/posthog/e/',
+      '/api/analytics/organizations/org-1/posthog/i/v0/e/',
       '/api/analytics/organizations/org-1/posthog/s/',
     ])
     for (const { url, headers, body, keepalive } of final) {

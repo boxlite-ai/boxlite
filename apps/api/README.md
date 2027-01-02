@@ -2672,7 +2672,12 @@ The relay checks membership and drops ineligible batches with HTTP 204 so postho
 | Endpoint | Data | Required decision |
 | --- | --- | --- |
 | `POST s/` | Masked snapshots | Neither the member nor creator has disabled recording |
-| `POST e/` | Redacted browser errors | Neither has disabled reports and the Console declares the redacted format |
+| `POST e/`, `POST i/v0/e/` | Redacted browser errors | Neither has disabled reports and the Console declares the redacted format |
+
+posthog-js starts with `e/` and moves to `analytics.endpoint` from PostHog's remote config, which is `/i/v0/e/` today.
+Both paths run the same checks and forward to PostHog's `/e/`. An address missing from this list returns 404, and the SDK drops those reports.
+
+After a release, trigger an error in the Console. PostHog should show a `$exception` event whose `$current_url` is a Console page.
 
 Each batch needs a fresh database check, a known creator and usage enabled for both people.
 `GET /api/analytics/organizations/<id>/consent` returns the member's own `recording`, `reports` and `signup` choices.
@@ -2732,14 +2737,14 @@ Align `LEGAL_PRIVACY_VERSION` and `LEGAL_PRIVACY_URL` with the published policy 
 1. **Migration** — Pause both preference write routes and error forwarding. Apply the [grant restriction](src/migrations/pre-deploy/1797868800000-restrict-legacy-grants-migration.ts) after the recording migration, including on databases that already have the recording columns. Neither migration starts collection.
 2. **First activation** — The first API instance with the new defaults can accept eligible snapshots, errors and signup claims. Resume writes and error forwarding only on instances enforcing both the grant restriction and the error format.
 3. **Mixed versions** — Route scoped reads, both preference routes, both relay paths and signup requests only to upgraded instances. Complete the API rollout before deploying the Console.
-4. **Staging** — Verify a sampled synthetic replay on `s/` and redacted errors on `e/`. Check that old tabs receive 204 for error batches without reaching the collector. The authenticated relay does not handle a project override to `i/v0/e/`.
+4. **Staging** — Verify a sampled synthetic replay on `s/`. Verify redacted errors on the path the remote config selects, `e/` or `i/v0/e/`. Check that old tabs receive 204 for error batches without reaching the collector.
 5. **Incompatible rollback** — Revert the Console first. Suspend consent reads and writes, replay and error forwarding, signup intake and dispatch before restoring an incompatible API. Keep them paused until every instance enforces all choices.
 
 During rollback, keep [both flag routes](#first-party-posthog-proxy) compatible with open Console tabs.
 
 #### Relay traffic
 
-The authenticated `e/` route requires `X-BoxLite-Error-Format: redacted-v1`. Missing or unknown formats get HTTP 204, including other events sharing that route in older tabs.
+The authenticated `e/` and `i/v0/e/` routes require `X-BoxLite-Error-Format: redacted-v1`. Missing or unknown formats get HTTP 204, including other events sharing those routes in older tabs.
 The marker identifies Consoles that redact errors before sending them.
 
 The relay streams the body without inspecting its fields and strips the marker before forwarding. A client that falsely declares the format can still send arbitrary fields.
