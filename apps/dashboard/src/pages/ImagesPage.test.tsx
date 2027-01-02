@@ -10,20 +10,13 @@ import { MemoryRouter } from 'react-router-dom'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import Images from './ImagesPage'
 
-const mocks = vi.hoisted(() => ({ navigate: vi.fn() }))
-
 vi.mock('@/components/images/ImageCatalog', () => ({ ImageCatalog: () => <div>CATALOG-PANEL</div> }))
 vi.mock('@/components/images/RegistriesPanel', () => ({ RegistriesPanel: () => <div>REGISTRIES-PANEL</div> }))
-vi.mock('react-router-dom', async (importOriginal) => ({
-  ...(await importOriginal<typeof import('react-router-dom')>()),
-  useNavigate: () => mocks.navigate,
-}))
 
 let root: Root | null = null
 
 beforeEach(() => {
   globalThis.IS_REACT_ACT_ENVIRONMENT = true
-  vi.resetAllMocks()
 })
 
 afterEach(() => {
@@ -45,7 +38,8 @@ async function renderPage(tab: 'images' | 'registries', entry = '/dashboard/imag
   )
 }
 
-const tab = (name: string) => [...document.querySelectorAll('[role="tab"]')].find((t) => t.textContent === name)
+const tab = (name: string) =>
+  [...document.querySelectorAll('nav[aria-label="Image views"] a')].find((link) => link.textContent === name)
 
 // Images and the private registries their boxes pull from are one page: the
 // reader who needs a private image is already on it.
@@ -53,7 +47,8 @@ describe('the images page', () => {
   it('shows the image list on its first tab', async () => {
     await renderPage('images')
 
-    expect(tab('Images')?.getAttribute('aria-selected')).toBe('true')
+    expect(tab('Images')?.getAttribute('aria-current')).toBe('page')
+    expect(tab('Private registries')?.hasAttribute('aria-current')).toBe(false)
     expect(document.body.textContent).toContain('CATALOG-PANEL')
     expect(document.body.textContent).not.toContain('REGISTRIES-PANEL')
   })
@@ -61,7 +56,8 @@ describe('the images page', () => {
   it('shows private registries on its second tab', async () => {
     await renderPage('registries', '/dashboard/images/registries')
 
-    expect(tab('Private registries')?.getAttribute('aria-selected')).toBe('true')
+    expect(tab('Private registries')?.getAttribute('aria-current')).toBe('page')
+    expect(tab('Images')?.hasAttribute('aria-current')).toBe(false)
     expect(document.body.textContent).toContain('REGISTRIES-PANEL')
   })
 
@@ -72,15 +68,11 @@ describe('the images page', () => {
 
   // Each tab is a route, so a box's pull error can link straight to the
   // second one; the query it carries names the registry to connect.
-  it('moves between tabs by route, keeping the query', async () => {
-    await renderPage('images', '/dashboard/images?connect=ghcr.io')
+  it.each(['images', 'registries'] as const)('links both tabs from the %s tab, keeping the query', async (view) => {
+    await renderPage(view, '/dashboard/images?connect=ghcr.io')
 
-    await act(async () => {
-      const trigger = tab('Private registries') as HTMLElement
-      trigger.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, button: 0 }))
-    })
-
-    expect(mocks.navigate).toHaveBeenCalledWith('/dashboard/images/registries?connect=ghcr.io')
+    expect(tab('Images')?.getAttribute('href')).toBe('/dashboard/images')
+    expect(tab('Private registries')?.getAttribute('href')).toBe('/dashboard/images/registries?connect=ghcr.io')
   })
   it('preserves the registry query when following the image guide', async () => {
     await renderPage('images', '/dashboard/images?connect=ghcr.io')
