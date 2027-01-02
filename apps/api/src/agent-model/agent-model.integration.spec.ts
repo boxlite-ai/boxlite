@@ -208,7 +208,7 @@ describeWithServices('model relay (real PostgreSQL and Redis, a provider on loca
           })
           .end('data: {}\n\n')
       expect(await (await call(model)).text()).toBe('data: {}\n\n')
-      expect((await keys.get(actor, box))?.usage).toEqual({
+      expect(await keys.get(actor, box)).toHaveProperty('usage', {
         five_hour: { utilization: 0.11, reset_at: new Date(1798868400000).toISOString() },
         seven_day: { utilization: 0.23, reset_at: new Date(1799312400000).toISOString() },
       })
@@ -227,7 +227,7 @@ describeWithServices('model relay (real PostgreSQL and Redis, a provider on loca
           })
           .end('{}')
       expect((await call(model)).status).toBe(200)
-      expect((await keys.get(actor, box))?.usage).toEqual({ seven_day: { utilization: 0 } })
+      expect(await keys.get(actor, box)).toHaveProperty('usage', { seven_day: { utilization: 0 } })
       await keys.remove(actor, id, true)
       expect((await call(model)).status).toBe(401)
       expect(received).toHaveLength(3)
@@ -329,7 +329,8 @@ describeWithServices('model relay (real PostgreSQL and Redis, a provider on loca
       expect(unknown.headers.has('anthropic-ratelimit-unified-reset')).toBe(false)
       const state = await keys.get(ana, box)
       expect(state).not.toHaveProperty('reset_at')
-      const limit = Date.parse(state?.limited_until ?? '')
+      if (!state || !('limited_until' in state)) throw new Error('Expected an account hold')
+      const limit = Date.parse(state.limited_until)
       expect(limit).toBeGreaterThanOrEqual(start + 3600000 - 1000)
       expect(limit).toBeLessThanOrEqual(Date.now() + 3600000 + 1000)
     } finally {

@@ -53,6 +53,7 @@ describeIfDatabase('named agent keys', () => {
   const config = { get: (name: string) => values[name] } as unknown as TypedConfigService
   const migration = new AddAgentKeys1798502400000()
   const add = async (label: string) => (await service.create(ana, input(label))).id
+  const savedKeys = async () => (await service.list(ana)).items.filter((item) => 'id' in item)
   const issue = async (id: string, ...others: string[]) => hash(await service.issue(ana, 'box', plan(id, ...others)))
   const activeGrant = async (key: string) => {
     const grant = await service.resolve(key)
@@ -482,7 +483,7 @@ describeIfDatabase('named agent keys', () => {
         service.create(ana, { ...input('first'), id: first, is_default: true, key: 'replacement' }),
       )
       expect((await activeGrant(key)).credential.token).toBe('replacement')
-      expect((await service.list(ana)).items.find((item) => item.is_default)?.id).toBe(first)
+      expect((await savedKeys()).find((item) => item.is_default)?.id).toBe(first)
     } finally {
       await db.query('DROP FUNCTION pause_default() CASCADE')
     }
@@ -584,10 +585,7 @@ describeIfDatabase('named agent keys', () => {
     const { id } = await service.create(ana, { ...input('one'), is_default: true })
     await service.create(ana, { ...input('two'), is_default: true })
     await service.create(ana, { ...shared, is_default: true })
-    expect((await service.list(ana)).items.filter((item) => item.is_default).map((item) => item.label)).toEqual([
-      'two',
-      'team',
-    ])
+    expect((await savedKeys()).filter((item) => item.is_default).map((item) => item.label)).toEqual(['two', 'team'])
     const key = await issue(id)
     const grant = await activeGrant(key)
     await service.report(grant, 'quota')
@@ -648,7 +646,7 @@ describeIfDatabase('named agent keys', () => {
     expect((await service.resolve(key))?.userId).toBe('ana')
     const { items } = await service.list(ana)
     expect(items).toMatchObject([{ id, scope: 'personal' }])
-    expect(items[0].fallback_ids_by_model).toEqual({})
+    expect(items[0]).toHaveProperty('fallback_ids_by_model', {})
     expect((await service.list(ben)).items).toEqual([])
   })
 
@@ -700,7 +698,8 @@ describeIfDatabase('named agent keys', () => {
     await db.query('UPDATE agent_key SET expired=true WHERE id=$1', [expired.id])
     await add('another provider')
     const list = await service.list(ana)
-    const alternatives = (keyId: string) => list.items.find((key) => key.id === keyId)?.fallback_ids_by_model
+    const saved = list.items.filter((item) => 'id' in item)
+    const alternatives = (keyId: string) => saved.find((key) => key.id === keyId)?.fallback_ids_by_model
     expect(alternatives(id)).toEqual({ 'opencode/openai-compatible/gpt-6': [peer.id] })
     expect(alternatives(peer.id)).toEqual({ 'opencode/openai-compatible/gpt-6': [id] })
     expect(alternatives(expired.id)).toEqual({})
@@ -726,7 +725,7 @@ describeIfDatabase('named agent keys', () => {
     const first = await foundry('first', { deployments: 'same,mixed' })
     const opposite = await foundry('second', { deployments: 'same', claude: 'mixed' })
     const matching = await foundry('third', { deployments: 'mixed,same' })
-    const list = await service.list(ana)
+    const saved = await savedKeys()
     const picked = {
       ...plan(first.id, opposite.id),
       agent: 'opencode',
@@ -740,7 +739,7 @@ describeIfDatabase('named agent keys', () => {
     await expect(service.prepare(ana, { ...picked, model: 'foundry/same' })).resolves.toMatchObject({
       token: 'test-first',
     })
-    const alternatives = (id: string) => list.items.find((key) => key.id === id)?.fallback_ids_by_model
+    const alternatives = (id: string) => saved.find((key) => key.id === id)?.fallback_ids_by_model
     expect(alternatives(first.id)?.['opencode/foundry/same']).toEqual([opposite.id, matching.id])
     expect(alternatives(first.id)?.['opencode/foundry/mixed']).toEqual([matching.id])
     expect(alternatives(opposite.id)?.['opencode/foundry/same']).toEqual([first.id, matching.id])

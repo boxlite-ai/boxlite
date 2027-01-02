@@ -379,7 +379,7 @@ describeIfDatabase('agent starts (real PostgreSQL)', () => {
     const input: StartInput = { ...task, agent: 'claude', account: 'claude-plan', model: 'claude-sonnet-4-6' }
     await expect(service.start(ana, input)).rejects.toMatchObject({ status: 409 })
     expect(calls).toHaveLength(0)
-    on = (call) => (call.path.endsWith('/agents') ? { status: 201, json: { id: 'claude_1' } } : undefined)
+    on = async (call) => (call.path.endsWith('/agents') ? { status: 201, json: { id: 'claude_1' } } : undefined)
     const { id } = await service.start(ana, { ...input, credential_id: randomUUID() })
     expect(await ended(id)).toMatchObject({ phase: 'done', agent_id: 'claude_1' })
     const files: Record<string, string> = {}
