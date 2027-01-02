@@ -34,7 +34,8 @@ export class PostHogRelayController {
     this.host = this.token ? config.get('posthog.host') : undefined
   }
 
-  @Post('e')
+  /** posthog-js posts to `e` until PostHog's remote config moves it to `i/v0/e`. */
+  @Post(['e', 'i/v0/e'])
   events(
     @AuthContext() actor: Principal,
     @Param('organizationId', ParseUUIDPipe) org: string,
