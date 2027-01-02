@@ -1439,7 +1439,7 @@
   },
   "dashboard/src/pages/CiPage.test.tsx": {
     "@typescript-eslint/no-non-null-assertion": {
-      "count": 66
+      "count": 63
     }
   },
   "dashboard/src/pages/CustomDomains.test.tsx": {
