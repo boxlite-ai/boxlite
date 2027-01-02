@@ -1132,11 +1132,38 @@ describe('WalletSection top-up checkout', () => {
     await act(async () => typeInto(field, 'OLD'))
     await act(async () => getByRole(host, 'button', { name: 'Redeem' }).click())
     await act(async () => typeInto(field, 'NEW'))
+    vi.mocked(toast.success).mockClear()
+    vi.mocked(toast.error).mockClear()
     await act(async () => {
       if (outcome === 'success') redemption.resolve('Redeemed')
       else redemption.reject(new Error('Expired code'))
     })
     expect(getByRole<HTMLInputElement>(host, 'textbox', { name: 'Coupon code' }).value).toBe('NEW')
+    expect(host.textContent).not.toContain('Expired code')
+    expect(toast.success).not.toHaveBeenCalled()
+    expect(toast.error).not.toHaveBeenCalled()
+  })
+
+  it.each(['success', 'failure'])('keeps a late redemption %s out of another organization', async (outcome) => {
+    const redemption = Promise.withResolvers<string>()
+    mocks.redeemCoupon.mockReturnValueOnce(redemption.promise)
+    const { host, visit } = await renderCouponLink()
+    await act(async () => getByRole(host, 'button', { name: 'Have a coupon code?' }).click())
+    const field = getByRole<HTMLInputElement>(host, 'textbox', { name: 'Coupon code' })
+    await act(async () => typeInto(field, 'ORG1'))
+    await act(async () => getByRole(host, 'button', { name: 'Redeem' }).click())
+    expect(mocks.redeemCoupon).toHaveBeenLastCalledWith({ organizationId: 'org-without-card', couponCode: 'ORG1' })
+    mocks.organizationId = 'org-other'
+    mocks.organizations = [{ id: 'org-other' }]
+    await visit(undefined, true)
+    vi.mocked(toast.success).mockClear()
+    vi.mocked(toast.error).mockClear()
+    await act(async () => {
+      if (outcome === 'success') redemption.resolve('Redeemed')
+      else redemption.reject(new Error('Expired code'))
+    })
+    expect(toast.success).not.toHaveBeenCalled()
+    expect(toast.error).not.toHaveBeenCalled()
     expect(host.textContent).not.toContain('Expired code')
   })
 
