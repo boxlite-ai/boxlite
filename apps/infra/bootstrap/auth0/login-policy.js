@@ -44,6 +44,11 @@ const API_AUDIENCE = __API_AUDIENCE_JSON__
 const ADOPT_AUDIENCE = 'boxlite-account-link-adopt'
 const STATUS_AUDIENCE = 'boxlite-account-link-status'
 const PASSWORD_REALM_GRANT = 'http://auth0.com/oauth/grant-type/password-realm'
+// Read by the API's LoginEventRecorder, for analytics only. Named by a URL, as
+// Auth0 recommends for custom claims.
+const NEW_SIGN_IN_CLAIM = 'https://boxlite.ai/new_sign_in'
+// Where the CLI receives its login. It shares the dashboard's client ID.
+const CLI_CALLBACK = 'http://127.0.0.1:'
 // Gmail addresses, whose mail Google itself serves.
 const GMAIL_DOMAINS = new Set(['gmail.com', 'googlemail.com'])
 
@@ -97,13 +102,15 @@ function needsAccountLink(event) {
 }
 
 // Every login, including a third-party MCP client's, for which Auth0 can leave
-// `event.authorization` unset. The names are the IANA-registered OpenID Connect
-// ones (RFC 9068 section 2.2.2). Auth0 drops them for third-party clients, so
-// the API stores them when present and never refuses a token for lacking them.
+// `event.authorization` unset. The identity claims have the IANA-registered
+// OpenID Connect names (RFC 9068 section 2.2.2). Auth0 drops them for third-party
+// clients, so the API stores them when present and never refuses a token for
+// lacking them.
 function setIdentityClaims(event, api, emailVerified = event.user?.email_verified === true) {
   api.accessToken.setCustomClaim('email_verified', emailVerified)
   api.accessToken.setCustomClaim('email', event.user?.email)
   api.accessToken.setCustomClaim('name', event.user?.name)
+  api.accessToken.setCustomClaim(NEW_SIGN_IN_CLAIM, isNewSignIn(event))
 }
 
 async function tokenEndpoint(body, headers = {}) {
@@ -204,6 +211,26 @@ function signedInJustNow(event) {
   // the safe answer.
   if (times.length === 0) return true
   return Date.now() - Math.max(...times) < FRESH_SIGN_IN_MS
+}
+
+/**
+ * Whether a person signed in to get this token. The dashboard and a private
+ * port preview also ask for one on their own, reusing the Auth0 session. The
+ * CLI and MCP clients ask only when someone signs in to them.
+ */
+function isNewSignIn(event) {
+  if (event.transaction?.protocol === 'oauth2-refresh-token') return false
+  // Back from a page shown during the sign-in, which can take minutes.
+  if (event.prompt) return true
+  return !canReuseSession(event) || signedInJustNow(event)
+}
+
+function canReuseSession(event) {
+  return (
+    event.client?.client_id === BOXLITE_CLIENT_ID &&
+    BROWSER_PROTOCOLS.has(event.transaction?.protocol) &&
+    !String(event.transaction?.redirect_uri).startsWith(CLI_CALLBACK)
+  )
 }
 
 /**

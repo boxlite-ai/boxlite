@@ -21,6 +21,7 @@ import { TrackJobExecution } from '../../common/decorators/track-job-execution.d
 import { setTimeout } from 'timers/promises'
 import { LogExecution } from '../../common/decorators/log-execution.decorator'
 import { WithInstrumentation } from '../../common/decorators/otel.decorator'
+import { recordBusinessEvent } from '../../common/utils/business-event.util'
 
 const VOLUME_STATE_LOCK_KEY = 'volume-state-'
 
@@ -152,7 +153,23 @@ export class VolumeManager
         state: VolumeState.ERROR,
         errorReason: error.message,
       })
+      this.recordResult(volume, 'internal')
     }
+  }
+
+  /**
+   * Records how the requested creation or deletion ended, once the new state is
+   * saved. Like a Box result, it names the organization and no person.
+   */
+  private recordResult(volume: Volume, failure?: 'conflict' | 'internal'): void {
+    const event = {
+      name: volume.state === VolumeState.PENDING_CREATE ? ('volume.create' as const) : ('volume.delete' as const),
+      correlationId: volume.id,
+      organizationId: volume.organizationId,
+    }
+    recordBusinessEvent(
+      failure ? { ...event, outcome: 'exception', exceptionType: failure } : { ...event, outcome: 'success' },
+    )
   }
 
   private async handlePendingCreate(volume: Volume, lockKey: string): Promise<void> {
@@ -183,6 +200,7 @@ export class VolumeManager
         ...volume,
         state: VolumeState.READY,
       })
+      this.recordResult(volume)
       this.logger.debug(`Volume ${volume.id} created successfully`)
     } catch (error) {
       this.logger.error(`Error creating volume ${volume.id}:`, error)
@@ -191,10 +209,12 @@ export class VolumeManager
         state: VolumeState.ERROR,
         errorReason: error.message,
       })
+      this.recordResult(volume, 'internal')
     }
   }
 
   private async handlePendingDelete(volume: Volume, lockKey: string): Promise<void> {
+    let failure: 'conflict' | 'internal' = 'internal'
     try {
       // Refresh lock before state change
       await this.redis.setex(lockKey, 30, '1')
@@ -220,6 +240,7 @@ export class VolumeManager
           await this.bucketStore.destroy(volume.getBucketName())
         } catch (error) {
           if (error instanceof VolumeBucketNotEmptyError) {
+            failure = 'conflict'
             throw new Error('Volume deletion failed because the bucket is not empty. You may retry deletion.')
           }
           throw error
@@ -242,6 +263,7 @@ export class VolumeManager
         state: VolumeState.DELETED,
         name: `${volume.name}-deleted`,
       })
+      this.recordResult(volume)
       this.logger.debug(`Volume ${volume.id} deleted successfully`)
     } catch (error) {
       this.logger.error(`Error deleting volume ${volume.id}:`, error)
@@ -250,6 +272,7 @@ export class VolumeManager
         state: VolumeState.ERROR,
         errorReason: error.message,
       })
+      this.recordResult(volume, failure)
     }
   }
 }

@@ -35,7 +35,7 @@ import { BoxDesiredState } from '../enums/box-desired-state.enum'
 import { setTimeout as sleep } from 'timers/promises'
 import { isVolumeStorageConfigured } from '../stores/volume-bucket.store'
 import { Context } from '../../common/context/context'
-import { mutationFailureType, recordOutcomes } from '../../common/utils/business-event.util'
+import { mutationFailureType, recordBusinessEvent, recordRequest } from '../../common/utils/business-event.util'
 import { WithInstrumentation } from '../../common/decorators/otel.decorator'
 
 // Shape Postgres accepts for a `uuid` column. Used to keep plain names out of
@@ -63,11 +63,17 @@ export class VolumeService {
     target?: AppVolumeTarget,
   ): Promise<Volume> {
     const volumeId = uuidv4()
-    return recordOutcomes(
-      { name: 'volume.create', organizationId: organization.id, correlationId: volumeId, ctx },
+    const event = { name: 'volume.create' as const, organizationId: organization.id, correlationId: volumeId, ctx }
+    const volume = await recordRequest(
+      event,
       () => this.enqueueCreation(organization, createVolumeDto, volumeId, target),
       mutationFailureType,
     )
+    // VolumeManager records the result of a volume that still needs its bucket.
+    if (volume.state === VolumeState.READY) {
+      recordBusinessEvent({ ...event, outcome: 'success' })
+    }
+    return volume
   }
 
   private async enqueueCreation(
@@ -191,7 +197,8 @@ export class VolumeService {
       return
     }
 
-    return recordOutcomes(
+    // VolumeManager records the result once the volume is gone.
+    return recordRequest(
       { name: 'volume.delete', organizationId: volume.organizationId, correlationId: volume.id, ctx },
       () => this.enqueueDeletion(volume),
       mutationFailureType,

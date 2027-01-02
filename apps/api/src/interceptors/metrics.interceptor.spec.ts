@@ -324,7 +324,6 @@ describe('MetricsInterceptor', () => {
         }),
       }),
     )
-    expect(mockCapture).toHaveBeenCalledWith(expect.objectContaining({ event: 'api_organization_created' }))
   })
 
   describe('saving the onboarding answer', () => {

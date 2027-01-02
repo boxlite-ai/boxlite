@@ -13,8 +13,10 @@ import { AnalyticsConsentService } from './services/analytics-consent.service'
 import { PostHogRelayController } from './posthog-relay.controller'
 import { PostHogProxyController } from './posthog-proxy.controller'
 import { HubSpotSignupService } from './services/hubspot-signup.service'
+import { CommerceModule } from '../commerce/commerce.module'
 
 @Module({
+  imports: [CommerceModule],
   controllers: [ConsoleAnalyticsController, PostHogRelayController, PostHogProxyController],
   providers: [AnalyticsService, AnalyticsConsentService, AccountFactsService, HubSpotSignupService],
   exports: [AnalyticsService],

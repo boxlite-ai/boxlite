@@ -700,7 +700,7 @@ The agent page can switch the model between turns. [`BoxModels`](src/agent-model
 
 #### Failed and repeated starts
 
-- **Failure:** the response carries `error`, and the job deletes its Box.
+- **Failure:** the response carries `error`, and the job then deletes its Box. The Box can still exist for a moment after `error` appears, so a test must wait for the deletion.
 - **Interruption:** the row is refreshed every 15 seconds. After two minutes of silence, `cleanUp` ends the start.
 - **Retries:** a client that lost the answer repeats its [`Idempotency-Key`](#request-idempotency-and-replay) and gets the same `id`.
 - **Late Boxes:** the Box name is saved before the Box exists, so `cleanUp` also deletes one that appears afterwards. Once its ID is known, only that Box is deleted.
@@ -2233,7 +2233,7 @@ Activity does not require the optional logging ClickHouse instance.
 | Event                                               | Recorded by                                                                                                                                                                                                        | Outcomes                                                    |
 | --------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------- |
 | `user.registration`                                 | `UserService.create`, through `recordOutcomes`                                                                                                                                                                     | requested, success, exception                               |
-| `user.login`                                        | `LoginEventRecorder`                                                                                                                                                                                               | success                                                     |
+| `user.login`                                        | `LoginEventRecorder`, once per token. PostHog gets [sign-ins only](#sign-ins-and-renewals)                                                                                                                         | success                                                     |
 | `org.active`                                        | `OrganizationActivityInterceptor`, best effort on a person's first request in an organization each UTC hour; a process exit or lost Redis acknowledgment after claiming the key can suppress the rest of that hour | success                                                     |
 | `org.balance_exhausted`, `org.balance_restored`     | `BoxBillingStateService`, when the blocked-organization list changes                                                                                                                                               | success                                                     |
 | `box.create`, `box.start`, `box.stop`, `box.delete` | `BoxService`, the auto-stop and auto-delete crons                                                                                                                                                                  | requested                                                   |
@@ -2241,7 +2241,7 @@ Activity does not require the optional logging ClickHouse instance.
 | `box.exec`, `box.file_upload`                       | `BoxliteProxyController`, for `POST …/exec` and `PUT …/files`                                                                                                                                                      | requested, then success or exception by the response status |
 | `tunnel.create`                                     | `BoxliteProxyController`, through `recordOutcomes`                                                                                                                                                                 | requested, success, exception                               |
 | `api_key.create`                                    | `ApiKeyService`, including platform bootstrap                                                                                                                                                                      | requested, success, exception                               |
-| `volume.create`, `volume.delete`                    | `VolumeService`, shared by REST and Dashboard                                                                                                                                                                      | requested, success, exception                               |
+| `volume.create`, `volume.delete`                    | `VolumeService` records the request, `VolumeManager` the [result](#volume-results)                                                                                                                                 | requested, success, exception                               |
 | `box.open`                                          | Authenticated preview proxy through the last-activity endpoint                                                                                                                                                     | success (sampled anonymous presence)                        |
 
 `org.balance_exhausted` and `org.balance_restored` use the organization ID as `correlation.id` and carry no amount.
@@ -2251,7 +2251,6 @@ Activity does not require the optional logging ClickHouse instance.
 - A crash or Redis timeout right after the list is saved can lose an event.
 - The first list ever saved records nothing. An organization already on it gets only the restored event.
 
-Volume success means the command entered the lifecycle queue, not that backing storage is ready or deleted.
 Force-deleting a missing or already-deleting volume is a no-op and emits no event. Mutation failures carry fixed
 categories, never resource names, key material or database error messages. API-key correlation is a fresh UUID
 for the attempt; volume correlation is the volume ID.
@@ -2301,6 +2300,21 @@ An event names its entity by `correlation.id`: the user id for `user.*` and `org
 id for box and tunnel events (volume ID or an API-key attempt UUID for those mutations). It also carries `organization.id`, so an organization's activity
 can be counted from the log alone. `user.login` has none, since a login spans organizations, and a
 registration carries its default organization on success only.
+
+### Volume results
+
+`VolumeService` records the request. `VolumeManager` records how the work ended, after it saves the volume's new state. Both use the volume ID as `correlation.id`.
+
+| Moment | `event.outcome` | Names the person |
+| --- | --- | --- |
+| Someone asks to create or delete a volume | `requested` | Yes |
+| The API refuses | `exception` | Yes |
+| The bucket exists, or the volume is deleted | `success` | No |
+| The object store fails | `exception`, with `conflict` for a bucket that still holds files and `internal` for anything else | No |
+
+A Filestore volume needs no bucket. Its creation records `success` with the request and names the person. Its deletion records `success` once the customer no longer has it; the files stay until our team removes them.
+
+If the API stops during the work, the volume stays `creating` or `deleting` and no result is recorded.
 
 ### Occurrence identity and job timing
 
@@ -2532,6 +2546,7 @@ Use `cloud.api.operation` for finished Cloud API requests. Select `properties['a
 | Domains                        | Claim, bind, unbind; create, verify, prepare, advance or delete a custom domain                                                                                             |
 | CI                             | Start/cancel a connection flow, select/complete an installation, update/remove a connection, change CI settings                                                             |
 | Onboarding and billing actions | Rename an organization, save onboarding, create/copy a quickstart handoff, submit a coupon claim or cancellation feedback. Only the operation and HTTP result are captured. |
+| Organizations                  | Create or leave an organization; change its default region or experimental settings; manage invitations, members and roles                                                  |
 | Organization infrastructure    | Create/delete one's own API key, open the webhook portal                                                                                                                    |
 
 For `volume.create`, group by `volume.storage_backend` to distinguish standard object storage (`standard`) from GCP Filestore (`performance`). The field reflects the requested class, including the default `standard` when omitted. Filter on `http.status_class=2xx` for successful requests. An unrecognized or null class leaves the field absent. Historical events without the field have an unknown class.
@@ -2540,28 +2555,21 @@ Both v1 route spellings and the equivalent Console routes use the same action wh
 
 `client.family` tells unmarked REST clients apart. The API maps the user agent to `boxlite`, `python`, `node`, `go`, `curl`, `browser`, `other` or `none` and never adds the raw value to these events.
 
-The HTTP response must finish after the guards verify the actor's organization membership. The request admission time anchors the consent check for the member and the org creator. A full queue, disabled analytics or early disconnect drops the measurement. The listener does no network or database work that the handler must await.
+The HTTP response must finish after the guards verify the actor's organization membership, [with two exceptions](#one-event-per-request). The request admission time anchors the consent check for the member and the org creator. A full queue, disabled analytics or early disconnect drops the measurement. The listener does no network or database work that the handler must await.
 
 Status polling, terminal resize frames, credential introspection and local-only SDK calls produce no operation rows. File and execution requests contribute at most one row per finished HTTP response, regardless of stream size. Use `cloud.feature.use` for committed checkpoint outcomes, an actual SSH session or tunnel traffic; the HTTP rows measure different stages and should not be summed with click or feature events.
 
 #### One event per request
 
-Box, API key, volume and image requests reach PostHog as `cloud.api.operation`, whether they succeed or fail. Requests from platform staff accounts are not counted. Before adding an event for a new route, check that no existing one answers the question.
-
-Earlier events also carry the names below. Count only one column, or each request counts twice. To cover days before `cloud.api.operation` existed, combine both names and count distinct organizations.
-
-| Name in earlier events | `api.operation` |
-| --- | --- |
-| `api_box_created`, `api_box_creation_failed` | `box.create`, or `checkpoint.restore` for a Box created from a checkpoint |
-| `api_box_started`, `api_box_stopped`, `api_box_deleted` and their failures | `box.start`, `box.stop`, `box.delete` |
-| `api_box_inbound_mode_updated` and its failure | `network.inbound.update` |
-| `api_api_key_created` and its failure | `api_key.create` |
-| `api_volume_created`, `api_volume_deleted` and their failures | `volume.create`, `volume.delete` |
-| `api_image_deleted` and its failure | `image.delete` |
+Each measured request reaches PostHog once, as `cloud.api.operation`, whether it succeeds or fails. Requests from platform staff accounts are not counted. Before adding an event for a new route, check that no existing one answers the question.
 
 For a Box ID, SDK version or requested size, use [`cloud.box.create`](#cloud-readiness-metrics). PostHog receives no Box name, requested username or image name from these requests.
 
-Creating or deleting an organization and changing its members, roles or invitations have no `api.operation`. Use their `api_organization_*` and `api_invitation_*` events.
+Organization requests add no organization name, invited email address, role or permission. The organization's name goes only on its [profile](#organization-names). Any event can also carry the acting person's [account facts](#account-facts).
+
+Creating an organization and accepting an invitation happen before membership exists. Both take the organization from the successful answer, and their failures name only the person.
+
+Deleting an organization is not measured: the analytics choice of its creator can no longer be looked up.
 
 ### Querying Activity in PostHog
 
@@ -2626,9 +2634,10 @@ The example documents the contract; it has not been executed against a live Post
 | Organization/person  | `properties['organization.id']`, optional `properties['user.id']`                        |
 | Actor/reason/failure | `properties['actor.kind']`, `properties['event.reason']`, `properties['exception.type']` |
 | Client/auth          | `properties['client.source']`, `properties['sdk.version']`, `properties['auth.method']`  |
+| Sign-in              | `properties['auth.new_sign_in']` on `user.login`: `true`, or absent when unknown         |
 
 Always filter `properties.activity_schema = '1'` and the exact configured producer environment, including
-nested queries. Organization and invitation `api_*` events are not Activity rows.
+nested queries. `cloud.api.operation` events are not Activity rows.
 Organization-scoped events also carry the existing `organization` group. Unknown people use namespaced
 anonymous/platform distinct IDs with person profiles disabled; do not treat those IDs as people.
 `user.login` has no organization: associate it only with users observed in the requested organization
@@ -2638,6 +2647,20 @@ For steps, select the fields above, group equal steps per minute, and request th
 to report truncation. Include requested/exception outcomes plus successes for `org.active`, `org.balance_exhausted`, `org.balance_restored`, `box.open`,
 `user.login` and `user.registration`; ordinary success records confirm requests already listed.
 Only requested outcomes contribute to operation totals. Preview presence remains anonymous and sampled.
+
+### Sign-ins and renewals
+
+Every token the API sees for the first time writes one `user.login` to the log. PostHog receives it only when a person signed in to get that token.
+
+| Token issued after | `auth.new_sign_in` in the log | PostHog |
+| --- | --- | --- |
+| Signing in to the Console, the CLI or an MCP client | `true` | `user.login` |
+| A renewal, or a second Console tab or private port preview [after 15 seconds](../infra/docs/identity-and-mail.md#sign-ins-and-renewals) | `false` | Nothing |
+| Any other identity provider, or an older Auth0 policy | Absent | `user.login` |
+
+The [Auth0 login policy](../infra/docs/identity-and-mail.md#sign-ins-and-renewals) decides and puts the answer on the token as `https://boxlite.ai/new_sign_in`. It never affects access.
+
+Keep renewals in the log: [the retention policy](#retention-policy-reads-and-login-activity) reads them as people coming back.
 
 ### Account facts
 
@@ -2671,6 +2694,22 @@ The group properties are `name`, `created_at`, `is_default_for_creator`, `use_ca
 Redis key `analytics:organization-facts:<organization id>` marks the window. If the database read or the delivery fails, the API deletes the key and later activity tries again. If Redis cannot claim the key, no name is sent.
 
 `org.active` needs a member request, so an organization with only tunnel traffic can stay unnamed. `POST /api/organizations` also identifies the new organization right after creating it.
+
+#### Organization plan
+
+With billing configured, the same event also asks Commerce for the organization's plan and sets two more group properties.
+
+| Commerce answers | `plan` | `plan_status` |
+| --- | --- | --- |
+| No live plan | `none` | `none` |
+| `past_due` or `canceled`, also after a failed trial | The plan's name | The same status |
+| `active` with a trial that has not converted | The plan's name | `trialing` |
+| `active` otherwise | The plan's name | `active` |
+
+- The request has two seconds and holds no database connection.
+- Redis key `analytics:organization-plan:<organization id>` marks its own 24-hour window, so a billing failure never delays the name.
+- An error or a malformed answer sends nothing and deletes the key. PostHog keeps the earlier value until later activity succeeds.
+- An organization that leaves keeps its last plan. Filter a chart to active organizations before comparing plans.
 
 ### Console onboarding analytics
 
@@ -3297,7 +3336,7 @@ and `boxCountScope=all`. Exact-org reads use `organizationId=<UUID>&boxCountScop
 R2 reuses successful `user.login` records from `LoginEventRecorder`, with the user ID in
 `correlation.id` and the observation time in `event.timestamp`. The existing recorder logs
 first API use of each newly issued token, including refreshed tokens. R2 therefore treats a
-qualifying token-use record as return activity; it does not require a new interactive login.
+qualifying token-use record as return activity, whatever its `auth.new_sign_in` says.
 No additional event or issuer-claim configuration is required. Redis/log failures can omit records.
 
 ## Toolbox rollout compatibility

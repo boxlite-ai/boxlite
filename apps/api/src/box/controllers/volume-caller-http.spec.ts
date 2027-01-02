@@ -83,10 +83,11 @@ describe('Volume HTTP admission and caller attribution', () => {
     const repository = {
       findOne: jest.fn(async ({ where }) => (where.id && stored?.id === where.id ? stored : null)),
       save: jest.fn(async (volume: Volume) => {
-        // Model worker completion at the IO boundary using the ID produced by VolumeService.
-        if (volume.state === VolumeState.PENDING_CREATE) volume.state = VolumeState.READY
-        stored = Object.assign(volume, { createdAt: new Date(), updatedAt: new Date() })
-        return stored
+        const saved = Object.assign(volume, { createdAt: new Date(), updatedAt: new Date() })
+        // Model worker completion at the IO boundary: the stored row moves on, the request's copy does not.
+        stored = Object.assign(new Volume(), saved)
+        if (stored.state === VolumeState.PENDING_CREATE) stored.state = VolumeState.READY
+        return saved
       }),
     }
     const query = {
@@ -138,7 +139,7 @@ describe('Volume HTTP admission and caller attribution', () => {
     })
     if (operation === 'create') expect(response.status).toBe(route === '/api/volumes' ? 200 : 201)
     else expect(response.ok).toBe(true)
-    expect(events.map((event) => event['event.outcome'])).toEqual(['requested', 'success'])
+    expect(events.map((event) => event['event.outcome'])).toEqual(['requested'])
     expect(stored).toBeDefined()
     if (operation === 'create') {
       expect((await response.json()).id).toBe(stored!.id)

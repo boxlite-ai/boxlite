@@ -85,6 +85,9 @@ export interface BusinessEventBase {
   // organization from the log alone. Absent on user.login, which spans organizations,
   // and on a registration until its default organization exists.
   organizationId?: string
+  // On user.login, whether a person signed in to get the token. Absent when the
+  // identity provider does not say.
+  newSignIn?: boolean
   // Absent for runner outcomes and anonymous preview presence.
   ctx?: Context
 }
@@ -143,6 +146,8 @@ export function recordBusinessEvent(event: BusinessEvent): void {
   }
 }
 
+type LifecycleEvent = Omit<BusinessEventBase, 'eventId' | 'occurredAt' | 'job' | 'operation' | 'feature'>
+
 /**
  * Records an operation's whole event lifecycle: requested before op runs, then
  * success when it resolves or exception, categorized by classifyError, when it
@@ -150,29 +155,39 @@ export function recordBusinessEvent(event: BusinessEvent): void {
  * operation that creates it, so only its success can carry it.
  */
 export async function recordOutcomes<T>(
-  event: Omit<BusinessEventBase, 'eventId' | 'occurredAt' | 'job' | 'operation' | 'feature'>,
+  event: LifecycleEvent,
   op: () => Promise<T>,
   classifyError: (error: unknown) => string,
   organizationOf?: (result: T) => string | undefined,
 ): Promise<T> {
-  // Occurrence overrides belong to individual emissions, never a whole lifecycle.
-  const lifecycleEvent = {
-    name: event.name,
-    correlationId: event.correlationId,
-    organizationId: event.organizationId,
-    ctx: event.ctx,
-  }
-  recordBusinessEvent({ ...lifecycleEvent, outcome: 'requested' })
-  let result: T
+  const result = await recordRequest(event, op, classifyError)
+  const organizationId = organizationOf?.(result) ?? event.organizationId
+  recordBusinessEvent({ ...lifecycleOf(event), outcome: 'success', ...(organizationId ? { organizationId } : {}) })
+  return result
+}
+
+/**
+ * Records requested before op runs, then exception, categorized by
+ * classifyError, when it throws. For an op that only queues work: whatever
+ * finishes the work records how it ended, under the same correlation ID.
+ */
+export async function recordRequest<T>(
+  event: LifecycleEvent,
+  op: () => Promise<T>,
+  classifyError: (error: unknown) => string,
+): Promise<T> {
+  recordBusinessEvent({ ...lifecycleOf(event), outcome: 'requested' })
   try {
-    result = await op()
+    return await op()
   } catch (error) {
-    recordBusinessEvent({ ...lifecycleEvent, outcome: 'exception', exceptionType: classifyError(error) })
+    recordBusinessEvent({ ...lifecycleOf(event), outcome: 'exception', exceptionType: classifyError(error) })
     throw error
   }
-  const organizationId = organizationOf?.(result) ?? event.organizationId
-  recordBusinessEvent({ ...lifecycleEvent, outcome: 'success', ...(organizationId ? { organizationId } : {}) })
-  return result
+}
+
+// Occurrence overrides belong to individual emissions, never a whole lifecycle.
+function lifecycleOf({ name, correlationId, organizationId, ctx }: LifecycleEvent): LifecycleEvent {
+  return { name, correlationId, organizationId, ctx }
 }
 
 function toLogAttributes(event: BusinessEvent): Record<string, string> {
@@ -200,6 +215,9 @@ function toLogAttributes(event: BusinessEvent): Record<string, string> {
     attributes['auth.method'] = actor.authMethod
     if (actor.clientSource) attributes['client.source'] = actor.clientSource
     if (actor.sdkVersion) attributes['sdk.version'] = actor.sdkVersion
+  }
+  if (event.newSignIn !== undefined) {
+    attributes['auth.new_sign_in'] = String(event.newSignIn)
   }
   if (event.outcome === 'exception') {
     attributes['exception.type'] = event.exceptionType

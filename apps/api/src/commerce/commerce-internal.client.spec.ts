@@ -63,6 +63,70 @@ describe('CommerceInternalClient', () => {
     })
   })
 
+  describe('organizationPlan', () => {
+    const ask = (data: unknown) => {
+      get.mockResolvedValueOnce({ data })
+      return makeClient().client.organizationPlan(INVITER_ID)
+    }
+
+    it('asks the billing API for one organization and gives up after two seconds', async () => {
+      await ask({ plan: { planName: 'Pro', status: 'active' } })
+      const [url, config] = get.mock.calls[0]
+      expect(url).toBe(`https://commerce.test/api/billing/organization/${INVITER_ID}/plan`)
+      expect(config).toMatchObject({
+        timeout: 2_000,
+        maxRedirects: 0,
+        signal: expect.any(AbortSignal),
+        headers: { authorization: 'Bearer shared-token' },
+      })
+    })
+
+    it.each<[object, { plan: string; plan_status: string }]>([
+      [{}, { plan: 'none', plan_status: 'none' }],
+      [{ plan: { planName: 'Pro', status: 'active' } }, { plan: 'Pro', plan_status: 'active' }],
+      [{ plan: { planName: 'Pro', status: 'active', trial: null } }, { plan: 'Pro', plan_status: 'active' }],
+      ...['not_attempted', 'pending', 'failed'].map(
+        (conversionState): [object, { plan: string; plan_status: string }] => [
+          { plan: { planName: 'Starter', status: 'active', trial: { conversionState } } },
+          { plan: 'Starter', plan_status: 'trialing' },
+        ],
+      ),
+      [
+        { plan: { planName: 'Starter', status: 'active', trial: { conversionState: 'succeeded' } } },
+        { plan: 'Starter', plan_status: 'active' },
+      ],
+      [
+        { plan: { planName: 'Starter', status: 'past_due', trial: { conversionState: 'failed' } } },
+        { plan: 'Starter', plan_status: 'past_due' },
+      ],
+      [{ plan: { planName: 'Pro', status: 'canceled' } }, { plan: 'Pro', plan_status: 'canceled' }],
+    ])('reads %j as %j', async (answer, expected) => {
+      await expect(ask(answer)).resolves.toEqual(expected)
+    })
+
+    it.each([
+      null,
+      '<html>',
+      [],
+      { plan: null },
+      { message: 'not found' },
+      { plan: { status: 'active' } },
+      { plan: { planName: '', status: 'active' } },
+      { plan: { planName: 'Pro', status: 'paused' } },
+      { plan: { planName: 'Pro', status: 'active', trial: {} } },
+    ])('rejects the malformed answer %j', async (answer) => {
+      await expect(ask(answer)).rejects.toBeInstanceOf(CommerceUnavailableError)
+    })
+
+    it.each([401, 404, 500])('reports HTTP %i as unavailable without the token', async (status) => {
+      get.mockRejectedValueOnce(httpFailure(status))
+      const { client, warn } = makeClient()
+      const caught = await client.organizationPlan(INVITER_ID).catch((rejection) => rejection)
+      expect(caught).toBeInstanceOf(CommerceUnavailableError)
+      expect(JSON.stringify([caught.message, ...warn.mock.calls])).not.toContain('shared-token')
+    })
+  })
+
   describe('resolveReferralCode', () => {
     it("looks the normalized code up on Commerce's bare origin with the service token", async () => {
       get.mockResolvedValueOnce({ status: 200, data: { organizationId: INVITER_ID, code: 'ABCD2345EF' } })

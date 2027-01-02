@@ -67,6 +67,8 @@ export class AnalyticsService implements OnApplicationShutdown {
     })
     this.posthog.on('error', () => this.logger.warn('PostHog analytics delivery failed'))
     this.unsubscribe = subscribeBusinessEvents((attributes) => {
+      // A renewed token or a reused session is not a sign-in. The log keeps it.
+      if (attributes['auth.new_sign_in'] === 'false') return
       const accountEvent = attributes['event.name'] === 'user.login' || attributes['event.name'] === 'user.registration'
       const targetUser = accountEvent ? attributes['correlation.id'] : undefined
       const userId = attributes['user.id'] || targetUser
@@ -140,11 +142,12 @@ export class AnalyticsService implements OnApplicationShutdown {
   private async identifyOrganizations(client: ConsentBoundPostHog, organizationIds: string[]): Promise<void> {
     const environment = this.configService.get('posthog.environment')
     for (const groupKey of organizationIds) {
-      await this.accountFacts.identifyOrganization(groupKey, (facts) =>
+      const deliver = (facts: object) =>
         client.deliver(
           groupIdentifyEvent({ groupType: 'organization', groupKey, properties: { ...facts, environment } }),
-        ),
-      )
+        )
+      await this.accountFacts.identifyOrganization(groupKey, deliver)
+      await this.accountFacts.identifyPlan(groupKey, deliver)
     }
   }
 

@@ -7,4 +7,5 @@ export const noAccountFacts = {
     await deliver()
   },
   async identifyOrganization() {},
+  async identifyPlan() {},
 } as unknown as AccountFactsService
