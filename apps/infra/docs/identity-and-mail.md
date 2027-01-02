@@ -202,6 +202,27 @@ Both `auth0:configure-login` and `auth0:configure-mcp` load the stage `.env` and
 refuse an `--api-audience` other than its `OIDC_AUDIENCE`; `auth0:configure-login`
 also refuses one that names no Auth0 API on the tenant.
 
+### Sign-ins and renewals
+
+The Action adds the claim `https://boxlite.ai/new_sign_in` to every access token. The API uses it only [to count sign-ins](../../api/README.md#sign-ins-and-renewals). The first matching rule decides:
+
+1. The token comes from a refresh token: `false`.
+2. The person returns from the verification or account-link Form: `true`.
+3. The Console or a private port preview reuses a session older than 15 seconds: `false`.
+4. Anything else: `true`.
+
+The CLI shares the Console's client ID. The Action recognizes it by its device code or its `http://127.0.0.1:` callback.
+
+For this claim, apply the Action and deploy the API in either order. PostHog counts renewals until both are live. The order above still applies to an API without its own email check.
+
+Once both are live, check a real tenant:
+
+1. Sign in with the Console, the CLI and an MCP client. Each `user.login` in the log has `auth.new_sign_in` set to `true`.
+2. Wait 15 seconds and open a second Console tab. Its `user.login` says `false`.
+3. Add a PostHog annotation, because `user.login` counts drop that day.
+
+If the field is absent, Auth0 left the claim out, and PostHog still counts every renewal.
+
 ## MCP client sign-in
 
 MCP clients such as Claude Code, ChatGPT, VS Code and Zed sign in to `/mcp`

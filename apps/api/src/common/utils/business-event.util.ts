@@ -85,6 +85,9 @@ export interface BusinessEventBase {
   // organization from the log alone. Absent on user.login, which spans organizations,
   // and on a registration until its default organization exists.
   organizationId?: string
+  // On user.login, whether a person signed in to get the token. Absent when the
+  // identity provider does not say.
+  newSignIn?: boolean
   // Absent for runner outcomes and anonymous preview presence.
   ctx?: Context
 }
@@ -200,6 +203,9 @@ function toLogAttributes(event: BusinessEvent): Record<string, string> {
     attributes['auth.method'] = actor.authMethod
     if (actor.clientSource) attributes['client.source'] = actor.clientSource
     if (actor.sdkVersion) attributes['sdk.version'] = actor.sdkVersion
+  }
+  if (event.newSignIn !== undefined) {
+    attributes['auth.new_sign_in'] = String(event.newSignIn)
   }
   if (event.outcome === 'exception') {
     attributes['exception.type'] = event.exceptionType

@@ -2233,7 +2233,7 @@ Activity does not require the optional logging ClickHouse instance.
 | Event                                               | Recorded by                                                                                                                                                                                                        | Outcomes                                                    |
 | --------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------- |
 | `user.registration`                                 | `UserService.create`, through `recordOutcomes`                                                                                                                                                                     | requested, success, exception                               |
-| `user.login`                                        | `LoginEventRecorder`                                                                                                                                                                                               | success                                                     |
+| `user.login`                                        | `LoginEventRecorder`, once per token. PostHog gets [sign-ins only](#sign-ins-and-renewals)                                                                                                                         | success                                                     |
 | `org.active`                                        | `OrganizationActivityInterceptor`, best effort on a person's first request in an organization each UTC hour; a process exit or lost Redis acknowledgment after claiming the key can suppress the rest of that hour | success                                                     |
 | `org.balance_exhausted`, `org.balance_restored`     | `BoxBillingStateService`, when the blocked-organization list changes                                                                                                                                               | success                                                     |
 | `box.create`, `box.start`, `box.stop`, `box.delete` | `BoxService`, the auto-stop and auto-delete crons                                                                                                                                                                  | requested                                                   |
@@ -2620,6 +2620,7 @@ The example documents the contract; it has not been executed against a live Post
 | Organization/person  | `properties['organization.id']`, optional `properties['user.id']`                        |
 | Actor/reason/failure | `properties['actor.kind']`, `properties['event.reason']`, `properties['exception.type']` |
 | Client/auth          | `properties['client.source']`, `properties['sdk.version']`, `properties['auth.method']`  |
+| Sign-in              | `properties['auth.new_sign_in']` on `user.login`: `true`, or absent when unknown         |
 
 Always filter `properties.activity_schema = '1'` and the exact configured producer environment, including
 nested queries. `cloud.api.operation` events are not Activity rows.
@@ -2632,6 +2633,20 @@ For steps, select the fields above, group equal steps per minute, and request th
 to report truncation. Include requested/exception outcomes plus successes for `org.active`, `org.balance_exhausted`, `org.balance_restored`, `box.open`,
 `user.login` and `user.registration`; ordinary success records confirm requests already listed.
 Only requested outcomes contribute to operation totals. Preview presence remains anonymous and sampled.
+
+### Sign-ins and renewals
+
+Every token the API sees for the first time writes one `user.login` to the log. PostHog receives it only when a person signed in to get that token.
+
+| Token issued after | `auth.new_sign_in` in the log | PostHog |
+| --- | --- | --- |
+| Signing in to the Console, the CLI or an MCP client | `true` | `user.login` |
+| A renewal, or a second Console tab or private port preview [after 15 seconds](../infra/docs/identity-and-mail.md#sign-ins-and-renewals) | `false` | Nothing |
+| Any other identity provider, or an older Auth0 policy | Absent | `user.login` |
+
+The [Auth0 login policy](../infra/docs/identity-and-mail.md#sign-ins-and-renewals) decides and puts the answer on the token as `https://boxlite.ai/new_sign_in`. It never affects access.
+
+Keep renewals in the log: [the retention policy](#retention-policy-reads-and-login-activity) reads them as people coming back.
 
 ### Account facts
 
@@ -3307,7 +3322,7 @@ and `boxCountScope=all`. Exact-org reads use `organizationId=<UUID>&boxCountScop
 R2 reuses successful `user.login` records from `LoginEventRecorder`, with the user ID in
 `correlation.id` and the observation time in `event.timestamp`. The existing recorder logs
 first API use of each newly issued token, including refreshed tokens. R2 therefore treats a
-qualifying token-use record as return activity; it does not require a new interactive login.
+qualifying token-use record as return activity, whatever its `auth.new_sign_in` says.
 No additional event or issuer-claim configuration is required. Redis/log failures can omit records.
 
 ## Toolbox rollout compatibility
